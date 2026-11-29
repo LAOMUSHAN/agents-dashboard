@@ -1,12 +1,12 @@
-import { useMemo, useState } from "react";
-import { CalendarRange } from "lucide-react";
+import { useCallback, useMemo, useState } from "react";
+import { CalendarRange, ChevronLeft, ChevronRight } from "lucide-react";
 import type { Range } from "../api";
 import { rangeForPreset } from "../data/range";
 import type { Preset } from "../data/requests";
 import { useTodayStart } from "../hooks/useTodayStart";
+import { cn } from "@/lib/utils";
 import { Dropdown, type DropdownOption } from "./Dropdown";
 
-// 预设类型归数据层所有（请求描述的一部分），这里转出以兼容既有引用
 export type { Preset };
 
 const PRESETS: Array<{ key: Preset; label: string }> = [
@@ -18,15 +18,17 @@ const PRESETS: Array<{ key: Preset; label: string }> = [
   { key: "all", label: "全部" },
 ];
 
-// 时间范围记住上次选择:重启后不再回到「今天」而让所有面板变空。
-// 自定义范围连同起止日期一起存,取不到合法值时回落到「今天」
 const PRESET_KEY = "rangePreset";
 const CUSTOM_KEY = "rangeCustom";
 const PRESET_KEYS: Preset[] = ["today", "yesterday", "24h", "7d", "30d", "all", "custom"];
 
+export function isPreset(v: unknown): v is Preset {
+  return typeof v === "string" && PRESET_KEYS.includes(v as Preset);
+}
+
 function readStoredPreset(): Preset {
-  const v = localStorage.getItem(PRESET_KEY) as Preset | null;
-  return v && PRESET_KEYS.includes(v) ? v : "today";
+  const v = localStorage.getItem(PRESET_KEY);
+  return isPreset(v) ? v : "today";
 }
 
 function readStoredCustom(): { from: string; to: string } {
@@ -41,24 +43,23 @@ function readStoredCustom(): { from: string; to: string } {
   return { from: "", to: "" };
 }
 
-/** 把 preset(+自定义日期)换算成查询范围 */
-export function useRange(): {
+/** 把 preset（+ 自定义日期）换算成查询范围；支持外部偏好持久化同步 */
+export function useRange(onPersist?: (patch: { rangePreset: Preset; rangeCustom?: { from: string; to: string } | null }) => void): {
   preset: Preset;
   setPreset: (p: Preset) => void;
   customFrom: string;
   customTo: string;
   setCustom: (from: string, to: string) => void;
+  hydrateRange: (preset: Preset, custom?: { from?: string; to?: string } | null) => void;
   range: Range;
 } {
   const [storedCustom] = useState(readStoredCustom);
   const [storedPreset] = useState(readStoredPreset);
-  // 存的是 custom 但日期已丢失时,回落到今天,避免首屏跑一次全量查询
   const initialPreset: Preset =
     storedPreset === "custom" && !storedCustom.from && !storedCustom.to ? "today" : storedPreset;
   const [preset, setPresetState] = useState<Preset>(initialPreset);
   const [customFrom, setCustomFrom] = useState(initialPreset === "custom" ? storedCustom.from : "");
   const [customTo, setCustomTo] = useState(initialPreset === "custom" ? storedCustom.to : "");
-  // 跨零点时这个值会变，「今天/昨天/近 N 天」的窗口随之翻页
   const todayStart = useTodayStart();
 
   const setPreset = (p: Preset) => {
@@ -68,6 +69,9 @@ export function useRange(): {
       setCustomFrom("");
       setCustomTo("");
       localStorage.removeItem(CUSTOM_KEY);
+      onPersist?.({ rangePreset: p, rangeCustom: null });
+    } else {
+      onPersist?.({ rangePreset: p, rangeCustom: { from: customFrom, to: customTo } });
     }
   };
 
@@ -78,29 +82,42 @@ export function useRange(): {
       setPresetState("custom");
       localStorage.setItem(PRESET_KEY, "custom");
       localStorage.setItem(CUSTOM_KEY, JSON.stringify({ from, to }));
+      onPersist?.({ rangePreset: "custom", rangeCustom: { from, to } });
     } else {
-      // 清空自定义范围:丢掉旧日期,免得重启后又把上一次的区间捞回来
       localStorage.removeItem(CUSTOM_KEY);
+      onPersist?.({ rangePreset: preset, rangeCustom: null });
     }
   };
 
-  // 用 useMemo 稳定 range 的对象身份,避免依赖它的 useEffect 无限循环。
-  // 预设范围不设 to:上界由服务端按每次查询的时刻决定,定时刷新才能查到新产生的数据。
-  // todayStart 进入依赖:页面跨零点不刷新时,「今天」仍是新的一天而不是挂载日。
+  const hydrateRange = useCallback((p: Preset, custom?: { from?: string; to?: string } | null) => {
+    const f = typeof custom?.from === "string" ? custom.from : "";
+    const t = typeof custom?.to === "string" ? custom.to : "";
+    if (p === "custom" && !f && !t) return;
+    setPresetState(p);
+    localStorage.setItem(PRESET_KEY, p);
+    if (p === "custom") {
+      setCustomFrom(f);
+      setCustomTo(t);
+      localStorage.setItem(CUSTOM_KEY, JSON.stringify({ from: f, to: t }));
+    } else {
+      setCustomFrom("");
+      setCustomTo("");
+      localStorage.removeItem(CUSTOM_KEY);
+    }
+  }, []);
+
   const range = useMemo(
     () => rangeForPreset(preset, todayStart, Date.now(), customFrom, customTo),
     [preset, todayStart, customFrom, customTo],
   );
 
-  return { preset, setPreset, customFrom, customTo, setCustom, range };
+  return { preset, setPreset, customFrom, customTo, setCustom, hydrateRange, range };
 }
 
 const DOW = ["一", "二", "三", "四", "五", "六", "日"];
 
 function toKey(d: Date): string {
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(
-    d.getDate(),
-  ).padStart(2, "0")}`;
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
 
 function parseKey(s: string): Date {
@@ -118,16 +135,14 @@ type RangeCalendarProps = {
 type CalMode = "days" | "months" | "years";
 const YEARS_PER_PAGE = 12;
 
-/** 范围日历:先点开始再点结束,替代原生 date input;标题里的年/月可点开快选面板 */
+/** 范围日历（全量 Tailwind + CDS 动态主题令牌实现，零旧 CSS 依赖） */
 function RangeCalendar({ from, to, onPick, onClear, onDone }: RangeCalendarProps) {
-  // 日历常驻在 Dropdown 里，跨零点后「今天」高亮和未来日期禁用也要跟着换天
   const todayStart = useTodayStart();
   const now = useMemo(() => new Date(todayStart), [todayStart]);
   const nowY = now.getFullYear();
   const nowM = now.getMonth();
   const [view, setView] = useState(() => (from ? parseKey(from) : new Date()));
   const [mode, setMode] = useState<CalMode>("days");
-  // 年份面板按 12 年一页翻页
   const [yearPage, setYearPage] = useState(
     () => Math.floor(view.getFullYear() / YEARS_PER_PAGE) * YEARS_PER_PAGE,
   );
@@ -135,7 +150,6 @@ function RangeCalendar({ from, to, onPick, onClear, onDone }: RangeCalendarProps
   const vm = view.getMonth();
   const todayKey = toKey(now);
 
-  // 统计是历史数据,不允许翻到未来年/月
   const canNext =
     mode === "days"
       ? vy < nowY || (vy === nowY && vm < nowM)
@@ -149,17 +163,12 @@ function RangeCalendar({ from, to, onPick, onClear, onDone }: RangeCalendarProps
     else setYearPage((p) => p + dir * YEARS_PER_PAGE);
   };
 
-  // 快选年/月可能落到未来(比如当前 8 月却选了 12 月),统一夹回当前月
   const pickView = (y: number, m: number) => {
-    if (y > nowY || (y === nowY && m > nowM)) {
-      setView(new Date(nowY, nowM, 1));
-    } else {
-      setView(new Date(y, m, 1));
-    }
+    if (y > nowY || (y === nowY && m > nowM)) setView(new Date(nowY, nowM, 1));
+    else setView(new Date(y, m, 1));
     setMode("days");
   };
 
-  // 固定 6 行网格,周一起始;非本月格子留空
   const pad = (new Date(vy, vm, 1).getDay() + 6) % 7;
   const cells: Array<Date | null> = [];
   for (let i = 0; i < 42; i++) {
@@ -176,25 +185,28 @@ function RangeCalendar({ from, to, onPick, onClear, onDone }: RangeCalendarProps
   const hint = !from ? "请选择开始日期" : !to ? "请选择结束日期" : `${from.slice(5)} ~ ${to.slice(5)}`;
 
   return (
-    <div className="range-calendar">
-      <div className="cal-head">
+    <div className="w-[252px] px-1.5 pb-1 pt-1.5">
+      <div className="mb-1.5 flex items-center justify-between">
         <button
           type="button"
-          className="cal-nav"
+          className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
           onClick={() => shift(-1)}
           aria-label={mode === "days" ? "上个月" : mode === "months" ? "上一年" : "上一组年份"}
         >
-          ‹
+          <ChevronLeft size={14} />
         </button>
         {mode === "years" ? (
-          <span className="cal-title">
-            {yearPage} - {yearPage + YEARS_PER_PAGE - 1}
+          <span className="text-[12.5px] font-semibold tabular-nums text-foreground">
+            {yearPage} – {yearPage + YEARS_PER_PAGE - 1}
           </span>
         ) : (
-          <span className="cal-switch">
+          <span className="inline-flex items-center gap-0.5">
             <button
               type="button"
-              className={"cal-switch-btn" + (mode === "months" ? " dimmed" : "")}
+              className={cn(
+                "rounded-md px-1.5 py-0.5 text-[12.5px] font-semibold tabular-nums transition-colors hover:bg-clay-soft hover:text-accent-text",
+                mode === "months" ? "bg-clay-soft text-accent-text" : "text-foreground",
+              )}
               onClick={() => {
                 setYearPage(Math.floor(vy / YEARS_PER_PAGE) * YEARS_PER_PAGE);
                 setMode("years");
@@ -204,7 +216,7 @@ function RangeCalendar({ from, to, onPick, onClear, onDone }: RangeCalendarProps
             </button>
             <button
               type="button"
-              className="cal-switch-btn"
+              className="rounded-md px-1.5 py-0.5 text-[12.5px] font-semibold tabular-nums text-foreground transition-colors hover:bg-clay-soft hover:text-accent-text"
               onClick={() => setMode(mode === "months" ? "days" : "months")}
             >
               {vm + 1} 月
@@ -213,18 +225,19 @@ function RangeCalendar({ from, to, onPick, onClear, onDone }: RangeCalendarProps
         )}
         <button
           type="button"
-          className="cal-nav"
+          className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:cursor-default disabled:opacity-35"
           onClick={() => shift(1)}
           aria-label={mode === "days" ? "下个月" : mode === "months" ? "下一年" : "下一组年份"}
           disabled={!canNext}
         >
-          ›
+          <ChevronRight size={14} />
         </button>
       </div>
+
       {mode === "days" && (
-        <div className="cal-grid">
+        <div className="grid grid-cols-7 gap-0.5">
           {DOW.map((d) => (
-            <span key={d} className="cal-dow">
+            <span key={d} className="text-center text-[11px] leading-6 text-muted-foreground">
               {d}
             </span>
           ))}
@@ -233,16 +246,35 @@ function RangeCalendar({ from, to, onPick, onClear, onDone }: RangeCalendarProps
             const key = toKey(d);
             const future = key > todayKey;
             const edge = key === from || key === to;
-            const inRange = !!from && !!to && key > from && key < to;
-            const cls =
-              "cal-day" +
-              (future ? " disabled" : "") +
-              (inRange ? " in-range" : "") +
-              (edge ? " edge" : "") +
-              (key === todayKey ? " today" : "");
+            const inRange = Boolean(from && to && key > from && key < to);
+            const isToday = key === todayKey;
             return (
-              <button key={key} type="button" className={cls} disabled={future} onClick={() => pick(key)}>
+              <button
+                key={key}
+                type="button"
+                disabled={future}
+                onClick={() => pick(key)}
+                className={cn(
+                  "relative h-7 rounded-md text-[12px] tabular-nums transition-colors",
+                  future
+                    ? "cursor-default text-muted-foreground opacity-35"
+                    : edge
+                      ? "bg-primary font-medium text-primary-foreground"
+                      : inRange
+                        ? "rounded-none bg-clay-soft text-foreground"
+                        : "text-foreground hover:bg-accent",
+                )}
+              >
                 {d.getDate()}
+                {isToday && (
+                  <span
+                    aria-hidden
+                    className={cn(
+                      "absolute bottom-[3px] left-1/2 size-[3px] -translate-x-1/2 rounded-full",
+                      edge ? "bg-primary-foreground" : "bg-clay",
+                    )}
+                  />
+                )}
               </button>
             );
           })}
@@ -250,17 +282,36 @@ function RangeCalendar({ from, to, onPick, onClear, onDone }: RangeCalendarProps
       )}
 
       {mode === "months" && (
-        <div className="cal-panel">
+        <div className="grid grid-cols-3 gap-1 py-0.5">
           {Array.from({ length: 12 }, (_, m) => {
             const future = vy === nowY && m > nowM;
-            const cls =
-              "cal-cell" +
-              (m === vm ? " selected" : "") +
-              (vy === nowY && m === nowM ? " today" : "") +
-              (future ? " disabled" : "");
+            const selected = m === vm;
+            const isToday = vy === nowY && m === nowM;
             return (
-              <button key={m} type="button" className={cls} disabled={future} onClick={() => pickView(vy, m)}>
+              <button
+                key={m}
+                type="button"
+                disabled={future}
+                onClick={() => pickView(vy, m)}
+                className={cn(
+                  "relative h-11 rounded-md text-[12.5px] tabular-nums transition-colors",
+                  future
+                    ? "cursor-default text-muted-foreground opacity-35"
+                    : selected
+                      ? "bg-primary font-medium text-primary-foreground"
+                      : "text-foreground hover:bg-accent",
+                )}
+              >
                 {m + 1} 月
+                {isToday && (
+                  <span
+                    aria-hidden
+                    className={cn(
+                      "absolute bottom-1 left-1/2 size-[3px] -translate-x-1/2 rounded-full",
+                      selected ? "bg-primary-foreground" : "bg-clay",
+                    )}
+                  />
+                )}
               </button>
             );
           })}
@@ -268,31 +319,59 @@ function RangeCalendar({ from, to, onPick, onClear, onDone }: RangeCalendarProps
       )}
 
       {mode === "years" && (
-        <div className="cal-panel">
+        <div className="grid grid-cols-3 gap-1 py-0.5">
           {Array.from({ length: YEARS_PER_PAGE }, (_, i) => {
             const y = yearPage + i;
             const future = y > nowY;
-            const cls =
-              "cal-cell" +
-              (y === vy ? " selected" : "") +
-              (y === nowY ? " today" : "") +
-              (future ? " disabled" : "");
+            const selected = y === vy;
+            const isToday = y === nowY;
             return (
-              <button key={y} type="button" className={cls} disabled={future} onClick={() => pickView(y, vm)}>
+              <button
+                key={y}
+                type="button"
+                disabled={future}
+                onClick={() => pickView(y, vm)}
+                className={cn(
+                  "relative h-11 rounded-md text-[12.5px] tabular-nums transition-colors",
+                  future
+                    ? "cursor-default text-muted-foreground opacity-35"
+                    : selected
+                      ? "bg-primary font-medium text-primary-foreground"
+                      : "text-foreground hover:bg-accent",
+                )}
+              >
                 {y}
+                {isToday && (
+                  <span
+                    aria-hidden
+                    className={cn(
+                      "absolute bottom-1 left-1/2 size-[3px] -translate-x-1/2 rounded-full",
+                      selected ? "bg-primary-foreground" : "bg-clay",
+                    )}
+                  />
+                )}
               </button>
             );
           })}
         </div>
       )}
 
-      <div className="cal-foot">
-        <span className="cal-hint">{hint}</span>
-        <span className="cal-actions">
-          <button type="button" className="cal-btn" onClick={onClear}>
+      <div className="mt-2 flex items-center justify-between">
+        <span className="text-[11.5px] tabular-nums text-muted-foreground">{hint}</span>
+        <span className="inline-flex gap-1.5">
+          <button
+            type="button"
+            className="rounded-md border border-border px-2.5 py-0.5 text-[11.5px] text-muted-foreground transition-colors hover:border-[var(--cds-border-strong)] hover:text-foreground"
+            onClick={onClear}
+          >
             清空
           </button>
-          <button type="button" className="cal-btn primary" onClick={onDone} disabled={!from || !to}>
+          <button
+            type="button"
+            className="rounded-md bg-primary px-2.5 py-0.5 text-[11.5px] font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:cursor-default disabled:opacity-45"
+            onClick={onDone}
+            disabled={!from || !to}
+          >
             确定
           </button>
         </span>
@@ -306,12 +385,11 @@ export function DateRangePicker({
   menuPlacement,
   ...props
 }: ReturnType<typeof useRange> & {
-  variant?: "pill" | "field";
+  variant?: "pill" | "field" | "icon";
   menuPlacement?: "below" | "above" | "right";
 }) {
   const { preset, setPreset, customFrom, customTo, setCustom } = props;
 
-  // 自定义范围时触发器/选项显示紧凑的 MM-DD 区间,未选完则用省略号占位
   const options = useMemo<DropdownOption<Preset>[]>(() => {
     const customLabel =
       customFrom || customTo

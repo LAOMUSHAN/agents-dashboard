@@ -1,36 +1,20 @@
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import { PanelLeftClose, PanelLeftOpen, type LucideIcon } from "lucide-react";
 import type { SourceFilter, SourceStatus } from "../../shared/types";
-import brandMark from "@/assets/brand-mark.svg";
 import { toggleMaximize } from "@/lib/window";
 import { cn } from "@/lib/utils";
 import { fmtTokens } from "@/format";
+import { sourceMeta } from "@/lib/sourceRegistry";
+import { BrandMark } from "./BrandMark";
 import { DateRangePicker, useRange } from "./DateRangePicker";
+import { SourceDot } from "./SourceBadge";
 
-/**
- * 侧边栏（统一外壳 + CDS 桌面架构）
- *
- * 全高左列，与右侧内容列共用同一块底色：侧栏不再是「另一块面板」，
- * 结构只由一条两端淡出的发丝线和留白给出，顶行与内容列同为 44px。
- * 自上而下三段：身份区（应用名 + 版本 + 收起）、分组导航、范围与运行状态。
- *
- * 排版取舍：
- * - 导航行 34px，行尾右对齐该页主指标（Token / 模型数 / 请求数 / 平均延迟），
- *   与表格「标识左、量值右」同一套对齐规则；收起时不显示指标。
- * - 选中态是整行淡带 + 贴在侧栏左缘的 2px 陶土条，条随选中项滑动。
- * - 分组标题与「数据源」标题用一条向右淡出的发丝线补足横向结构。
- * - 数据源从顶栏搬进来竖排四行：状态点 + 名称 + 新鲜度（实时 / 索引时间），
- *   脚注只留刷新节奏、时钟与版本，不再重复来源状态。
- */
 export type SidebarItem = {
   value: string;
   label: string;
   icon: LucideIcon;
-  /** 行尾指标：该页在当前范围下的主数值，已格式化 */
   metric?: string | null;
-  /** 行尾注意点：只表达「有信号」，具体数字留在页面内 */
   alert?: boolean;
-  /** 悬停注意点时的说明 */
   alertHint?: string;
 };
 
@@ -41,11 +25,9 @@ export type SidebarGroup = {
 };
 
 export type SidebarStatus = {
-  /** 当前数据源范围：全部 / zcode / DSH */
   scopeLabel: string;
   sources: SourceStatus[];
   refreshSec: number;
-  /** 最近一次成功取数时间（epoch ms） */
   updatedAt?: number;
   busy?: boolean;
 };
@@ -63,7 +45,6 @@ const CLOCK_SHORT = new Intl.DateTimeFormat("zh-CN", {
   hour12: false,
 });
 
-/** 非今天的索引时间要带日期，否则「索引 10:00」会让人误以为是刚才 */
 const DATE_SHORT = new Intl.DateTimeFormat("zh-CN", {
   month: "2-digit",
   day: "2-digit",
@@ -82,11 +63,64 @@ function isToday(ms: number): boolean {
   );
 }
 
-/** 收起状态由侧栏自己持有：点展开/收起只重渲染侧栏，不惊动主内容区的图表与表格。 */
 const NAV_COLLAPSE_KEY = "navCollapsed";
+/** 自动收起阈值低于默认窗宽 1112px，避免启动微调窗口误锁收起态 */
+const AUTO_COLLAPSE_WIDTH = 1020;
 
 function getInitialCollapsed(): boolean {
   return localStorage.getItem(NAV_COLLAPSE_KEY) === "1";
+}
+
+type ScopeRow = {
+  id: SourceFilter;
+  label: string;
+  meta: string;
+  warn?: boolean;
+};
+
+function ScopeList({
+  rows,
+  scope,
+  onPick,
+}: {
+  rows: ScopeRow[];
+  scope: SourceFilter;
+  onPick: (id: SourceFilter) => void;
+}) {
+  return (
+    <div className="space-y-0.5">
+      {rows.map((row) => {
+        const on = scope === row.id;
+        return (
+          <button
+            key={row.id}
+            type="button"
+            aria-pressed={on}
+            onClick={() => onPick(row.id)}
+            className={cn(
+              "flex h-[27px] w-full items-center gap-2 rounded-md px-2 text-left text-[12px] transition-colors",
+              on
+                ? "bg-clay-soft/80 font-medium text-foreground"
+                : "text-muted-foreground hover:bg-[var(--cds-alpha-1)] hover:text-foreground",
+            )}
+          >
+            <SourceDot source={row.id} active={on} warn={row.warn} showTitle={false} />
+            <span className="min-w-0 truncate">{row.label}</span>
+            {row.meta && (
+              <span
+                className={cn(
+                  "ml-auto shrink-0 font-mono text-[9.5px] tabular-nums",
+                  on ? "text-foreground/75" : "text-muted-foreground/60",
+                )}
+              >
+                {row.meta}
+              </span>
+            )}
+          </button>
+        );
+      })}
+    </div>
+  );
 }
 
 export function Sidebar({
@@ -99,6 +133,8 @@ export function Sidebar({
   onScopeChange,
   range,
   sourceTokens,
+  collapsedPref,
+  onCollapsedPersist,
 }: {
   groups: SidebarGroup[];
   active: string;
@@ -108,36 +144,73 @@ export function Sidebar({
   scope: SourceFilter;
   onScopeChange: (value: SourceFilter) => void;
   range: ReturnType<typeof useRange>;
-  /** sourceId -> 区间内 input+output token；数据未到齐时为 null */
   sourceTokens: Record<string, number> | null;
+  collapsedPref?: boolean;
+  onCollapsedPersist?: (collapsed: boolean) => void;
 }) {
   const navRef = useRef<HTMLElement>(null);
+  const scopeFlyoutRef = useRef<HTMLDivElement>(null);
   const [collapsed, setCollapsed] = useState<boolean>(getInitialCollapsed);
+  const userPrefRef = useRef<boolean>(getInitialCollapsed());
+  const [scopeMenuOpen, setScopeMenuOpen] = useState(false);
   const [barTop, setBarTop] = useState<number | null>(null);
   const [barReady, setBarReady] = useState(false);
 
+  // 从 ui-prefs.json 同步收起偏好
+  useEffect(() => {
+    if (typeof collapsedPref === "boolean") {
+      userPrefRef.current = collapsedPref;
+      setCollapsed(window.innerWidth < AUTO_COLLAPSE_WIDTH ? true : collapsedPref);
+      localStorage.setItem(NAV_COLLAPSE_KEY, collapsedPref ? "1" : "0");
+    }
+  }, [collapsedPref]);
+
   const toggleCollapsed = () => {
+    setScopeMenuOpen(false);
     setCollapsed((c) => {
-      localStorage.setItem(NAV_COLLAPSE_KEY, c ? "0" : "1");
-      return !c;
+      const next = !c;
+      userPrefRef.current = next;
+      localStorage.setItem(NAV_COLLAPSE_KEY, next ? "1" : "0");
+      onCollapsedPersist?.(next);
+      return next;
     });
   };
 
-  // Tauri 窗口拖拽调窄:<1120px 自动收起侧栏,恢复宽度不自动展开(尊重用户手动选择)
+  // 窗口拖窄到 < 1020px 临时自动收起，拖宽回 >= 1020px 时恢复用户偏好（绝不覆盖持久偏好）
   useEffect(() => {
+    let wasNarrow = window.innerWidth < AUTO_COLLAPSE_WIDTH;
     const onResize = () => {
-      if (window.innerWidth < 1120) {
-        setCollapsed((c) => {
-          if (!c) localStorage.setItem(NAV_COLLAPSE_KEY, "1");
-          return true;
-        });
+      const narrow = window.innerWidth < AUTO_COLLAPSE_WIDTH;
+      if (narrow && !wasNarrow) {
+        setCollapsed(true);
+      } else if (!narrow && wasNarrow) {
+        setCollapsed(userPrefRef.current);
       }
+      wasNarrow = narrow;
     };
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
   }, []);
 
-  // 垂直 tablist 的 roving focus：方向键在条目间移动，Home/End 跳到首尾
+  // 收起态数据源飞出菜单：点击外部或按 ESC 关闭
+  useEffect(() => {
+    if (!scopeMenuOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (!scopeFlyoutRef.current?.contains(e.target as Node)) {
+        setScopeMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent | globalThis.KeyboardEvent) => {
+      if (e.key === "Escape") setScopeMenuOpen(false);
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [scopeMenuOpen]);
+
   const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
     const keys = ["ArrowDown", "ArrowUp", "Home", "End"];
     if (!keys.includes(event.key)) return;
@@ -163,9 +236,6 @@ export function Sidebar({
     nodes[next]?.focus();
   };
 
-  // 选中条落位：纵坐标只受选中项和收起态（行高/分组标题）影响，与窗口宽度无关。
-  // 不用 ResizeObserver 逐帧跟随宽度动画（那会让侧栏每帧重渲染）；只在状态变化时测一次，
-  // 并在 200ms 宽度动画结束后补一次，选中条自身的 320ms 弹簧过渡会覆盖中间帧。
   useLayoutEffect(() => {
     const nav = navRef.current;
     if (!nav) return;
@@ -185,7 +255,6 @@ export function Sidebar({
     return () => clearTimeout(settle);
   }, [active, collapsed]);
 
-  // 首帧先把选中条放到位置，再开启过渡，避免启动时从顶部滑下来
   useLayoutEffect(() => {
     if (barTop == null || barReady) return;
     const frame = requestAnimationFrame(() => setBarReady(true));
@@ -193,14 +262,13 @@ export function Sidebar({
   }, [barTop, barReady]);
 
   const missing = status.sources.filter((s) => !s.available);
-  // 每个源各自的取数形态：zcode 直读实时库，DSH/Claude 走增量索引，索引时间就是新鲜度
   const sourceLine =
     status.sources.length === 0
       ? "读取数据源…"
       : status.sources
           .map((s) => {
             if (!s.available) return `${s.label} 不可用`;
-            if (s.id === "dsh" || s.id === "claude") {
+            if (sourceMeta(s.id)?.indexed) {
               if (!s.indexedAt) return `${s.label} 就绪`;
               const stamp = isToday(s.indexedAt)
                 ? CLOCK_SHORT.format(s.indexedAt)
@@ -225,11 +293,10 @@ export function Sidebar({
     .join(" · ");
   const statusTitle = `${status.scopeLabel}\n${sourceLine}\nv${version} · ${clockLine}`;
 
-  // 数据源竖排：全部 + 各来源；行尾是区间内的总 Token，来源新鲜度留在脚注 tooltip 里
   const totalTokens = sourceTokens
     ? Object.values(sourceTokens).reduce((sum, n) => sum + n, 0)
     : null;
-  const scopeRows: Array<{ id: SourceFilter; label: string; meta: string; warn?: boolean }> = [
+  const scopeRows: ScopeRow[] = [
     {
       id: "all",
       label: "全部",
@@ -252,13 +319,12 @@ export function Sidebar({
         collapsed ? "w-14" : "w-[200px]",
       )}
     >
-      {/* 发丝分隔线：从顶栏下沿开始，到窗口底部淡出；顶行因此完全连通 */}
       <span
         aria-hidden
         className="sidebar-divider pointer-events-none absolute bottom-0 right-0 top-11 w-px"
       />
 
-      {/* 身份区：与右侧内容列顶栏同为 44px；整行是窗口拖拽带 */}
+      {/* 身份区：44px，与顶栏齐平 */}
       <div
         data-tauri-drag-region
         onDoubleClick={toggleMaximize}
@@ -276,13 +342,7 @@ export function Sidebar({
             aria-label="展开侧栏"
             className="group/toggle relative flex size-8 items-center justify-center rounded-lg transition-colors hover:bg-[var(--cds-alpha-1)]"
           >
-            <img
-              src={brandMark}
-              alt=""
-              aria-hidden
-              draggable={false}
-              className="size-[18px] transition-opacity duration-150 group-hover/toggle:opacity-0"
-            />
+            <BrandMark className="size-[18px] transition-opacity duration-150 group-hover/toggle:opacity-0" />
             <PanelLeftOpen
               size={15}
               strokeWidth={1.75}
@@ -291,15 +351,7 @@ export function Sidebar({
           </button>
         ) : (
           <>
-            <img
-              src={brandMark}
-              alt=""
-              aria-hidden
-              draggable={false}
-              data-tauri-drag-region
-              className="size-[18px] shrink-0"
-            />
-            {/* 单行词标：与右侧页标题同基线，窗口顶端只有一条水平视线 */}
+            <BrandMark dragRegion className="size-[18px]" />
             <span
               data-tauri-drag-region
               className="min-w-0 flex-1 truncate text-[12.5px] font-semibold tracking-[-0.01em] text-foreground"
@@ -320,7 +372,7 @@ export function Sidebar({
         )}
       </div>
 
-      {/* 分组导航：选中条贴在左缘滑动，条目本身只留淡带 */}
+      {/* 分组导航 */}
       <nav
         ref={navRef}
         data-collapsed={collapsed ? "true" : "false"}
@@ -362,11 +414,7 @@ export function Sidebar({
                     tabIndex={selected ? 0 : -1}
                     title={
                       collapsed
-                        ? [
-                            item.label,
-                            item.metric,
-                            item.alert ? item.alertHint : null,
-                          ]
+                        ? [item.label, item.metric, item.alert ? item.alertHint : null]
                             .filter(Boolean)
                             .join(" · ")
                         : undefined
@@ -428,16 +476,61 @@ export function Sidebar({
         ))}
       </nav>
 
-      {/* 范围与运行状态：数据源竖排 + 时间范围 + 脚注，收起时只留状态点 */}
-      <div className={cn("shrink-0", collapsed ? "flex justify-center px-3 pb-3" : "px-2 pb-2")}>
+      {/* 底部范围与运行状态：展开态竖排；收起态提供向右飞出的数据源与时间范围双图标入口 */}
+      <div className={cn("shrink-0", collapsed ? "flex flex-col items-center gap-1.5 px-3 pb-2.5 pt-1" : "px-2 pb-2")}>
         {collapsed ? (
-          <div
-            title={statusTitle}
-            className="flex size-8 items-center justify-center rounded-lg transition-colors hover:bg-[var(--cds-alpha-1)]"
-            aria-hidden
-          >
-            <span className={cn("size-2 rounded-full", dotTone)} />
-          </div>
+          <>
+            <div className="mx-auto mb-0.5 h-px w-5 bg-border/70" aria-hidden />
+            <div ref={scopeFlyoutRef} className="relative">
+              <button
+                type="button"
+                data-collapsed-scope-trigger
+                aria-label={`切换数据源（当前：${status.scopeLabel}）`}
+                aria-haspopup="menu"
+                aria-expanded={scopeMenuOpen}
+                title={`数据源：${status.scopeLabel}（点击切换）`}
+                onClick={() => setScopeMenuOpen((o) => !o)}
+                className={cn(
+                  "flex size-8 items-center justify-center rounded-lg border transition-colors",
+                  scopeMenuOpen
+                    ? "border-accent-border bg-clay-soft"
+                    : "border-border/70 bg-transparent hover:border-[var(--cds-border-strong)] hover:bg-[var(--cds-alpha-1)]",
+                )}
+              >
+                <SourceDot source={scope} active size="md" showTitle={false} />
+              </button>
+              {scopeMenuOpen && (
+                <div
+                  role="menu"
+                  data-collapsed-scope-menu
+                  className="cds-pop-side absolute bottom-0 left-full z-50 ml-2 w-[216px] rounded-panel bg-popover p-2 shadow-popover"
+                >
+                  <div className="flex items-center justify-between px-2 pb-1.5 text-[10px] font-medium tracking-[0.08em] text-muted-foreground">
+                    <span>数据源</span>
+                    <span className="font-mono text-[9.5px] font-normal text-muted-foreground/60">TOKEN</span>
+                  </div>
+                  <ScopeList
+                    rows={scopeRows}
+                    scope={scope}
+                    onPick={(id) => {
+                      onScopeChange(id);
+                      setScopeMenuOpen(false);
+                    }}
+                  />
+                </div>
+              )}
+            </div>
+
+            <DateRangePicker {...range} variant="icon" menuPlacement="right" />
+
+            <div
+              title={statusTitle}
+              className="mt-0.5 flex size-6 items-center justify-center rounded-md transition-colors hover:bg-[var(--cds-alpha-1)]"
+              aria-hidden
+            >
+              <span className={cn("size-1.5 rounded-full", dotTone)} />
+            </div>
+          </>
         ) : (
           <>
             <div className="flex items-center gap-2 px-1 pb-1 pt-2 text-[10.5px] font-medium tracking-[0.08em] text-muted-foreground">
@@ -447,48 +540,7 @@ export function Sidebar({
                 TOKEN
               </span>
             </div>
-            <div className="space-y-0.5">
-              {scopeRows.map((row) => {
-                const on = scope === row.id;
-                return (
-                  <button
-                    key={row.id}
-                    type="button"
-                    aria-pressed={on}
-                    onClick={() => onScopeChange(row.id)}
-                    className={cn(
-                      "flex h-[26px] w-full items-center gap-2 rounded-md px-2 text-left text-[12px] transition-colors",
-                      on
-                        ? "text-foreground"
-                        : "text-muted-foreground hover:bg-[var(--cds-alpha-1)] hover:text-foreground",
-                    )}
-                  >
-                    <span
-                      className={cn(
-                        "size-1.5 shrink-0 rounded-full",
-                        on
-                          ? "bg-clay"
-                          : row.warn
-                            ? "border border-warn"
-                            : "border border-muted-foreground/40",
-                      )}
-                      aria-hidden
-                    />
-                    <span className="min-w-0 truncate">{row.label}</span>
-                    {row.meta && (
-                      <span
-                        className={cn(
-                          "ml-auto shrink-0 font-mono text-[9.5px] tabular-nums",
-                          on ? "text-muted-foreground" : "text-muted-foreground/60",
-                        )}
-                      >
-                        {row.meta}
-                      </span>
-                    )}
-                  </button>
-                );
-              })}
-            </div>
+            <ScopeList rows={scopeRows} scope={scope} onPick={onScopeChange} />
             <div className="mt-1.5">
               <DateRangePicker {...range} variant="field" menuPlacement="right" />
             </div>

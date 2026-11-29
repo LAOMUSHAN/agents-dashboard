@@ -1,3 +1,4 @@
+mod antigravity;
 mod claude;
 mod db;
 mod dsh;
@@ -31,6 +32,8 @@ pub struct Inner {
     dsh: Mutex<dsh::DshIndexer>,
     /// Claude Code 索引器；和 DSH 共用同一个可重建的索引库
     claude: Mutex<claude::ClaudeIndexer>,
+    /// Antigravity 索引器；和 DSH 共用同一个可重建的索引库
+    antigravity: Mutex<antigravity::AntigravityIndexer>,
     /// ZCode 早期用量索引器；读同一个 zcode 库，共用同一个可重建的索引库
     zcode_history: Mutex<zcode_history::ZcodeHistoryIndexer>,
     /// 主窗口是否可见；隐藏到托盘时即使前端还有漏网的刷新，也不做索引扫描/写入
@@ -52,10 +55,11 @@ impl std::ops::Deref for AppState {
 
 impl AppState {
     /// 单源查询连接（旧的逐项命令用；主面板走 get_dashboard）。
-    /// 每次调用前补一次三个索引器的增量；各自有 2 秒节流，不会反复扫盘。
+    /// 每次调用前补一次各索引器的增量；各自有 2 秒节流，不会反复扫盘。
     fn conn(&self) -> Result<rusqlite::Connection, String> {
         self.ensure_dsh(false);
         self.ensure_claude(false);
+        self.ensure_antigravity(false);
         self.ensure_zcode_history(false);
         self.query_conn(SourceFilter::All).map_err(|e| e.to_string())
     }
@@ -91,6 +95,23 @@ impl Inner {
         }
     }
 
+    /// Antigravity 索引器：同样只在查询时工作，隐藏到托盘时不读盘。
+    fn ensure_antigravity(&self, full: bool) -> antigravity::IndexStats {
+        let mut indexer = self
+            .antigravity
+            .lock()
+            .expect("antigravity index mutex poisoned");
+        if !self.visible.load(Ordering::Relaxed) {
+            return indexer
+                .stats()
+                .unwrap_or_else(|e| antigravity::IndexStats::error(e.to_string()));
+        }
+        match indexer.ensure_fresh(full) {
+            Ok(stats) => stats,
+            Err(e) => antigravity::IndexStats::error(e.to_string()),
+        }
+    }
+
     /// ZCode 早期用量索引器：同样只在查询时工作，隐藏到托盘时不读源库。
     fn ensure_zcode_history(&self, full: bool) -> zcode_history::IndexStats {
         let mut indexer = self
@@ -116,6 +137,7 @@ impl Inner {
         &self,
         dsh_stats: &dsh::IndexStats,
         claude_stats: &claude::IndexStats,
+        ag_stats: &antigravity::IndexStats,
     ) -> Vec<SourceStatus> {
         vec![
             SourceStatus {
@@ -139,10 +161,17 @@ impl Inner {
                 indexed_at: claude_stats.indexed_at,
                 error: claude_stats.last_error.clone(),
             },
+            SourceStatus {
+                id: sources::SourceId::Antigravity.as_str(),
+                label: sources::SourceId::Antigravity.label(),
+                available: ag_stats.available,
+                indexed_at: ag_stats.indexed_at,
+                error: ag_stats.last_error.clone(),
+            },
         ]
     }
 
-    /// 供应商展示名：三个源的 provider id 都加 source 前缀，
+    /// 供应商展示名：四个源的 provider id 都加 source 前缀，
     /// 避免同一个中转在聚合视图里被误合并。
     fn provider_names(&self) -> HashMap<String, String> {
         let mut names = HashMap::new();
@@ -153,6 +182,13 @@ impl Inner {
             names.insert(format!("dsh:{id}"), name);
         }
         names.insert("cc:anthropic".to_string(), "Anthropic".to_string());
+        names.insert("ag:google-gemini".to_string(), "Google Gemini".to_string());
+        names.insert("ag:google-vertex".to_string(), "Google Vertex".to_string());
+        names.insert("ag:anthropic-vertex".to_string(), "Anthropic (Vertex)".to_string());
+        names.insert("ag:openai-vertex".to_string(), "OpenAI (Vertex)".to_string());
+        names.insert("ag:google-evergreen".to_string(), "Google Evergreen".to_string());
+        names.insert("ag:internal".to_string(), "Antigravity Internal".to_string());
+        names.insert("ag:antigravity".to_string(), "Antigravity".to_string());
         names
     }
 
@@ -167,6 +203,7 @@ impl Inner {
     ) -> Result<types::DashboardPayload, AppError> {
         let dsh_stats = self.ensure_dsh(false);
         let claude_stats = self.ensure_claude(false);
+        let ag_stats = self.ensure_antigravity(false);
         self.ensure_zcode_history(false);
         let p = &self.pricing_path;
         let names = self.provider_names();
@@ -239,7 +276,7 @@ impl Inner {
             monthly_trend,
             token_rate,
             source_totals,
-            sources: self.source_statuses(&dsh_stats, &claude_stats),
+            sources: self.source_statuses(&dsh_stats, &claude_stats, &ag_stats),
             capabilities: {
                 let mut caps = Vec::new();
                 if filter.includes(sources::SourceId::Dsh) {
@@ -250,6 +287,10 @@ impl Inner {
                         "toolCancelled".to_string(),
                         "decodeSpeed".to_string(),
                     ]);
+                }
+                if filter.includes(sources::SourceId::Antigravity) {
+                    // Antigravity 的 viewable_at 位于部分模型思考结束之后，首 token / 解码速度口径与其他源不同
+                    caps.push("antigravityTiming".to_string());
                 }
                 caps
             },
@@ -323,6 +364,7 @@ async fn get_models(
     tauri::async_runtime::spawn_blocking(move || {
         inner.ensure_dsh(false);
         inner.ensure_claude(false);
+        inner.ensure_antigravity(false);
         inner.ensure_zcode_history(false);
         let conn = inner.query_conn(SourceFilter::All)?;
         queries::get_model_stats(&conn, &range, &inner.pricing_path).map_err(AppError::from)
@@ -372,6 +414,7 @@ async fn get_requests(
     tauri::async_runtime::spawn_blocking(move || {
         inner.ensure_dsh(false);
         inner.ensure_claude(false);
+        inner.ensure_antigravity(false);
         inner.ensure_zcode_history(false);
         let conn = inner.query_conn(filter)?;
         queries::get_request_log(&conn, &range, page, page_size, &inner.pricing_path)
@@ -508,6 +551,7 @@ async fn estimate_cost(
     tauri::async_runtime::spawn_blocking(move || {
         inner.ensure_dsh(false);
         inner.ensure_claude(false);
+        inner.ensure_antigravity(false);
         inner.ensure_zcode_history(false);
         let conn = inner.query_conn(SourceFilter::All)?;
         let mut cfg = (*pricing::load(&inner.pricing_path)).clone();
@@ -531,6 +575,7 @@ struct Meta {
 fn get_meta(state: tauri::State<AppState>) -> Meta {
     let stats = state.ensure_dsh(false);
     let claude_stats = state.ensure_claude(false);
+    let ag_stats = state.ensure_antigravity(false);
     state.ensure_zcode_history(false);
     let (dsh_root, index_path) = state
         .dsh
@@ -546,7 +591,7 @@ fn get_meta(state: tauri::State<AppState>) -> Meta {
         zcode_path: state.zcode_path.display().to_string(),
         dsh_root,
         index_path,
-        sources: state.source_statuses(&stats, &claude_stats),
+        sources: state.source_statuses(&stats, &claude_stats, &ag_stats),
     }
 }
 
@@ -804,6 +849,7 @@ pub fn run() {
             let pricing_path = config_dir.join("pricing.json");
             pricing::ensure_migrated(&pricing_path);
             pricing::ensure_claude_seeded(&pricing_path);
+            pricing::ensure_antigravity_seeded(&pricing_path);
 
             // 不在这里建索引：App 启动阶段不做扫描；第一次查询时才补增量。
             let zcode_path = sources::zcode_db_path();
@@ -811,6 +857,10 @@ pub fn run() {
             let dsh = dsh::DshIndexer::new(sources::dsh_sessions_root(), index_path.clone());
             let claude = claude::ClaudeIndexer::new(
                 sources::claude_projects_root(),
+                index_path.clone(),
+            );
+            let antigravity = antigravity::AntigravityIndexer::new(
+                sources::antigravity_roots(),
                 index_path.clone(),
             );
             let zcode_history = zcode_history::ZcodeHistoryIndexer::new(
@@ -823,6 +873,7 @@ pub fn run() {
                     index_path,
                     dsh: Mutex::new(dsh),
                     claude: Mutex::new(claude),
+                    antigravity: Mutex::new(antigravity),
                     zcode_history: Mutex::new(zcode_history),
                     visible: AtomicBool::new(true),
                     pricing_path,

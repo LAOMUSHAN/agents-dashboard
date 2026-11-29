@@ -13,7 +13,11 @@ import type { ViewRequest } from "../data/requests";
 import { fmtTokens } from "../format";
 import { useTodayStart } from "../hooks/useTodayStart";
 import { DAY_MS, addDays, startOfDay } from "../lib/day";
+import { buildOklabCssGradient } from "../lib/fluidBarRenderer";
+import { SOURCE_ORDER, sourceColorVar, sourceLabel } from "../lib/sourceRegistry";
+import { useResolvedTheme, type ResolvedTheme } from "../theme";
 import { barScale } from "./ui/data-viz";
+import { FluidBarChart, type FluidBarItem } from "./ui/fluid-bar-chart";
 import { HintCard, Hint, HintText } from "./ui/hint";
 import { Panel } from "./ui/panel";
 import { Segmented } from "./ui/segmented";
@@ -26,6 +30,7 @@ type TipBase = {
   label: string;
   time: string;
   tokens: number;
+  bySource?: Record<string, number>;
   share: number;
   shareRange: number;
   shareLabel: string;
@@ -47,6 +52,8 @@ type PinFn = (e: ReactMouseEvent<HTMLElement>, base: TipBase, anchor?: Element |
 const HOURS = Array.from({ length: 24 }, (_, h) => h);
 const DOW_CN = ["日", "一", "二", "三", "四", "五", "六"];
 const LEVELS = ["bg-muted/45", "bg-clay/30", "bg-clay/50", "bg-clay/75", "bg-clay"];
+const LEVEL_ALPHA_DARK = [0, 0.34, 0.56, 0.78, 1];
+const LEVEL_ALPHA_LIGHT = [0, 0.28, 0.48, 0.74, 0.96];
 const GRID_COLS = "84px repeat(24, minmax(0, 1fr)) 72px 54px";
 const HOUR_VIEW_OPTIONS = [
   { value: "hour", label: "按小时" },
@@ -115,6 +122,29 @@ function fmtPct(v: number): string {
   return p > 0 ? "<1%" : "0%";
 }
 
+function mergeSources(target: Record<string, number>, src?: Record<string, number>) {
+  if (!src) return;
+  for (const [k, v] of Object.entries(src)) {
+    if (v > 0) target[k] = (target[k] ?? 0) + v;
+  }
+}
+
+function sortedSourceBreakdown(bySource?: Record<string, number>) {
+  if (!bySource) return [];
+  const entries = Object.entries(bySource)
+    .filter(([, v]) => v > 0)
+    .sort((a, b) => b[1] - a[1]);
+  const total = entries.reduce((s, [, v]) => s + v, 0);
+  if (total <= 0) return [];
+  return entries.map(([id, value]) => ({
+    id,
+    label: sourceLabel(id),
+    color: sourceColorVar(id),
+    value,
+    share: value / total,
+  }));
+}
+
 function Metric({ label, value, hint }: { label: string; value: string; hint?: string }) {
   return (
     <span className="inline-flex items-baseline gap-1.5 whitespace-nowrap">
@@ -122,6 +152,24 @@ function Metric({ label, value, hint }: { label: string; value: string; hint?: s
       <span className="text-[12px] font-semibold tabular-nums text-foreground">{value}</span>
       {hint && <span className="text-[10px] text-muted-foreground">{hint}</span>}
     </span>
+  );
+}
+
+function SourceLegend({ sources }: { sources: string[] }) {
+  if (sources.length <= 1) return null;
+  return (
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-muted-foreground">
+      {sources.map((id) => (
+        <span key={id} className="inline-flex items-center gap-1.5">
+          <span
+            aria-hidden
+            className="size-2 rounded-full"
+            style={{ background: sourceColorVar(id) }}
+          />
+          {sourceLabel(id)}
+        </span>
+      ))}
+    </div>
   );
 }
 
@@ -141,8 +189,8 @@ function Legend({ cap }: { cap?: number }) {
       align="end"
       className="w-[270px]"
       content={
-        <HintText title="色阶">
-          按区间内非零小时的 P90 归一化（{fmtTokens(cap)} Token）；超过 P90 为最深色。
+        <HintText title="色阶与融合口径">
+          深浅按区间内非零小时的 P90 归一化（{fmtTokens(cap)} Token）；多来源时段按各 Agent 的 Token 占比做 OKLab 柔焦融合。
         </HintText>
       }
     >
@@ -175,10 +223,9 @@ function HeatTip({
   expanded?: boolean;
   onClose?: () => void;
 }) {
+  const breakdown = sortedSourceBreakdown(tip.bySource);
   return (
-    <HintCard
-      className={cn("relative", expanded ? "w-[214px]" : "w-[188px]")}
-    >
+    <HintCard className={cn("relative", expanded ? "w-[232px]" : "w-[214px]")}>
       {expanded && (
         <button
           type="button"
@@ -191,19 +238,51 @@ function HeatTip({
       )}
       <div className="pr-5 text-[10px] font-medium tracking-[0.04em] text-muted-foreground">{tip.label}</div>
       <div className="mt-1 flex items-baseline gap-1.5">
-        <span className="text-[20px] font-semibold leading-none tabular-nums text-foreground">{fmtTokens(tip.tokens)}</span>
+        <span className="text-[20px] font-semibold leading-none tabular-nums text-foreground">
+          {fmtTokens(tip.tokens)}
+        </span>
         <span className="text-[10.5px] text-muted-foreground">Token</span>
       </div>
       <div className="mt-1 text-[10.5px] tabular-nums text-muted-foreground">{tip.time}</div>
+
+      {/* 按来源占比拆解：清楚印证柱体/格子的融合色 */}
+      {breakdown.length > 0 && (
+        <div className="mt-2 space-y-1 border-t border-border/50 pt-2">
+          {breakdown.length > 1 && (
+            <div className="mb-1.5 flex h-1.5 w-full overflow-hidden rounded-full bg-accent/60">
+              {breakdown.map((b) => (
+                <span
+                  key={b.id}
+                  style={{
+                    width: `${Math.max(2, b.share * 100)}%`,
+                    background: b.color,
+                  }}
+                />
+              ))}
+            </div>
+          )}
+          {breakdown.map((b) => (
+            <div key={b.id} className="flex items-center gap-1.5 text-[10.5px]">
+              <span className="size-1.5 shrink-0 rounded-full" style={{ background: b.color }} />
+              <span className="text-muted-foreground">{b.label}</span>
+              <span className="ml-auto font-mono tabular-nums text-foreground">{fmtTokens(b.value)}</span>
+              <span className="w-[34px] text-right font-mono text-[10px] tabular-nums text-muted-foreground">
+                {fmtPct(b.share)}
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+
       {expanded ? (
-        <div className="mt-2.5 space-y-2">
+        <div className="mt-2.5 space-y-2 border-t border-border/50 pt-2">
           <ShareBar label={tip.shareLabel} value={tip.share} />
           {tip.shareLabel !== "占区间" && Math.abs(tip.share - tip.shareRange) > 0.0005 && (
             <ShareBar label="占区间" value={tip.shareRange} />
           )}
         </div>
       ) : (
-        <div className="mt-1.5 flex items-center justify-between gap-2 text-[10px] text-muted-foreground">
+        <div className="mt-1.5 flex items-center justify-between gap-2 border-t border-border/40 pt-1.5 text-[10px] text-muted-foreground">
           <span>{tip.shareLabel}</span>
           <span className="tabular-nums text-foreground">{fmtPct(tip.share)}</span>
         </div>
@@ -252,7 +331,8 @@ function TipLayer({
 
 function HeatCellButton({
   base,
-  levelClass,
+  levelIdx,
+  theme,
   rowH,
   delay = 0,
   pinned,
@@ -261,7 +341,8 @@ function HeatCellButton({
   onLeave,
 }: {
   base: TipBase;
-  levelClass: string;
+  levelIdx: number;
+  theme: ResolvedTheme;
   rowH: number;
   delay?: number;
   pinned: boolean;
@@ -269,6 +350,12 @@ function HeatCellButton({
   onPin: PinFn;
   onLeave: () => void;
 }) {
+  const alpha = (theme === "dark" ? LEVEL_ALPHA_DARK : LEVEL_ALPHA_LIGHT)[levelIdx] ?? 0;
+  const bg =
+    levelIdx > 0
+      ? buildOklabCssGradient(base.bySource, theme, { alpha, direction: "to top" })
+      : null;
+
   return (
     <button
       type="button"
@@ -277,10 +364,14 @@ function HeatCellButton({
       aria-pressed={pinned}
       className={cn(
         "heat-cell heat-cell-in relative w-full rounded-[3px] outline-none transition-transform duration-150 hover:z-10 hover:scale-[1.12] focus-visible:z-10 focus-visible:ring-2 focus-visible:ring-clay/50",
-        levelClass,
+        !bg && LEVELS[levelIdx],
         pinned && "ring-2 ring-clay/70",
       )}
-      style={{ height: rowH, animationDelay: `${delay}ms` }}
+      style={{
+        height: rowH,
+        animationDelay: `${delay}ms`,
+        ...(bg ? { background: bg } : undefined),
+      }}
       onMouseEnter={(e) => onHover(e, base)}
       onMouseLeave={onLeave}
       onFocus={(e) => onHover(e, base)}
@@ -290,15 +381,35 @@ function HeatCellButton({
   );
 }
 
-function VolumeBar({ value, max, delay = 0 }: { value: number; max: number; delay?: number }) {
+function VolumeBar({
+  value,
+  max,
+  bySource,
+  theme,
+  delay = 0,
+}: {
+  value: number;
+  max: number;
+  bySource?: Record<string, number>;
+  theme: ResolvedTheme;
+  delay?: number;
+}) {
   // 与「用量明细 / 请求日志」同一套 barScale(asinh) 压缩；标尺取整个所选范围的最大日 Token
   const pct = value > 0 && max > 0 ? barScale(value, max) * 100 : 0;
+  const bg =
+    pct > 0
+      ? buildOklabCssGradient(bySource, theme, { alpha: 0.94, direction: "to right" })
+      : null;
   return (
     <div className="flex h-full items-center pr-1" aria-hidden>
       <span className="relative block h-1.5 w-full overflow-hidden rounded-full bg-accent/70">
         <span
-          className="heat-volume absolute inset-y-0 left-0 rounded-full bg-clay"
-          style={{ width: `${pct}%`, animationDelay: `${delay}ms` }}
+          className={cn("heat-volume absolute inset-y-0 left-0 rounded-full", !bg && "bg-clay")}
+          style={{
+            width: `${pct}%`,
+            animationDelay: `${delay}ms`,
+            ...(bg ? { background: bg } : undefined),
+          }}
         />
       </span>
     </div>
@@ -307,69 +418,58 @@ function VolumeBar({ value, max, delay = 0 }: { value: number; max: number; dela
 
 function HourBars({
   values,
+  sources,
   tip,
   ariaLabel,
-  max,
-  peakHour,
   pinned,
-  levelOf,
   onHover,
   onPin,
   onLeave,
 }: {
   values: number[];
+  sources: Array<Record<string, number>>;
   tip: (hour: number, tokens: number) => TipBase;
   ariaLabel: string;
-  max: number;
-  peakHour: number;
   pinned: CellTip | null;
-  levelOf: (tokens: number) => string;
   onHover: HoverFn;
   onPin: PinFn;
   onLeave: () => void;
 }) {
+  const items = useMemo<FluidBarItem[]>(
+    () =>
+      values.map((tokens, hour) => ({
+        key: tip(hour, tokens).cellKey,
+        label: pad2(hour),
+        total: tokens,
+        bySource: sources[hour],
+        peakLabel: fmtTokens(tokens),
+      })),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [values, sources],
+  );
+
   return (
     <div className="mt-1">
-      <div className="relative flex h-[104px] items-end gap-[3px] border-b border-border/60 px-1" role="group" aria-label={ariaLabel}>
-        {values.map((tokens, hour) => {
-          const base = tip(hour, tokens);
-          const h = max > 0 ? Math.max(2, (tokens / max) * 92) : 2;
-          return (
-            <button
-              key={hour}
-              type="button"
-              data-heat-cell
-              aria-label={`${base.label} ${base.time}，${fmtTokens(tokens)} Token`}
-              aria-pressed={pinned?.cellKey === base.cellKey}
-              className="group relative flex h-full flex-1 items-end justify-center outline-none focus-visible:z-10"
-              onMouseEnter={(e) => onHover(e, base, e.currentTarget.firstElementChild)}
-              onMouseLeave={onLeave}
-              onFocus={(e) => onHover(e, base, e.currentTarget.firstElementChild)}
-              onBlur={onLeave}
-              onClick={(e) => onPin(e, base, e.currentTarget.firstElementChild)}
-            >
-              <span
-                className={cn(
-                  "heat-bar w-full rounded-t-[3px] transition-[filter,background-color] duration-150 group-hover:brightness-110",
-                  tokens === 0 ? "bg-muted/45" : levelOf(tokens),
-                  pinned?.cellKey === base.cellKey
-                    ? "ring-2 ring-clay/70"
-                    : hour === peakHour && "ring-1 ring-clay/60 ring-offset-1 ring-offset-card",
-                )}
-                style={{ height: `${h}px`, animationDelay: `${hour * 12}ms` }}
-              />
-            </button>
-          );
-        })}
-      </div>
-      <div
-        className="mt-1 grid gap-[3px] px-1 text-center text-[9px] tabular-nums text-muted-foreground"
-        style={{ gridTemplateColumns: "repeat(24, minmax(0, 1fr))" }}
-      >
-        {HOURS.map((h) => (
-          <span key={h}>{h % 2 === 0 ? pad2(h) : ""}</span>
-        ))}
-      </div>
+      <FluidBarChart
+        items={items}
+        height={142}
+        ariaLabel={ariaLabel}
+        gridLines={2}
+        reflection
+        reflectionHeight={14}
+        maxBarWidth={34}
+        minBarHeight={5}
+        xLabelStep={2}
+        showPeakBadge
+        prefix="act-hour"
+        pinnedKey={pinned?.cellKey ?? null}
+        interactiveButtons
+        markHeatCell
+        ariaLabelFor={(it) => `${it.label}:00，${fmtTokens(it.total)} Token`}
+        onBarHover={(hit, e, anchor) => onHover(e, tip(hit.index, hit.item.total), anchor)}
+        onBarPin={(hit, e, anchor) => onPin(e, tip(hit.index, hit.item.total), anchor)}
+        onBarLeave={onLeave}
+      />
     </div>
   );
 }
@@ -377,8 +477,8 @@ function HourBars({
 function DailyBars({
   keys,
   totals,
+  daySources,
   tip,
-  max,
   pinned,
   onHover,
   onPin,
@@ -386,58 +486,52 @@ function DailyBars({
 }: {
   keys: string[];
   totals: Map<string, number>;
+  daySources: Map<string, Record<string, number>>;
   tip: (key: string, tokens: number) => TipBase;
-  max: number;
   pinned: CellTip | null;
   onHover: HoverFn;
   onPin: PinFn;
   onLeave: () => void;
 }) {
+  const items = useMemo<FluidBarItem[]>(
+    () =>
+      keys.map((key) => {
+        const tokens = totals.get(key) ?? 0;
+        return {
+          key: `daybar|${key}`,
+          label: fmtDay(key),
+          total: tokens,
+          bySource: daySources.get(key),
+          peakLabel: fmtTokens(tokens),
+        };
+      }),
+    [keys, totals, daySources],
+  );
+
   const step = keys.length > 40 ? 5 : keys.length > 20 ? 3 : 1;
+
   return (
     <div className="mt-1">
-      <div
-        className="relative flex h-[150px] items-end gap-[3px] border-b border-border/60 px-1"
-        role="group"
-        aria-label="每日总 Token"
-      >
-        {keys.map((key, i) => {
-          const tokens = totals.get(key) ?? 0;
-          const h = max > 0 ? Math.max(2, (tokens / max) * 132) : 2;
-          const base = tip(key, tokens);
-          return (
-            <button
-              key={key}
-              type="button"
-              data-heat-cell
-              aria-label={`${base.label} 全天，${fmtTokens(tokens)} Token`}
-              aria-pressed={pinned?.cellKey === base.cellKey}
-              className="group relative flex h-full flex-1 items-end justify-center outline-none focus-visible:z-10"
-              onMouseEnter={(e) => onHover(e, base, e.currentTarget.firstElementChild)}
-              onMouseLeave={onLeave}
-              onFocus={(e) => onHover(e, base, e.currentTarget.firstElementChild)}
-              onBlur={onLeave}
-              onClick={(e) => onPin(e, base, e.currentTarget.firstElementChild)}
-            >
-              <span
-                className={cn(
-                  "heat-bar w-full rounded-t-[3px] transition-[filter,background-color] duration-150 group-hover:brightness-110",
-                  tokens === 0 ? "bg-muted/45" : "bg-clay",
-                  pinned?.cellKey === base.cellKey && "ring-2 ring-clay/70",
-                )}
-                style={{ height: `${h}px`, animationDelay: `${i * 8}ms` }}
-              />
-            </button>
-          );
-        })}
-      </div>
-      <div className="mt-1 flex gap-[3px] px-1 text-center text-[9px] tabular-nums text-muted-foreground">
-        {keys.map((key, i) => (
-          <span key={key} className="min-w-0 flex-1 truncate">
-            {i % step === 0 || i === keys.length - 1 ? fmtDay(key) : ""}
-          </span>
-        ))}
-      </div>
+      <FluidBarChart
+        items={items}
+        height={186}
+        ariaLabel="每日总 Token"
+        gridLines={3}
+        reflection
+        reflectionHeight={14}
+        maxBarWidth={36}
+        minBarHeight={5}
+        xLabelStep={step}
+        showPeakBadge
+        prefix="act-day"
+        pinnedKey={pinned?.cellKey ?? null}
+        interactiveButtons
+        markHeatCell
+        ariaLabelFor={(it) => `${it.label} 全天，${fmtTokens(it.total)} Token`}
+        onBarHover={(hit, e, anchor) => onHover(e, tip(keys[hit.index], hit.item.total), anchor)}
+        onBarPin={(hit, e, anchor) => onPin(e, tip(keys[hit.index], hit.item.total), anchor)}
+        onBarLeave={onLeave}
+      />
     </div>
   );
 }
@@ -462,6 +556,7 @@ export function ActivityHeatmap({
   /** 新范围的请求已发出、数据未到：面板继续显示旧快照，只给一个轻提示 */
   pending?: boolean;
 }) {
+  const theme = useResolvedTheme();
   const { request, data: cells } = snapshot;
   const { preset, range, customFrom, customTo } = request;
   // 「今天」锚点跟随快照，而不是墙钟：跨零点时新的一天先到、数据后到，
@@ -514,8 +609,6 @@ export function ActivityHeatmap({
       case "yesterday":
         return plain("single", [yesterdayKey], `昨天 · ${fmtLongDay(yesterdayKey)}`);
       case "24h": {
-        // 相对窗口没有固定起止：按数据实际覆盖的日期画，
-        // 跨日时第一行只包含窗口内的最后几个小时
         if (cellDays.length === 0) return plain("dates", [], "近 24 小时");
         const from = cellDays[0];
         const to = cellDays[cellDays.length - 1];
@@ -563,15 +656,30 @@ export function ActivityHeatmap({
 
   const agg = useMemo(() => {
     const dayMap = new Map<string, number[]>();
+    const dayHourSources = new Map<string, Array<Record<string, number>>>();
+    const daySources = new Map<string, Record<string, number>>();
     const active = new Set<string>();
+    const presentSet = new Set<string>();
+
+    const recordPresent = (src?: Record<string, number>) => {
+      if (!src) return;
+      for (const [k, v] of Object.entries(src)) {
+        if (v > 0) presentSet.add(k);
+      }
+    };
 
     if (win.mode === "bars") {
       const inRange = new Set(win.keys);
       const dayTotals = new Map<string, number>();
-      for (const key of win.keys) dayTotals.set(key, 0);
+      for (const key of win.keys) {
+        dayTotals.set(key, 0);
+        daySources.set(key, {});
+      }
       for (const c of cells) {
         if (!inRange.has(c.day)) continue;
         dayTotals.set(c.day, (dayTotals.get(c.day) ?? 0) + c.tokens);
+        mergeSources(daySources.get(c.day)!, c.bySource);
+        recordPresent(c.bySource);
       }
       const total = [...dayTotals.values()].reduce((a, b) => a + b, 0);
       let bestKey = "";
@@ -583,9 +691,14 @@ export function ActivityHeatmap({
         }
       }
       const mostActive = best > 0 ? { label: `${fmtDay(bestKey)} ${weekday(bestKey)}`, tokens: best } : null;
+      const presentSources = SOURCE_ORDER.filter((id) => presentSet.has(id));
       return {
         dayMap,
+        dayHourSources,
+        daySources,
         hourTotals: [] as number[],
+        hourSources: [] as Array<Record<string, number>>,
+        presentSources,
         total,
         maxCell: 0,
         colorCap: 0,
@@ -598,22 +711,34 @@ export function ActivityHeatmap({
       };
     }
 
-    for (const key of activeKeys) dayMap.set(key, Array<number>(24).fill(0));
+    for (const key of activeKeys) {
+      dayMap.set(key, Array<number>(24).fill(0));
+      dayHourSources.set(key, Array.from({ length: 24 }, () => ({})));
+      daySources.set(key, {});
+    }
     for (const c of cells) {
       const row = dayMap.get(c.day);
       if (!row || c.hour < 0 || c.hour > 23) continue;
       row[c.hour] += c.tokens;
+      mergeSources(dayHourSources.get(c.day)![c.hour], c.bySource);
+      mergeSources(daySources.get(c.day)!, c.bySource);
+      recordPresent(c.bySource);
       if (c.tokens > 0) active.add(c.day);
     }
 
     const hourTotals = Array<number>(24).fill(0);
-    for (const row of dayMap.values()) for (let h = 0; h < 24; h++) hourTotals[h] += row[h];
+    const hourSources: Array<Record<string, number>> = Array.from({ length: 24 }, () => ({}));
+    for (const [key, row] of dayMap) {
+      const hs = dayHourSources.get(key)!;
+      for (let h = 0; h < 24; h++) {
+        hourTotals[h] += row[h];
+        mergeSources(hourSources[h], hs[h]);
+      }
+    }
 
     const total = hourTotals.reduce((a, b) => a + b, 0);
     let maxCell = 0;
     for (const row of dayMap.values()) for (const v of row) maxCell = Math.max(maxCell, v);
-    // 色阶上限取当前可见行的非零小时 P90：单个尖峰（如 382M）不再把 80%+ 的格子压到最浅一档。
-    // 超过 P90 统一最深色；没有非零小时时回落到 maxCell。展开更多天时与总量/峰值一起重算。
     const nonZero: number[] = [];
     for (const row of dayMap.values()) for (const v of row) if (v > 0) nonZero.push(v);
     nonZero.sort((a, b) => a - b);
@@ -642,9 +767,14 @@ export function ActivityHeatmap({
       if (best > 0) mostActive = { label: `${fmtDay(bestKey)} ${weekday(bestKey)}`, tokens: best };
     }
 
+    const presentSources = SOURCE_ORDER.filter((id) => presentSet.has(id));
     return {
       dayMap,
+      dayHourSources,
+      daySources,
       hourTotals,
+      hourSources,
+      presentSources,
       total,
       maxCell,
       colorCap,
@@ -655,7 +785,7 @@ export function ActivityHeatmap({
       dayTotals,
       mostActive,
     };
-  }, [cells, win, shownKeys]);
+  }, [cells, win, shownKeys, activeKeys]);
 
   // Token 条沿用 tokens 条的页面级标尺：取整个所选范围的最大日 Token，
   // 展开/收起时同一天的条长不跳变。
@@ -690,20 +820,20 @@ export function ActivityHeatmap({
     const h = host.getBoundingClientRect();
     const spaceBelow = window.innerHeight - r.bottom;
     const spaceAbove = r.top;
-    const placement: "top" | "bottom" = spaceBelow >= 200 || spaceBelow >= spaceAbove ? "bottom" : "top";
-    const cardW = 214;
+    const placement: "top" | "bottom" = spaceBelow >= 220 || spaceBelow >= spaceAbove ? "bottom" : "top";
+    const cardW = 232;
     const cellLeft = r.left - h.left;
     const cellRight = r.right - h.left;
     let align: "center" | "left" | "right" = "center";
     let left = cellLeft + r.width / 2;
-    if (h.width >= 260 && cellLeft < 110) {
+    if (h.width >= 260 && cellLeft < 120) {
       align = "left";
       left = clamp(cellRight + 8, 8, Math.max(8, h.width - cardW - 8));
-    } else if (h.width >= 260 && h.width - cellRight < 110) {
+    } else if (h.width >= 260 && h.width - cellRight < 120) {
       align = "right";
       left = clamp(cellLeft - 8, cardW + 8, Math.max(cardW + 8, h.width - 8));
     } else {
-      left = clamp(left, 106, Math.max(106, h.width - 106));
+      left = clamp(left, 118, Math.max(118, h.width - 118));
     }
     return {
       ...base,
@@ -746,11 +876,13 @@ export function ActivityHeatmap({
 
   const dayTip = (key: string, hour: number, tokens: number): TipBase => {
     const dayTotal = agg.dayTotals.get(key) ?? 0;
+    const bySource = agg.dayHourSources.get(key)?.[hour];
     return {
       cellKey: `${key}|${hour}`,
       label: `${fmtLongDay(key)} ${weekday(key)}`,
       time: hourRange(hour),
       tokens,
+      bySource,
       share: dayTotal > 0 ? tokens / dayTotal : 0,
       shareRange: agg.total > 0 ? tokens / agg.total : 0,
       shareLabel: "占当日",
@@ -762,6 +894,7 @@ export function ActivityHeatmap({
     label: `${fmtLongDay(key)} ${weekday(key)}`,
     time: "全天",
     tokens,
+    bySource: agg.daySources.get(key),
     share: agg.total > 0 ? tokens / agg.total : 0,
     shareRange: agg.total > 0 ? tokens / agg.total : 0,
     shareLabel: "占区间",
@@ -772,6 +905,7 @@ export function ActivityHeatmap({
     label: "区间合计",
     time: hourRange(hour),
     tokens,
+    bySource: agg.hourSources[hour],
     share: agg.total > 0 ? tokens / agg.total : 0,
     shareRange: agg.total > 0 ? tokens / agg.total : 0,
     shareLabel: "占区间",
@@ -780,6 +914,10 @@ export function ActivityHeatmap({
   const hasData = cells.length > 0 && win.keys.length > 0 && (win.mode === "dates" || agg.total > 0);
   const rowH = win.mode === "dates" ? (shownKeys.length > 20 ? 15 : 18) : 18;
   const dayHours = win.mode === "single" ? agg.dayMap.get(win.keys[0]) ?? Array<number>(24).fill(0) : [];
+  const daySingleSources =
+    win.mode === "single"
+      ? agg.dayHourSources.get(win.keys[0]) ?? Array.from({ length: 24 }, () => ({}))
+      : [];
   const nextVisible = visibleDays < 30 ? Math.min(30, totalDays) : Math.min(totalDays, visibleDays + 30);
   const nextLabel =
     visibleDays < 30
@@ -793,7 +931,7 @@ export function ActivityHeatmap({
   return (
     <Panel
       title="活跃时段"
-      sub="本地时间 · 总 Token"
+      sub="本地时间 · 总 Token · 按来源占比柔焦融合"
       actions={
         <div className="flex items-center gap-2">
           {showHourToggle && (
@@ -898,12 +1036,10 @@ export function ActivityHeatmap({
             {win.mode === "single" ? (
               <HourBars
                 values={dayHours}
+                sources={daySingleSources}
                 tip={(hour, tokens) => dayTip(win.keys[0], hour, tokens)}
                 ariaLabel="24 小时活跃时段"
-                max={agg.maxCell}
-                peakHour={agg.peakHour}
                 pinned={pinned}
-                levelOf={(v) => LEVELS[level(v)]}
                 onHover={onHover}
                 onPin={onPin}
                 onLeave={() => setHover(null)}
@@ -912,8 +1048,8 @@ export function ActivityHeatmap({
               <DailyBars
                 keys={win.keys}
                 totals={agg.dayTotals}
+                daySources={agg.daySources}
                 tip={barTip}
-                max={Math.max(...agg.dayTotals.values(), 0)}
                 pinned={pinned}
                 onHover={onHover}
                 onPin={onPin}
@@ -944,55 +1080,62 @@ export function ActivityHeatmap({
                     </div>
 
                     {shownKeys.map((key, rowIndex) => {
-                          const hours = agg.dayMap.get(key) ?? Array<number>(24).fill(0);
-                          const dayTotal = agg.dayTotals.get(key) ?? 0;
-                          const isToday = key === todayKey;
-                          const isYesterday = key === yesterdayKey;
-                          return (
-                            <div
-                              key={key}
-                              className="grid items-center gap-[3px] border-b border-border/30 px-2 py-[3px] last:border-0 hover:bg-accent/30"
-                              style={{ gridTemplateColumns: GRID_COLS }}
+                      const hours = agg.dayMap.get(key) ?? Array<number>(24).fill(0);
+                      const dayTotal = agg.dayTotals.get(key) ?? 0;
+                      const isToday = key === todayKey;
+                      const isYesterday = key === yesterdayKey;
+                      return (
+                        <div
+                          key={key}
+                          className="grid items-center gap-[3px] border-b border-border/30 px-2 py-[3px] last:border-0 hover:bg-accent/30"
+                          style={{ gridTemplateColumns: GRID_COLS }}
+                        >
+                          <div className="sticky left-0 z-10 flex items-baseline gap-1.5 bg-card py-0.5 pr-2">
+                            <span className="text-[11px] font-medium tabular-nums text-foreground">{fmtDay(key)}</span>
+                            <span
+                              className={cn(
+                                "text-[9.5px]",
+                                isToday ? "font-medium text-clay" : "text-muted-foreground",
+                              )}
                             >
-                              <div className="sticky left-0 z-10 flex items-baseline gap-1.5 bg-card py-0.5 pr-2">
-                                <span className="text-[11px] font-medium tabular-nums text-foreground">{fmtDay(key)}</span>
-                                <span
-                                  className={cn(
-                                    "text-[9.5px]",
-                                    isToday ? "font-medium text-clay" : "text-muted-foreground",
-                                  )}
-                                >
-                                  {isToday ? "今天" : isYesterday ? "昨天" : weekday(key)}
-                                </span>
-                              </div>
-                              {hours.map((tokens, hour) => {
-                                const base = dayTip(key, hour, tokens);
-                                return (
-                                  <HeatCellButton
-                                    key={hour}
-                                    base={base}
-                                    levelClass={LEVELS[level(tokens)]}
-                                    rowH={rowH}
-                                    delay={(rowIndex + hour) * 10}
-                                    pinned={pinned?.cellKey === base.cellKey}
-                                    onHover={onHover}
-                                    onPin={onPin}
-                                    onLeave={() => setHover(null)}
-                                  />
-                                );
-                              })}
-                              <VolumeBar value={dayTotal} max={barMax} delay={rowIndex * 16} />
-                              <span
-                                className={cn(
-                                  "text-right text-[10px] tabular-nums",
-                                  dayTotal > 0 ? "text-foreground" : "text-muted-foreground/45",
-                                )}
-                              >
-                                {fmtTokens(dayTotal)}
-                              </span>
-                            </div>
-                          );
-                        })}
+                              {isToday ? "今天" : isYesterday ? "昨天" : weekday(key)}
+                            </span>
+                          </div>
+                          {hours.map((tokens, hour) => {
+                            const base = dayTip(key, hour, tokens);
+                            return (
+                              <HeatCellButton
+                                key={hour}
+                                base={base}
+                                levelIdx={level(tokens)}
+                                theme={theme}
+                                rowH={rowH}
+                                delay={(rowIndex + hour) * 10}
+                                pinned={pinned?.cellKey === base.cellKey}
+                                onHover={onHover}
+                                onPin={onPin}
+                                onLeave={() => setHover(null)}
+                              />
+                            );
+                          })}
+                          <VolumeBar
+                            value={dayTotal}
+                            max={barMax}
+                            bySource={agg.daySources.get(key)}
+                            theme={theme}
+                            delay={rowIndex * 16}
+                          />
+                          <span
+                            className={cn(
+                              "text-right text-[10px] tabular-nums",
+                              dayTotal > 0 ? "text-foreground" : "text-muted-foreground/45",
+                            )}
+                          >
+                            {fmtTokens(dayTotal)}
+                          </span>
+                        </div>
+                      );
+                    })}
 
                     <div
                       className="sticky bottom-0 z-20 grid items-end gap-[3px] border-t border-border/60 bg-card px-2 py-1.5"
@@ -1002,6 +1145,13 @@ export function ActivityHeatmap({
                       {agg.hourTotals.map((tokens, hour) => {
                         const base = totalTip(hour, tokens);
                         const h = agg.maxHour > 0 ? Math.max(2, (tokens / agg.maxHour) * 24) : 2;
+                        const barBg =
+                          tokens > 0
+                            ? buildOklabCssGradient(agg.hourSources[hour], theme, {
+                                alpha: hour === agg.peakHour ? 1 : 0.78,
+                                direction: "to top",
+                              })
+                            : null;
                         return (
                           <button
                             key={hour}
@@ -1019,10 +1169,13 @@ export function ActivityHeatmap({
                             <span
                               className={cn(
                                 "w-full rounded-t-[2px] transition-[height,background-color,filter] duration-200 group-hover:brightness-110",
-                                tokens === 0 ? "bg-muted/40" : hour === agg.peakHour ? "bg-clay" : "bg-clay/50",
+                                !barBg && (tokens === 0 ? "bg-muted/40" : hour === agg.peakHour ? "bg-clay" : "bg-clay/50"),
                                 pinned?.cellKey === base.cellKey && "ring-2 ring-clay/70",
                               )}
-                              style={{ height: `${h}px` }}
+                              style={{
+                                height: `${h}px`,
+                                ...(barBg ? { background: barBg } : undefined),
+                              }}
                             />
                           </button>
                         );
@@ -1037,11 +1190,14 @@ export function ActivityHeatmap({
               </div>
             )}
 
-            <div className="mt-2 flex items-center justify-between gap-3 px-1">
-              <span className="text-[10px] text-muted-foreground">
-                {win.mode === "bars" ? "按天 · 每日总 Token" : win.mode === "single" ? "按小时" : "按小时 · 日期×小时"}
-              </span>
-              {win.mode !== "bars" && <Legend cap={agg.colorCap} />}
+            <div className="mt-2 flex flex-wrap items-center justify-between gap-3 px-1">
+              <div className="flex flex-wrap items-center gap-3">
+                <span className="text-[10px] text-muted-foreground">
+                  {win.mode === "bars" ? "按天 · 每日总 Token" : win.mode === "single" ? "按小时" : "按小时 · 日期×小时"}
+                </span>
+                <SourceLegend sources={agg.presentSources} />
+              </div>
+              {win.mode === "dates" && <Legend cap={agg.colorCap} />}
             </div>
           </>
         )}

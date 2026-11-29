@@ -1,7 +1,9 @@
 /* ==========================================================================
-   CDS 设计令牌（取自 open-claude-ui / code-examples/cds-theme.css 的必要子集）
-   只保留本仪表盘用得到的部分：色阶、表面、边框、阴影、圆角、文本、动效。
-   主题约定：:root = 浅色，.dark = 深色（theme.ts 同时写 data-theme 与 .dark）。
+   CDS 设计令牌（双层色彩解耦架构）
+   1) 固定身份色层（--src-*）：各 Agent 数据源的恒定品牌色，切源永不串台；
+   2) 动态全局主题层（--accent-*，并桥接至 --cds-clay / --brand）：随
+      html[data-source="all|claude|dsh|antigravity|zcode"] 平滑切换全站强调色。
+   主题约定：:root = 浅色，.dark = 深色（theme.ts 同步写 data-theme 与 .dark）。
    ========================================================================== */
 
 :root {
@@ -73,18 +75,53 @@
   --cds-orange-850: #240e07;
   --cds-orange-900: #0b0b0b;
 
-  /* 3. 品牌与表面阶梯 */
-  --brand: #c6613f;
-  --cds-clay: #d97757;
-  --cds-clay-hover: #cc5a36;
-  --cds-clay-light: #fbf3ef;
-  --cds-clay-soft: rgba(217, 119, 87, 0.12);
+  /* 3A. 固定数据源身份色（浅色底：文字用深阶保证 11px ≥ 4.5:1 对比度） */
+  --src-claude: #d46540;
+  --src-claude-text: #c25124;
+  --src-claude-soft: rgba(212, 101, 64, 0.12);
+  --src-claude-border: rgba(212, 101, 64, 0.36);
 
-  /* DSH 数据源标识：色系 RGB(103, 158, 254)；浅色下文字取同色系深阶保证 11px 可读 */
-  --cds-dsh: #679efe;
-  --cds-dsh-text: #2f6fe0;
-  --cds-dsh-soft: rgba(103, 158, 254, 0.14);
-  --cds-dsh-border: rgba(103, 158, 254, 0.35);
+  --src-dsh: #4a85f4;
+  --src-dsh-text: #2563eb;
+  --src-dsh-soft: rgba(74, 133, 244, 0.13);
+  --src-dsh-border: rgba(74, 133, 244, 0.36);
+
+  --src-antigravity: #14b09d;
+  --src-antigravity-text: #0f766e;
+  --src-antigravity-soft: rgba(20, 176, 157, 0.13);
+  --src-antigravity-border: rgba(20, 176, 157, 0.36);
+
+  --src-zcode: #885cf2;
+  --src-zcode-text: #6d28d9;
+  --src-zcode-soft: rgba(136, 92, 242, 0.12);
+  --src-zcode-border: rgba(136, 92, 242, 0.36);
+
+  /* 旧名兼容别名（指向固定身份层） */
+  --cds-dsh: var(--src-dsh);
+  --cds-dsh-text: var(--src-dsh-text);
+  --cds-dsh-soft: var(--src-dsh-soft);
+  --cds-dsh-border: var(--src-dsh-border);
+  --cds-ag: var(--src-antigravity);
+  --cds-ag-text: var(--src-antigravity-text);
+  --cds-ag-soft: var(--src-antigravity-soft);
+  --cds-ag-border: var(--src-antigravity-border);
+
+  /* 3B. 动态全局主题强调层（默认「全部」= 中性石墨，不抢多源流体图表的彩度） */
+  --accent-brand: #262624;
+  --accent-hover: #151515;
+  --accent-text: #1c1c1a;
+  --accent-light: #f2f1ed;
+  --accent-soft: rgba(38, 38, 36, 0.09);
+  --accent-border: rgba(38, 38, 36, 0.28);
+  --accent-contrast: #ffffff;
+  --accent-glow: rgba(38, 38, 36, 0.18);
+
+  /* 全局强调色桥接：让导航选中条/火花线/进度环/按钮/焦点环统一跟随当前数据源 */
+  --brand: var(--accent-brand);
+  --cds-clay: var(--accent-brand);
+  --cds-clay-hover: var(--accent-hover);
+  --cds-clay-light: var(--accent-light);
+  --cds-clay-soft: var(--accent-soft);
 
   --cds-surface-0: var(--cds-gray-20);
   --cds-surface-1: var(--cds-gray-10);
@@ -122,8 +159,8 @@
   /* 6. 焦点与交互填充 */
   --cds-focus-shadow:
     inset 0 0 0 1px var(--cds-surface-1),
-    0 0 0 1.5px var(--cds-clay),
-    0 0 6px 1px rgba(217, 119, 87, 0.25);
+    0 0 0 1.5px var(--accent-brand),
+    0 0 6px 1px var(--accent-glow);
   --cds-fill-ghost-hover: var(--cds-alpha-1);
   --cds-fill-ghost-selected: var(--cds-alpha-2);
   --cds-fill-secondary: var(--cds-alpha-2);
@@ -144,7 +181,7 @@
   /* 7. 文本 */
   --cds-text-primary: #151515;
   --cds-text-secondary: #525252;
-  --cds-text-muted: #8a8a8a;
+  --cds-text-muted: #787670;
 
   /* 8. 圆角 */
   --radius-xs: 0.125rem;
@@ -167,13 +204,12 @@
   --cds-ease-overshoot: cubic-bezier(0.34, 1.3, 0.64, 1);
   --cds-ease-decel: cubic-bezier(0.165, 0.84, 0.44, 1);
   --cds-ease-press: cubic-bezier(0.32, 0.72, 0, 1);
-  /* 15 阶物理弹簧（按钮按压/分段滑块） */
   --cds-spring-press: linear(
     0, 0.2459, 0.6526, 0.9468, 1.0764, 1.0915, 1.0585, 1.0219, 0.9993,
     0.9914, 0.9921, 0.9957, 0.9988, 1.0004, 1
   );
 
-  /* 10. 滚动渐隐（由组件按需覆写高度） */
+  /* 10. 滚动渐隐 */
   --cds-scroll-fade-top: 0px;
   --cds-scroll-fade-bottom: 0px;
 
@@ -182,6 +218,53 @@
     system-ui, -apple-system, "Segoe UI", "PingFang SC", "Hiragino Sans GB",
     "Microsoft YaHei", sans-serif;
   --cds-font-mono: ui-monospace, "SFMono-Regular", "Cascadia Code", Consolas, monospace;
+}
+
+/* ==========================================================================
+   浅色模式下的 4 个数据源全局主题覆写
+   ========================================================================== */
+:root[data-source="claude"] {
+  --accent-brand: #d46540;
+  --accent-hover: #c25124;
+  --accent-text: #c25124;
+  --accent-light: #fbf3ef;
+  --accent-soft: rgba(212, 101, 64, 0.12);
+  --accent-border: rgba(212, 101, 64, 0.36);
+  --accent-contrast: #ffffff;
+  --accent-glow: rgba(212, 101, 64, 0.25);
+}
+
+:root[data-source="dsh"] {
+  --accent-brand: #3b7bf0;
+  --accent-hover: #2563eb;
+  --accent-text: #2563eb;
+  --accent-light: #eff6ff;
+  --accent-soft: rgba(59, 123, 240, 0.12);
+  --accent-border: rgba(59, 123, 240, 0.36);
+  --accent-contrast: #ffffff;
+  --accent-glow: rgba(59, 123, 240, 0.24);
+}
+
+:root[data-source="antigravity"] {
+  --accent-brand: #11a593;
+  --accent-hover: #0d8a7b;
+  --accent-text: #0f766e;
+  --accent-light: #f0fdfa;
+  --accent-soft: rgba(17, 165, 147, 0.12);
+  --accent-border: rgba(17, 165, 147, 0.36);
+  --accent-contrast: #ffffff;
+  --accent-glow: rgba(17, 165, 147, 0.24);
+}
+
+:root[data-source="zcode"] {
+  --accent-brand: #7c4dff;
+  --accent-hover: #6d28d9;
+  --accent-text: #6d28d9;
+  --accent-light: #f5f3ff;
+  --accent-soft: rgba(124, 77, 255, 0.12);
+  --accent-border: rgba(124, 77, 255, 0.36);
+  --accent-contrast: #ffffff;
+  --accent-glow: rgba(124, 77, 255, 0.24);
 }
 
 /* ==========================================================================
@@ -196,16 +279,36 @@
   --cds-surface-3: var(--cds-gray-800);
   --cds-surface-popover: var(--cds-gray-750);
 
-  --cds-clay: #d97757;
-  --cds-clay-hover: #e08264;
-  --cds-clay-light: rgba(217, 119, 87, 0.15);
-  --cds-clay-soft: rgba(217, 119, 87, 0.16);
+  /* 深色固定数据源身份色 */
+  --src-claude: #df7b59;
+  --src-claude-text: #e68c6c;
+  --src-claude-soft: rgba(223, 123, 89, 0.17);
+  --src-claude-border: rgba(223, 123, 89, 0.44);
 
-  /* DSH 数据源标识：深色底直接用 103,158,254 本体，保持同一蓝紫色系 */
-  --cds-dsh: #679efe;
-  --cds-dsh-text: #679efe;
-  --cds-dsh-soft: rgba(103, 158, 254, 0.20);
-  --cds-dsh-border: rgba(103, 158, 254, 0.45);
+  --src-dsh: #679efe;
+  --src-dsh-text: #79abff;
+  --src-dsh-soft: rgba(103, 158, 254, 0.19);
+  --src-dsh-border: rgba(103, 158, 254, 0.45);
+
+  --src-antigravity: #2dd4bf;
+  --src-antigravity-text: #38e0ca;
+  --src-antigravity-soft: rgba(45, 212, 191, 0.17);
+  --src-antigravity-border: rgba(45, 212, 191, 0.42);
+
+  --src-zcode: #a68bf8;
+  --src-zcode-text: #b7a0ff;
+  --src-zcode-soft: rgba(166, 139, 248, 0.18);
+  --src-zcode-border: rgba(166, 139, 248, 0.44);
+
+  /* 深色默认「全部」= 中性钛白，克制且衬托多源流体图表 */
+  --accent-brand: #e4e3de;
+  --accent-hover: #f5f5f2;
+  --accent-text: #f0efe9;
+  --accent-light: rgba(228, 227, 222, 0.14);
+  --accent-soft: rgba(228, 227, 222, 0.12);
+  --accent-border: rgba(228, 227, 222, 0.30);
+  --accent-contrast: #151515;
+  --accent-glow: rgba(228, 227, 222, 0.24);
 
   --cds-alpha-0: hsla(0, 0%, 100%, 0);
   --cds-alpha-1: hsla(0, 0%, 100%, 0.05);
@@ -216,7 +319,6 @@
   --cds-border: var(--cds-alpha-2);
   --cds-border-strong: var(--cds-alpha-3);
 
-  /* 双环倒角：内高光 1px，外环 0 */
   --cds-ring-inner: 1px;
   --cds-ring-outer: 0px;
   --cds-ring-color: rgba(255, 255, 255, 0.1);
@@ -234,8 +336,8 @@
 
   --cds-focus-shadow:
     inset 0 0 0 1px var(--cds-surface-1),
-    0 0 0 1.5px var(--cds-clay),
-    0 0 8px 2px rgba(217, 119, 87, 0.35);
+    0 0 0 1.5px var(--accent-brand),
+    0 0 8px 2px var(--accent-glow);
   --cds-fill-ghost-hover: var(--cds-alpha-1);
   --cds-fill-ghost-selected: var(--cds-alpha-2);
   --cds-fill-secondary: var(--cds-alpha-2);
@@ -246,7 +348,6 @@
   --cds-segmented-track: rgba(255, 255, 255, 0.08);
   --cds-segmented-thumb: #2c2c2a;
 
-  /* 导航滑块：深色下靠 7% 白与内高光抬起，不叠重阴影 */
   --cds-nav-pill: hsla(0, 0%, 100%, 0.07);
   --cds-nav-pill-hover: hsla(0, 0%, 100%, 0.04);
   --cds-nav-pill-shadow:
@@ -255,8 +356,52 @@
 
   --cds-text-primary: #f5f5f5;
   --cds-text-secondary: #a3a3a3;
-  /* 有意偏离 CDS 的 #666：11px 标签在 #151515 上对比不足 */
   --cds-text-muted: #8a8a8a;
+}
+
+/* 深色模式下的 4 个数据源全局主题覆写 */
+.dark[data-source="claude"] {
+  --accent-brand: #df7b59;
+  --accent-hover: #e78b6b;
+  --accent-text: #e68c6c;
+  --accent-light: rgba(223, 123, 89, 0.15);
+  --accent-soft: rgba(223, 123, 89, 0.16);
+  --accent-border: rgba(223, 123, 89, 0.42);
+  --accent-contrast: #191412;
+  --accent-glow: rgba(223, 123, 89, 0.34);
+}
+
+.dark[data-source="dsh"] {
+  --accent-brand: #679efe;
+  --accent-hover: #82b0ff;
+  --accent-text: #79abff;
+  --accent-light: rgba(103, 158, 254, 0.16);
+  --accent-soft: rgba(103, 158, 254, 0.18);
+  --accent-border: rgba(103, 158, 254, 0.45);
+  --accent-contrast: #0f172a;
+  --accent-glow: rgba(103, 158, 254, 0.34);
+}
+
+.dark[data-source="antigravity"] {
+  --accent-brand: #2dd4bf;
+  --accent-hover: #5eead4;
+  --accent-text: #38e0ca;
+  --accent-light: rgba(45, 212, 191, 0.15);
+  --accent-soft: rgba(45, 212, 191, 0.16);
+  --accent-border: rgba(45, 212, 191, 0.42);
+  --accent-contrast: #0b1917;
+  --accent-glow: rgba(45, 212, 191, 0.34);
+}
+
+.dark[data-source="zcode"] {
+  --accent-brand: #a68bf8;
+  --accent-hover: #bea7ff;
+  --accent-text: #b7a0ff;
+  --accent-light: rgba(166, 139, 248, 0.16);
+  --accent-soft: rgba(166, 139, 248, 0.17);
+  --accent-border: rgba(166, 139, 248, 0.44);
+  --accent-contrast: #161124;
+  --accent-glow: rgba(166, 139, 248, 0.34);
 }
 
 /* 高分屏发丝细线补偿 */

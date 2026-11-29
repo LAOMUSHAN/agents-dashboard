@@ -182,6 +182,9 @@ pub struct TrendPoint {
     /// 该桶内解码速度(tok/s),口径同上;无配对数据时为 None
     pub decode_tokens_per_sec: Option<f64>,
     pub cost: f64,
+    /// 各来源在该桶内的总 Token（input + output），用于按占比融合着色
+    #[serde(default)]
+    pub by_source: BTreeMap<String, i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -285,6 +288,9 @@ pub struct ProjectStat {
     pub cost_cny: f64,
     /// 该时间范围内 status='error' 的请求数(含被主统计过滤掉的非 completed 行)
     pub errors: i64,
+    /// 各来源在该项目下的总 Token（input + output）
+    #[serde(default)]
+    pub by_source: BTreeMap<String, i64>,
 }
 
 /// 供应商下单个模型的明细(前端展开行用)
@@ -310,6 +316,8 @@ pub struct ProviderModelStat {
     pub currency: Option<String>,
     /// 该模型是否在价格表里配置了单价(与按模型视图同一口径,false 时显示「未配置价格」)
     pub priced: bool,
+    /// 该供应商下该模型的错误请求数
+    pub errors: i64,
 }
 
 /// 按供应商(provider_id)汇总的统计;name 来自 zcode 配置文件,未收录时等于 provider_id
@@ -452,7 +460,7 @@ pub struct LatencyStat {
     pub decode_tokens_per_sec: Option<f64>,
 }
 
-/// 活跃热力图单元格:本地日期 + 小时 + 总 Token
+/// 活跃热力图单元格:本地日期 + 小时 + 总 Token + 各来源拆分
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HeatCell {
@@ -464,6 +472,9 @@ pub struct HeatCell {
     pub hour: i64,
     /// 输入 + 输出(缓存读写是输入子集,不叠加)
     pub tokens: i64,
+    /// 各来源在该小时内的总 Token（仅含非零项）
+    #[serde(default)]
+    pub by_source: BTreeMap<String, i64>,
 }
 
 /// 月粒度趋势点;bucket 格式 "YYYY-MM"
@@ -479,6 +490,9 @@ pub struct MonthPoint {
     pub tokens_per_sec: Option<f64>,
     pub decode_tokens_per_sec: Option<f64>,
     pub cost: f64,
+    /// 各来源在该月内的总 Token（input + output）
+    #[serde(default)]
+    pub by_source: BTreeMap<String, i64>,
 }
 
 /// 单个来源对实时总速度的贡献。

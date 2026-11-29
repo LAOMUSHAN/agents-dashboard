@@ -7,9 +7,24 @@ import { SourceBadge } from "./SourceBadge";
  * 模型延迟：每个模型一张横向卡片，指标用自适应网格排布。
  * 窄窗口自动换行，不出现横向滚动条，也不靠固定列宽硬挤。
  */
-export function LatencyPanel({ stats }: { stats: LatencyStat[] }) {
+export function LatencyPanel({
+  stats,
+  capabilities = [],
+}: {
+  stats: LatencyStat[];
+  capabilities?: string[];
+}) {
+  const hasAgTiming =
+    capabilities.includes("antigravityTiming") || stats.some((m) => m.source === "antigravity");
   return (
-    <Panel title="模型延迟" sub="端到端耗时 · 首 token 延迟">
+    <Panel
+      title="模型延迟"
+      sub={
+        hasAgTiming
+          ? "端到端耗时 · 首 token 延迟（Antigravity 首 token 含思考段，解码速度口径有差异）"
+          : "端到端耗时 · 首 token 延迟"
+      }
+    >
       {stats.length === 0 ? (
         <div className="px-2 py-10 text-center text-[13px] text-muted-foreground">
           该时间范围内没有数据

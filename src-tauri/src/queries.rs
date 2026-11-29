@@ -489,13 +489,14 @@ pub fn get_token_rate(
     })
 }
 
-/// 来源固定展示顺序：zcode → DSH → Claude → 其他（按名称）
+/// 来源固定展示顺序：zcode → DSH → Claude → Antigravity → 其他（按名称）
 fn source_rank(source: &str) -> u8 {
     match source {
         "zcode" => 0,
         "dsh" => 1,
         "claude" => 2,
-        _ => 3,
+        "antigravity" => 3,
+        _ => 4,
     }
 }
 
@@ -614,9 +615,44 @@ fn bucket_model_rows(
     Ok((rows, params))
 }
 
+/// 按「时间桶 × 来源」汇总总 Token（input + output），用于趋势柱状图按占比融合着色
+fn bucket_source_tokens(
+    conn: &Connection,
+    range: &Range,
+    bucket_expr: &str,
+) -> rusqlite::Result<HashMap<String, BTreeMap<String, i64>>> {
+    let (where_sql, params) = build_where(range);
+    let rows = query_rows(
+        conn,
+        &format!(
+            "SELECT {bucket_expr} AS bucket,
+                    mu.source AS source,
+                    SUM(COALESCE(mu.input_tokens, 0) + COALESCE(mu.output_tokens, 0)) AS tokens
+             FROM model_usage mu {where_sql}
+             GROUP BY bucket, mu.source"
+        ),
+        &params,
+        |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<i64>>(2)?.unwrap_or(0),
+            ))
+        },
+    )?;
+    let mut map: HashMap<String, BTreeMap<String, i64>> = HashMap::new();
+    for (bucket, source, tokens) in rows {
+        if tokens > 0 {
+            *map.entry(bucket).or_default().entry(source).or_insert(0) += tokens;
+        }
+    }
+    Ok(map)
+}
+
 pub fn get_trend(conn: &Connection, range: &Range, pricing_path: &std::path::Path) -> rusqlite::Result<Vec<TrendPoint>> {
     let buckets = resolve_buckets(range, earliest_timestamp(conn)?);
     let (rows, _params) = bucket_model_rows(conn, range, "", "", buckets.bucket_expr)?;
+    let source_by_bucket = bucket_source_tokens(conn, range, buckets.bucket_expr)?;
 
     // 逐请求计价(含峰谷/长上下文),再按时间桶聚合
     let cfg = pricing::load(pricing_path);
@@ -634,6 +670,7 @@ pub fn get_trend(conn: &Connection, range: &Range, pricing_path: &std::path::Pat
             tokens_per_sec: None,
             decode_tokens_per_sec: None,
             cost: 0.0,
+            by_source: source_by_bucket.get(&r.bucket).cloned().unwrap_or_default(),
         });
         point.input_tokens += r.input_tokens;
         point.output_tokens += r.output_tokens;
@@ -657,6 +694,7 @@ pub fn get_trend(conn: &Connection, range: &Range, pricing_path: &std::path::Pat
             tokens_per_sec: None,
             decode_tokens_per_sec: None,
             cost: 0.0,
+            by_source: BTreeMap::new(),
         });
         if let Some(&(o, d, do_, dd)) = speed.get(bucket) {
             point.tokens_per_sec = weighted_tokens_per_sec(o, Some(d));
@@ -1120,10 +1158,36 @@ pub fn get_project_stats(conn: &Connection, range: &Range, pricing_path: &std::p
     )?;
     let errors_by_dir: HashMap<String, i64> = err_rows.into_iter().collect();
 
+    let src_rows = query_rows(
+        conn,
+        &format!(
+            "SELECT {PROJECT_DIR} AS directory,
+                    mu.source AS source,
+                    SUM(COALESCE(mu.input_tokens, 0) + COALESCE(mu.output_tokens, 0)) AS tokens
+             {FROM_CLAUSE} {where_sql}
+             GROUP BY {PROJECT_DIR}, mu.source"
+        ),
+        &params,
+        |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<i64>>(2)?.unwrap_or(0),
+            ))
+        },
+    )?;
+    let mut source_by_dir: HashMap<String, BTreeMap<String, i64>> = HashMap::new();
+    for (dir, source, tokens) in src_rows {
+        if tokens > 0 {
+            *source_by_dir.entry(dir).or_default().entry(source).or_insert(0) += tokens;
+        }
+    }
+
     Ok(rows
         .into_iter()
         .map(|(directory, requests, sessions, input_tokens, output_tokens, cache_read_tokens, cache_create_tokens, total_tokens, duration_ms, decode_duration_ms, decode_output_tokens, avg_ttft_ms)| {
             let (cost_usd, cost_cny) = agg.split(&directory, rate);
+            let by_source = source_by_dir.remove(&directory).unwrap_or_default();
             let mut s = ProjectStat {
                 name: base_name(&directory),
                 cost: cost_usd + cost_cny / rate,
@@ -1141,6 +1205,7 @@ pub fn get_project_stats(conn: &Connection, range: &Range, pricing_path: &std::p
                 decode_tokens_per_sec: None,
                 avg_ttft_ms,
                 errors: 0,
+                by_source,
             };
             s.tokens_per_sec = weighted_tokens_per_sec(s.output_tokens, Some(duration_ms));
             s.decode_tokens_per_sec = weighted_tokens_per_sec(decode_output_tokens, Some(decode_duration_ms));
@@ -1256,6 +1321,26 @@ pub fn get_provider_stats(
         },
     )?;
 
+    // 错误数不过滤状态单独统计(与错误分析面板口径一致)：同时按供应商与「供应商 × 模型」统计
+    let (conds, err_params) = range_conds("mu.started_at", range);
+    let err_where = if conds.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {}", conds.join(" AND "))
+    };
+    let pm_err_rows = query_rows(
+        conn,
+        &format!(
+            "SELECT mu.provider_id || char(31) || mu.model_id AS k,
+                    SUM(mu.status = 'error') AS errors
+             FROM model_usage mu {err_where}
+             GROUP BY mu.provider_id, mu.model_id"
+        ),
+        &err_params,
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0))),
+    )?;
+    let errors_by_pm: HashMap<String, i64> = pm_err_rows.into_iter().collect();
+
     // 逐请求计价后按「供应商 × 模型」聚合(供应商总额 = 其下模型之和);
     // 同时留一份按供应商的人民币金额,供应商可能同时挂两种币种定价的模型
     let cfg = pricing::load(pricing_path);
@@ -1293,19 +1378,13 @@ pub fn get_provider_stats(
             cost,
             currency,
             priced: !agg.unpriced.contains(&r.model_id),
+            errors: errors_by_pm.get(&pm_key).copied().unwrap_or(0),
         });
     }
     for models in models_by_provider.values_mut() {
         models.sort_by(|a, b| b.total_tokens.cmp(&a.total_tokens));
     }
 
-    // 错误数不过滤状态单独统计(与错误分析面板口径一致)
-    let (conds, err_params) = range_conds("mu.started_at", range);
-    let err_where = if conds.is_empty() {
-        String::new()
-    } else {
-        format!("WHERE {}", conds.join(" AND "))
-    };
     let err_rows = query_rows(
         conn,
         &format!(
@@ -1762,7 +1841,7 @@ pub fn get_latency_stats(conn: &Connection, range: &Range) -> rusqlite::Result<V
     Ok(result)
 }
 
-/// 活跃热力图:日期 × 小时的总 Token(本地时间,含所有状态——反映活跃度而非成功量)
+/// 活跃热力图:日期 × 小时的总 Token 与各来源拆分(本地时间,含所有状态——反映活跃度而非成功量)
 pub fn get_activity_heatmap(conn: &Connection, range: &Range) -> rusqlite::Result<Vec<HeatCell>> {
     let (conds, params) = range_conds("mu.started_at", range);
     let where_sql = if conds.is_empty() {
@@ -1776,43 +1855,49 @@ pub fn get_activity_heatmap(conn: &Connection, range: &Range) -> rusqlite::Resul
             "SELECT date(mu.started_at/1000, 'unixepoch', 'localtime') AS day,
                     CAST(strftime('%w', mu.started_at/1000, 'unixepoch', 'localtime') AS INTEGER) AS dow,
                     CAST(strftime('%H', mu.started_at/1000, 'unixepoch', 'localtime') AS INTEGER) AS hour,
-                    SUM(mu.input_tokens + mu.output_tokens) AS tokens
+                    mu.source AS source,
+                    SUM(COALESCE(mu.input_tokens, 0) + COALESCE(mu.output_tokens, 0)) AS tokens
              FROM model_usage mu {where_sql}
-             GROUP BY day, hour
+             GROUP BY day, hour, mu.source
              ORDER BY day, hour"
         ),
         &params,
         |r| {
-            Ok(HeatCell {
-                day: r.get(0)?,
-                dow: r.get(1)?,
-                hour: r.get(2)?,
-                tokens: r.get(3)?,
-            })
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<i64>>(4)?.unwrap_or(0),
+            ))
         },
     )?;
-    Ok(rows)
+    let mut cells: BTreeMap<(String, i64), HeatCell> = BTreeMap::new();
+    for (day, dow, hour, source, tokens) in rows {
+        let cell = cells.entry((day.clone(), hour)).or_insert_with(|| HeatCell {
+            day,
+            dow,
+            hour,
+            tokens: 0,
+            by_source: BTreeMap::new(),
+        });
+        cell.tokens += tokens;
+        if tokens > 0 {
+            *cell.by_source.entry(source).or_insert(0) += tokens;
+        }
+    }
+    Ok(cells.into_values().collect())
 }
 
-/// 月粒度趋势:月分桶 + 按模型折算费用,模式同 get_trend(含两种加权速度)
+/// 月粒度趋势:月分桶 + 按模型折算费用 + 各来源 Token 拆分,模式同 get_trend(含两种加权速度)
 pub fn get_monthly_trend(conn: &Connection, range: &Range, pricing_path: &std::path::Path) -> rusqlite::Result<Vec<MonthPoint>> {
-    let (rows, _params) = bucket_model_rows(
-        conn,
-        range,
-        "",
-        "",
-        "strftime('%Y-%m', mu.started_at/1000, 'unixepoch', 'localtime')",
-    )?;
+    let month_expr = "strftime('%Y-%m', mu.started_at/1000, 'unixepoch', 'localtime')";
+    let (rows, _params) = bucket_model_rows(conn, range, "", "", month_expr)?;
+    let source_by_month = bucket_source_tokens(conn, range, month_expr)?;
 
     // 逐请求计价(含峰谷/长上下文),再按月桶聚合
     let cfg = pricing::load(pricing_path);
-    let cost_by_month = cost_rows(
-        conn,
-        range,
-        &cfg,
-        "strftime('%Y-%m', mu.started_at/1000, 'unixepoch', 'localtime')",
-        false,
-    )?;
+    let cost_by_month = cost_rows(conn, range, &cfg, month_expr, false)?;
     let mut by_month: BTreeMap<String, MonthPoint> = BTreeMap::new();
     let mut speed: BTreeMap<String, (i64, i64, i64, i64)> = BTreeMap::new();
     for r in &rows {
@@ -1826,6 +1911,7 @@ pub fn get_monthly_trend(conn: &Connection, range: &Range, pricing_path: &std::p
             tokens_per_sec: None,
             decode_tokens_per_sec: None,
             cost: 0.0,
+            by_source: source_by_month.get(&r.bucket).cloned().unwrap_or_default(),
         });
         point.requests += 1;
         point.input_tokens += r.input_tokens;
@@ -2393,6 +2479,61 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// 活跃时段与趋势分源拆分守恒：同小时/同桶下多个来源的 by_source 之和等于总 tokens
+    #[test]
+    fn activity_and_trend_by_source_conserve_tokens() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session(id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT);
+             CREATE TABLE model_usage(
+                session_id TEXT, status TEXT, started_at INTEGER, duration_ms INTEGER,
+                time_to_first_token_ms INTEGER, input_tokens INTEGER, output_tokens INTEGER,
+                cache_read_input_tokens INTEGER, cache_creation_input_tokens INTEGER,
+                model_id TEXT, provider_id TEXT, source TEXT
+             );
+             INSERT INTO session VALUES ('s1', NULL, '/proj/a');
+             INSERT INTO model_usage VALUES
+                ('s1','completed',1764403200000,2000,500,300,200,0,0,'claude-opus','cc:anthropic','claude'),
+                ('s1','completed',1764403260000,1500,400,400,100,0,0,'gemini-3-pro','ag:google','antigravity'),
+                ('s1','completed',1764403320000,1000,300,200,50,0,0,'deepseek','dsh:ds','dsh');",
+        )
+        .unwrap();
+
+        let range = Range {
+            from: Some(1764403200000),
+            to: Some(1764403600000),
+        };
+        let cells = get_activity_heatmap(&conn, &range).unwrap();
+        assert_eq!(cells.len(), 1);
+        let c = &cells[0];
+        assert_eq!(c.tokens, 1250);
+        assert_eq!(c.by_source.get("claude"), Some(&500));
+        assert_eq!(c.by_source.get("antigravity"), Some(&500));
+        assert_eq!(c.by_source.get("dsh"), Some(&250));
+        assert_eq!(c.by_source.values().sum::<i64>(), c.tokens);
+
+        let path = std::env::temp_dir().join("agents-dashboard-test-by-source-pricing.json");
+        let trend = get_trend(&conn, &range, &path).unwrap();
+        assert_eq!(trend.len(), 1);
+        assert_eq!(trend[0].by_source.get("claude"), Some(&500));
+        assert_eq!(trend[0].by_source.get("antigravity"), Some(&500));
+        assert_eq!(trend[0].by_source.values().sum::<i64>(), trend[0].input_tokens + trend[0].output_tokens);
+
+        let monthly = get_monthly_trend(&conn, &range, &path).unwrap();
+        assert_eq!(monthly.len(), 1);
+        assert_eq!(monthly[0].by_source.values().sum::<i64>(), monthly[0].input_tokens + monthly[0].output_tokens);
+
+        let projects = get_project_stats(&conn, &range, &path).unwrap();
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].by_source.get("claude"), Some(&500));
+        assert_eq!(projects[0].by_source.get("antigravity"), Some(&500));
+        assert_eq!(projects[0].by_source.get("dsh"), Some(&250));
+        assert_eq!(
+            projects[0].by_source.values().sum::<i64>(),
+            projects[0].input_tokens + projects[0].output_tokens
+        );
     }
 }
 

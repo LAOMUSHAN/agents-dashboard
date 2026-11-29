@@ -201,6 +201,78 @@ pub struct DshIndexer {
     last_error: Option<String>,
 }
 
+/// 兜底创建 DSH 索引表，保证尚未扫描 DSH 时统一查询视图也能创建。
+pub fn ensure_tables(conn: &Connection) -> Result<(), AppError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS dsh_files (
+            dir TEXT PRIMARY KEY,
+            path TEXT NOT NULL,
+            format TEXT NOT NULL,
+            size INTEGER NOT NULL,
+            mtime INTEGER NOT NULL,
+            session_id TEXT,
+            indexed_at INTEGER NOT NULL,
+            last_error TEXT
+         );
+         CREATE TABLE IF NOT EXISTS dsh_session (
+            id TEXT PRIMARY KEY,
+            raw_id TEXT,
+            parent_id TEXT,
+            directory TEXT NOT NULL,
+            title TEXT,
+            task_type TEXT,
+            origin TEXT,
+            agent TEXT,
+            time_created INTEGER NOT NULL,
+            time_updated INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS dsh_model_usage (
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            turn INTEGER NOT NULL,
+            step INTEGER NOT NULL,
+            model_id TEXT NOT NULL,
+            provider_id TEXT NOT NULL,
+            agent TEXT,
+            status TEXT NOT NULL,
+            started_at INTEGER NOT NULL,
+            completed_at INTEGER,
+            duration_ms INTEGER,
+            time_to_first_token_ms INTEGER,
+            input_tokens INTEGER NOT NULL DEFAULT 0,
+            output_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_read_input_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_creation_input_tokens INTEGER NOT NULL DEFAULT 0,
+            reasoning_tokens INTEGER,
+            retry_count INTEGER NOT NULL DEFAULT 0,
+            cancelled_by_user INTEGER NOT NULL DEFAULT 0,
+            context_exceeded INTEGER NOT NULL DEFAULT 0,
+            error_type TEXT,
+            error_code TEXT,
+            error_message TEXT
+         );
+         CREATE INDEX IF NOT EXISTS idx_dsh_mu_started ON dsh_model_usage(started_at);
+         CREATE INDEX IF NOT EXISTS idx_dsh_mu_session ON dsh_model_usage(session_id);
+         CREATE INDEX IF NOT EXISTS idx_dsh_mu_model ON dsh_model_usage(model_id);
+         CREATE TABLE IF NOT EXISTS dsh_tool_usage (
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            tool_call_id TEXT,
+            tool_name TEXT NOT NULL,
+            status TEXT NOT NULL,
+            started_at INTEGER NOT NULL,
+            completed_at INTEGER,
+            duration_ms INTEGER
+         );
+         CREATE INDEX IF NOT EXISTS idx_dsh_tool_session ON dsh_tool_usage(session_id);",
+    )?;
+    Ok(())
+}
+
 impl DshIndexer {
     pub fn new(root: PathBuf, db_path: PathBuf) -> Self {
         DshIndexer {
@@ -397,73 +469,7 @@ impl DshIndexer {
              DROP TABLE IF EXISTS dsh_tool_usage;
              DROP TABLE IF EXISTS meta;",
         )?;
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS meta (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS dsh_files (
-                dir TEXT PRIMARY KEY,
-                path TEXT NOT NULL,
-                format TEXT NOT NULL,
-                size INTEGER NOT NULL,
-                mtime INTEGER NOT NULL,
-                session_id TEXT,
-                indexed_at INTEGER NOT NULL,
-                last_error TEXT
-             );
-             CREATE TABLE IF NOT EXISTS dsh_session (
-                id TEXT PRIMARY KEY,
-                raw_id TEXT,
-                parent_id TEXT,
-                directory TEXT NOT NULL,
-                title TEXT,
-                task_type TEXT,
-                origin TEXT,
-                agent TEXT,
-                time_created INTEGER NOT NULL,
-                time_updated INTEGER NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS dsh_model_usage (
-                id TEXT PRIMARY KEY,
-                session_id TEXT NOT NULL,
-                turn INTEGER NOT NULL,
-                step INTEGER NOT NULL,
-                model_id TEXT NOT NULL,
-                provider_id TEXT NOT NULL,
-                agent TEXT,
-                status TEXT NOT NULL,
-                started_at INTEGER NOT NULL,
-                completed_at INTEGER,
-                duration_ms INTEGER,
-                time_to_first_token_ms INTEGER,
-                input_tokens INTEGER NOT NULL DEFAULT 0,
-                output_tokens INTEGER NOT NULL DEFAULT 0,
-                cache_read_input_tokens INTEGER NOT NULL DEFAULT 0,
-                cache_creation_input_tokens INTEGER NOT NULL DEFAULT 0,
-                reasoning_tokens INTEGER,
-                retry_count INTEGER NOT NULL DEFAULT 0,
-                cancelled_by_user INTEGER NOT NULL DEFAULT 0,
-                context_exceeded INTEGER NOT NULL DEFAULT 0,
-                error_type TEXT,
-                error_code TEXT,
-                error_message TEXT
-             );
-             CREATE INDEX IF NOT EXISTS idx_dsh_mu_started ON dsh_model_usage(started_at);
-             CREATE INDEX IF NOT EXISTS idx_dsh_mu_session ON dsh_model_usage(session_id);
-             CREATE INDEX IF NOT EXISTS idx_dsh_mu_model ON dsh_model_usage(model_id);
-             CREATE TABLE IF NOT EXISTS dsh_tool_usage (
-                id TEXT PRIMARY KEY,
-                session_id TEXT NOT NULL,
-                tool_call_id TEXT,
-                tool_name TEXT NOT NULL,
-                status TEXT NOT NULL,
-                started_at INTEGER NOT NULL,
-                completed_at INTEGER,
-                duration_ms INTEGER
-             );
-             CREATE INDEX IF NOT EXISTS idx_dsh_tool_session ON dsh_tool_usage(session_id);",
-        )?;
+        ensure_tables(conn)?;
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(())
     }

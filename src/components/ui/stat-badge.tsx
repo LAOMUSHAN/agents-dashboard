@@ -1,14 +1,18 @@
 import type { ReactNode } from "react";
 import { cn } from "@/lib/utils";
 
-export type BadgeTone = "ok" | "err" | "warn" | "info" | "dsh" | "muted";
+export type BadgeTone = "ok" | "err" | "warn" | "info" | "claude" | "dsh" | "ag" | "zcode" | "muted";
 
 const TONES: Record<BadgeTone, string> = {
   ok: "bg-success/12 text-success border-success/25",
   err: "bg-danger/12 text-danger border-danger/25",
   warn: "bg-warn/14 text-warn border-warn/25",
-  info: "bg-clay-soft text-clay border-clay/25",
-  dsh: "bg-dsh-soft text-dsh-text border-dsh-border",
+  info: "bg-clay-soft text-accent-text border-accent-border",
+  /* 以下四项严格绑定固定身份色层（--src-*），绝不随切源主题漂移 */
+  claude: "bg-src-claude-soft text-src-claude-text border-src-claude-border",
+  dsh: "bg-src-dsh-soft text-src-dsh-text border-src-dsh-border",
+  ag: "bg-src-ag-soft text-src-ag-text border-src-ag-border",
+  zcode: "bg-src-zcode-soft text-src-zcode-text border-src-zcode-border",
   muted: "bg-muted text-muted-foreground border-transparent",
 };
 

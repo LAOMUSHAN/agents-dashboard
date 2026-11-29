@@ -92,6 +92,8 @@ export interface TrendPoint {
   /** 该桶内解码速度(tok/s),口径同上;无配对数据时为 null */
   decodeTokensPerSec: number | null;
   cost: number;
+  /** 各来源在该桶内的总 Token（input + output），用于按占比融合着色 */
+  bySource?: Record<string, number>;
 }
 
 /** 按模型拆分的趋势点;models 覆盖该桶内出现过的所有模型 */
@@ -155,6 +157,8 @@ export interface ProjectStat {
   costCny: number;
   /** 该时间范围内 status='error' 的请求数(含被主统计过滤掉的非 completed 行);0 时前端显示 "—" */
   errors: number;
+  /** 各来源在该项目下的总 Token（input + output） */
+  bySource?: Record<string, number>;
 }
 
 /** 供应商下单个模型的明细(前端展开行用) */
@@ -178,6 +182,8 @@ export interface ProviderModelStat {
   currency?: string | null;
   /** 该模型是否配置了单价;false 时展开行也显示「未配置价格」 */
   priced: boolean;
+  /** 该供应商下该模型的错误请求数 */
+  errors: number;
 }
 
 /** 按供应商(provider_id)汇总的统计;name 来自 zcode 配置文件,未收录时等于 providerId */
@@ -254,8 +260,8 @@ export interface RequestLogResponse {
   pageSize: number;
 }
 
-/** 数据源：zcode / DSH / Claude Code；"all" 是查询范围而不是一个源 */
-export type SourceId = "zcode" | "dsh" | "claude";
+/** 数据源：zcode / DSH / Claude Code / Antigravity；"all" 是查询范围而不是一个源 */
+export type SourceId = "zcode" | "dsh" | "claude" | "antigravity";
 export type SourceFilter = "all" | SourceId;
 
 /** 各数据源的可用性 / 新鲜度 */
@@ -421,7 +427,7 @@ export interface LatencyStat {
   decodeTokensPerSec: number | null;
 }
 
-/** 活跃热力图单元格:本地日期 + 小时 + 总 Token */
+/** 活跃热力图单元格:本地日期 + 小时 + 总 Token + 各来源拆分 */
 export interface HeatCell {
   /** 本地日期 YYYY-MM-DD */
   day: string;
@@ -431,6 +437,8 @@ export interface HeatCell {
   hour: number;
   /** 输入 + 输出(缓存读写是输入子集,不叠加) */
   tokens: number;
+  /** 各来源在该小时内的总 Token（仅含非零项） */
+  bySource?: Record<string, number>;
 }
 
 /** 月粒度趋势点;bucket 格式 "YYYY-MM" */
@@ -444,5 +452,7 @@ export interface MonthPoint {
   tokensPerSec: number | null;
   decodeTokensPerSec: number | null;
   cost: number;
+  /** 各来源在该月内的总 Token（input + output） */
+  bySource?: Record<string, number>;
 }
 

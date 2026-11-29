@@ -2,6 +2,17 @@ import type { ErrorStats } from "../../shared/types";
 import { fmtNumber, fmtPercent } from "../format";
 import { PartyPopper } from "lucide-react";
 import { Panel } from "./ui/panel";
+import {
+  EmptyDash,
+  TABLE_BASE,
+  TD_BASE,
+  TD_NUM,
+  THEAD_PLAIN,
+  TH_BASE,
+  TH_NUM,
+  TR_ROW,
+} from "./ui/data-table";
+import { cn } from "@/lib/utils";
 
 const ZERO: ErrorStats = {
   total: 0,
@@ -38,23 +49,26 @@ export function ErrorPanel({ stats }: { stats: ErrorStats | null }) {
         <Chip label="上下文超限" value={fmtNumber(s.contextExceeded)} />
       </div>
       <div className="overflow-x-auto">
-        <table className="w-full border-separate border-spacing-0">
-          <thead>
-            <tr className="border-b border-border">
-              <th className="px-2 py-2 text-left text-[11px] font-medium text-muted-foreground">类型</th>
-              <th className="px-2 py-2 text-left text-[11px] font-medium text-muted-foreground">错误码</th>
-              <th className="px-2 py-2 text-right text-[11px] font-medium text-muted-foreground">次数</th>
-              <th className="px-2 py-2 text-left text-[11px] font-medium text-muted-foreground">最近错误消息</th>
+        <table className={TABLE_BASE}>
+          <thead className={THEAD_PLAIN}>
+            <tr>
+              <th className={cn(TH_BASE, "text-left")}>类型</th>
+              <th className={cn(TH_BASE, "text-left")}>错误码</th>
+              <th className={TH_NUM}>次数</th>
+              <th className={cn(TH_BASE, "text-left")}>最近错误消息</th>
             </tr>
           </thead>
           <tbody>
             {s.groups.map((g, i) => (
-              <tr key={i} className="border-b border-border/60 transition-colors last:border-0 hover:bg-accent/50">
-                <td className="px-2 py-1.5 font-mono text-xs">{g.errorType || "-"}</td>
-                <td className="px-2 py-1.5 font-mono text-xs">{g.errorCode || "-"}</td>
-                <td className="px-2 py-1.5 text-right text-[13px] tabular-nums">{fmtNumber(g.count)}</td>
-                <td className="max-w-0 truncate px-2 py-1.5 text-[13px] text-muted-foreground" title={g.sampleMessage ?? undefined}>
-                  {g.sampleMessage || "-"}
+              <tr key={i} className={TR_ROW}>
+                <td className={cn(TD_BASE, "font-mono text-[11.5px]")}>{g.errorType || <EmptyDash />}</td>
+                <td className={cn(TD_BASE, "font-mono text-[11.5px]")}>{g.errorCode || <EmptyDash />}</td>
+                <td className={TD_NUM}>{fmtNumber(g.count)}</td>
+                <td
+                  className={cn(TD_BASE, "max-w-0 truncate text-muted-foreground")}
+                  title={g.sampleMessage ?? undefined}
+                >
+                  {g.sampleMessage || <EmptyDash />}
                 </td>
               </tr>
             ))}

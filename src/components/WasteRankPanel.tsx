@@ -4,6 +4,16 @@ import { cn } from "@/lib/utils";
 import { fmtPercent, fmtTokens } from "../format";
 import { Panel } from "./ui/panel";
 import { Segmented } from "./ui/segmented";
+import {
+  EmptyDash,
+  TABLE_BASE,
+  TD_BASE,
+  TD_NUM,
+  THEAD_PLAIN,
+  TH_BASE,
+  TH_NUM,
+  TR_ROW,
+} from "./ui/data-table";
 
 type Dim = "project" | "model" | "provider";
 
@@ -133,25 +143,25 @@ export function WasteRankPanel({
       actions={<Segmented value={dim} options={DIMS} onChange={setDim} />}
     >
       <div className="overflow-x-auto">
-        <table className="w-full border-separate border-spacing-0">
-          <thead>
-            <tr className="border-b border-border">
-              <th className="px-2 py-2 text-left text-[11px] font-medium text-muted-foreground">名称</th>
-              <th className="w-36 px-2 py-2 text-right text-[11px] font-medium text-muted-foreground">指数</th>
-              <th className="px-2 py-2 text-right text-[11px] font-medium text-muted-foreground">命中率</th>
-              <th className="px-2 py-2 text-right text-[11px] font-medium text-muted-foreground">输出占比</th>
-              <th className="px-2 py-2 text-right text-[11px] font-medium text-muted-foreground">输入</th>
-              <th className="px-2 py-2 text-right text-[11px] font-medium text-muted-foreground">输出</th>
-              <th className="px-2 py-2 text-left text-[11px] font-medium text-muted-foreground">建议</th>
+        <table className={TABLE_BASE}>
+          <thead className={THEAD_PLAIN}>
+            <tr>
+              <th className={cn(TH_BASE, "text-left")}>名称</th>
+              <th className={cn(TH_NUM, "w-36")}>指数</th>
+              <th className={TH_NUM}>命中率</th>
+              <th className={TH_NUM}>输出占比</th>
+              <th className={TH_NUM}>输入</th>
+              <th className={TH_NUM}>输出</th>
+              <th className={cn(TH_BASE, "text-left")}>建议</th>
             </tr>
           </thead>
           <tbody>
             {rows.map((r) => (
-              <tr key={r.name} className="border-b border-border/60 transition-colors last:border-0 hover:bg-muted/50">
-                <td className="max-w-52 truncate px-2 py-1.5 font-mono text-xs" title={r.name}>
+              <tr key={r.name} className={TR_ROW}>
+                <td className={cn(TD_BASE, "max-w-52 truncate font-mono text-[11.5px]")} title={r.name}>
                   {r.name}
                 </td>
-                <td className="px-2 py-1.5">
+                <td className={TD_BASE}>
                   <div className="flex items-center justify-end gap-2">
                     <div className="h-1.5 w-20 overflow-hidden rounded-full bg-muted" aria-hidden>
                       <div
@@ -162,18 +172,18 @@ export function WasteRankPanel({
                         style={{ width: `${max ? (r.index / max) * 100 : 0}%` }}
                       />
                     </div>
-                    <span className="w-10 text-right text-[13px] tabular-nums">{r.index.toFixed(1)}</span>
+                    <span className="w-10 text-right text-[12px] tabular-nums">{r.index.toFixed(1)}</span>
                   </div>
                 </td>
-                <td className="px-2 py-1.5 text-right text-[13px] tabular-nums text-muted-foreground">
-                  {r.hitRate == null ? "-" : fmtPercent(r.hitRate * 100, 100)}
+                <td className={cn(TD_NUM, "text-muted-foreground")}>
+                  {r.hitRate == null ? <EmptyDash /> : fmtPercent(r.hitRate * 100, 100)}
                 </td>
-                <td className="px-2 py-1.5 text-right text-[13px] tabular-nums text-muted-foreground">
+                <td className={cn(TD_NUM, "text-muted-foreground")}>
                   {fmtPercent(r.outputShare * 100, 100)}
                 </td>
-                <td className="px-2 py-1.5 text-right text-[13px] tabular-nums">{fmtTokens(r.inputTokens)}</td>
-                <td className="px-2 py-1.5 text-right text-[13px] tabular-nums">{fmtTokens(r.outputTokens)}</td>
-                <td className="px-2 py-1.5 text-xs text-muted-foreground">
+                <td className={TD_NUM}>{fmtTokens(r.inputTokens)}</td>
+                <td className={TD_NUM}>{fmtTokens(r.outputTokens)}</td>
+                <td className={cn(TD_BASE, "whitespace-normal text-muted-foreground")}>
                   <span
                     className={
                       suggest(r).tone === "warn"

@@ -55,7 +55,72 @@ pub fn default_pricing() -> PricingMap {
     for (id, entry) in claude_default_pricing() {
         m.insert(id.to_string(), entry);
     }
+    for (id, entry) in antigravity_default_pricing() {
+        m.entry(id.to_string()).or_insert(entry);
+    }
     m
+}
+
+/// Antigravity 常见模型参考单价（美元/百万 token，参考标准 API 折算）。
+/// 模型名已按看板规范剥离 -tiered / -xhigh / -high 等推理档位后缀。
+pub fn antigravity_default_pricing() -> Vec<(&'static str, PriceEntry)> {
+    let entry = |input: f64, output: f64, cache_read: f64, cache_write: f64| PriceEntry {
+        input,
+        output,
+        cache_read,
+        cache_write,
+        currency: None,
+        peak: None,
+        long_context: None,
+    };
+    vec![
+        ("gemini-4-hydrogen", entry(1.5, 7.5, 0.075, 1.5)),
+        ("gemini-4-carbon", entry(4.0, 20.0, 0.2, 4.0)),
+        ("gemini-4-argon", entry(4.0, 20.0, 0.2, 4.0)),
+        ("gemini-4-neon", entry(3.0, 15.0, 0.15, 3.0)),
+        ("gemini-3.8-flash", entry(1.5, 7.5, 0.15, 1.5)),
+        ("gemini-3.7-flash", entry(0.75, 3.75, 0.075, 0.75)),
+        ("gemini-3.6-flash", entry(0.75, 3.75, 0.075, 0.75)),
+        ("gemini-3.5-flash", entry(1.5, 9.0, 0.15, 1.5)),
+        ("gemini-3.5-flash-lite", entry(0.3, 2.5, 0.03, 0.3)),
+        ("gemini-3.1-pro", entry(2.0, 12.0, 0.2, 2.0)),
+        ("gemini-3.1-flash-lite", entry(0.25, 1.5, 0.025, 0.25)),
+        ("gemini-3-flash-preview", entry(0.5, 3.0, 0.05, 0.5)),
+        ("gemini-2.5-pro", entry(1.25, 10.0, 0.125, 1.25)),
+        ("gemini-2.5-flash", entry(0.3, 2.5, 0.03, 0.3)),
+        ("gemini-2.5-flash-lite", entry(0.1, 0.4, 0.01, 0.1)),
+        ("claude-opus-4-6", entry(5.0, 25.0, 0.5, 6.25)),
+        ("claude-sonnet-4-6", entry(3.0, 15.0, 0.3, 3.75)),
+        ("claude-sonnet-5-5", entry(2.0, 10.0, 0.1, 2.5)),
+        ("gpt-oss-120b", entry(0.15, 0.6, 0.15, 0.15)),
+    ]
+}
+
+/// 已有 pricing.json 的一次性 Antigravity 种子迁移：只补缺失或全 0 占位条目，不动用户改过的价。
+pub fn ensure_antigravity_seeded(path: &Path) {
+    const SEED: &str = "antigravity-v1";
+    let mut cfg = load_uncached(path);
+    if cfg.seeded_sources.iter().any(|s| s == SEED) {
+        return;
+    }
+    for (id, price) in antigravity_default_pricing() {
+        match cfg.models.get_mut(id) {
+            Some(existing)
+                if existing.input == 0.0
+                    && existing.output == 0.0
+                    && existing.cache_read == 0.0
+                    && existing.cache_write == 0.0 =>
+            {
+                *existing = price;
+            }
+            Some(_) => {}
+            None => {
+                cfg.models.insert(id.to_string(), price);
+            }
+        }
+    }
+    cfg.seeded_sources.push(SEED.to_string());
+    let _ = save(path, &cfg);
 }
 
 /// Claude Code 的估算价（美元/百万 token）。

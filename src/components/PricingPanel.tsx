@@ -4,7 +4,22 @@ import { api, type Range } from "../api";
 import { fmtAmount, fmtCostIn, isCnyCurrency, moneyRate, setUsdCnyRate } from "../format";
 import { Panel } from "./ui/panel";
 import { Hint, HintText } from "./ui/hint";
+import { Dropdown, type DropdownOption } from "./Dropdown";
+import {
+  TABLE_BASE,
+  TD_BASE,
+  TD_NUM,
+  THEAD_PLAIN,
+  TH_BASE,
+  TH_NUM,
+  TR_ROW,
+} from "./ui/data-table";
 import { cn } from "@/lib/utils";
+
+const CURRENCY_OPTIONS: DropdownOption<"usd" | "cny">[] = [
+  { value: "usd", label: "$" },
+  { value: "cny", label: "¥" },
+];
 
 /** 一行 = 一个模型的价格草稿(全部以字符串保存,便于编辑中的空值/小数) */
 interface Row {
@@ -95,7 +110,7 @@ const PRICE_INPUT =
 const TIME_INPUT =
   "w-[86px] rounded-md border border-border bg-background px-1.5 py-1 text-center text-xs tabular-nums transition-colors focus:border-ring focus:outline-none disabled:opacity-40";
 
-const CELL = "px-2 py-1.5 text-right text-[13px] tabular-nums";
+const CELL = TD_NUM;
 
 const DAY_MIN = 1440;
 
@@ -498,18 +513,18 @@ export function PricingPanel({
         峰谷时段与长上下文按模型分别设置:点行空白处展开;价格估算与合计都按各模型自己的币种展示。
       </p>
       <div className="overflow-x-auto">
-        <table className="w-full border-separate border-spacing-0 whitespace-nowrap">
-          <thead>
-            <tr className="border-b border-border text-[11px] font-medium text-muted-foreground">
-              <th className="px-2 py-2 text-left">模型 ID</th>
-              <th className="px-2 py-2 text-left">币种</th>
-              <th className="px-2 py-2 text-right">输入 /M</th>
-              <th className="px-2 py-2 text-right">输出 /M</th>
-              <th className="px-2 py-2 text-right">缓存读 /M</th>
-              <th className="px-2 py-2 text-right">缓存写 /M</th>
-              <th className="px-2 py-2 text-center">峰谷</th>
-              <th className="px-2 py-2 text-center">长上下文</th>
-              <th className="px-2 py-2 text-right">价格估算</th>
+        <table className={cn(TABLE_BASE, "whitespace-nowrap")}>
+          <thead className={THEAD_PLAIN}>
+            <tr>
+              <th className={cn(TH_BASE, "text-left")}>模型 ID</th>
+              <th className={cn(TH_BASE, "text-left")}>币种</th>
+              <th className={TH_NUM}>输入 /M</th>
+              <th className={TH_NUM}>输出 /M</th>
+              <th className={TH_NUM}>缓存读 /M</th>
+              <th className={TH_NUM}>缓存写 /M</th>
+              <th className={cn(TH_BASE, "text-center")}>峰谷</th>
+              <th className={cn(TH_BASE, "text-center")}>长上下文</th>
+              <th className={TH_NUM}>价格估算</th>
             </tr>
           </thead>
           <tbody>
@@ -519,12 +534,13 @@ export function PricingPanel({
                 <Fragment key={r.modelId + i}>
                   <tr
                     className={cn(
-                      "cursor-pointer border-b border-border/60 transition-colors last:border-0 hover:bg-muted/40",
+                      TR_ROW,
+                      "cursor-pointer",
                       open && "bg-muted/30",
                     )}
                     onClick={() => toggleExpand(r.modelId)}
                   >
-                    <td className="max-w-48 truncate px-2 py-1.5 font-mono text-xs" title={r.modelId}>
+                    <td className={cn(TD_BASE, "max-w-48 truncate font-mono text-[11.5px]")} title={r.modelId}>
                       <Hint
                         className="w-[250px]"
                         content={<HintText>点击展开/收起该模型的峰谷与长上下文设置</HintText>}
@@ -533,23 +549,22 @@ export function PricingPanel({
                       </Hint>
                       {r.modelId}
                     </td>
-                    <td className="px-2 py-1.5">
+                    <td className={TD_BASE}>
                       <Hint
                         className="w-[250px]"
                         content={<HintText>该行价格数字的币种；人民币价会按汇率折成美元参与计算。</HintText>}
                       >
-                        <select
-                          className="rounded-md border border-border bg-background px-1.5 py-1 text-xs"
-                          value={r.currency}
-                          onClick={(e) => e.stopPropagation()}
-                          onChange={(e) => {
-                            update(i, "currency", e.target.value as Row["currency"]);
-                            refreshEstimate();
-                          }}
-                        >
-                          <option value="usd">$</option>
-                          <option value="cny">¥</option>
-                        </select>
+                        <div className="inline-block" onClick={(e) => e.stopPropagation()}>
+                          <Dropdown
+                            variant="compact"
+                            value={r.currency}
+                            options={CURRENCY_OPTIONS}
+                            onChange={(val) => {
+                              update(i, "currency", val);
+                              refreshEstimate();
+                            }}
+                          />
+                        </div>
                       </Hint>
                     </td>
                     {(["input", "output", "cacheRead", "cacheWrite"] as const).map((f) => (
@@ -567,7 +582,7 @@ export function PricingPanel({
                         />
                       </td>
                     ))}
-                    <td className="px-2 py-1.5 text-center">
+                    <td className={cn(TD_BASE, "text-center")}>
                       <ToggleBtn
                         active={r.peakEnabled}
                         label="峰谷"
@@ -582,7 +597,7 @@ export function PricingPanel({
                         }}
                       />
                     </td>
-                    <td className="px-2 py-1.5 text-center">
+                    <td className={cn(TD_BASE, "text-center")}>
                       <ToggleBtn
                         active={r.longEnabled}
                         label="长上下文"
@@ -607,7 +622,7 @@ export function PricingPanel({
                     </Hint>
                   </tr>
                   {open && (
-                    <tr className="border-b border-border/40 bg-muted/25">
+                    <tr className="bg-muted/25 [&>td]:border-b [&>td]:border-border/40">
                       <td colSpan={9} className="px-2 py-2">
                         <div className="flex flex-col gap-2 pl-6 text-xs">
                           <div className={cn("flex flex-wrap items-center gap-2", !r.peakEnabled && "opacity-50")}>

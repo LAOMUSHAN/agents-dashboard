@@ -1,6 +1,5 @@
 import { useMemo, useState } from "react";
 import {
-  Area,
   CartesianGrid,
   ComposedChart,
   Line,
@@ -10,18 +9,15 @@ import {
   YAxis,
 } from "recharts";
 import type { MonthPoint, TrendPoint } from "../../shared/types";
-import { fmtBucket, fmtCostRaw, fmtSpeed, fmtTokens } from "../format";
+import { fmtBucket, fmtCostRaw, fmtShare, fmtSpeed, fmtTokens } from "../format";
 import { useChartPalette } from "../hooks/useChartPalette";
+import { SOURCE_ORDER, sourceColorVar, sourceLabel } from "../lib/sourceRegistry";
+import { FluidBarChart, type FluidBarItem } from "./ui/fluid-bar-chart";
+import { HintCard } from "./ui/hint";
 import { Panel } from "./ui/panel";
 import { Segmented } from "./ui/segmented";
 import { ChartTip } from "./ui/chart-tip";
 import { cn } from "@/lib/utils";
-
-const SERIES = [
-  { key: "inputTokens", name: "输入(含缓存读)" },
-  { key: "outputTokens", name: "输出" },
-  { key: "cacheCreateTokens", name: "缓存写" },
-] as const;
 
 type View = "tokens" | "speed" | "decodeSpeed";
 type Grain = "default" | "month";
@@ -37,13 +33,14 @@ const GRAIN_SEG = [
   { value: "month", label: "月" },
 ] as const;
 
+type TrendRow = (TrendPoint | MonthPoint) & { label: string };
+
 export function TrendChart({ points, monthly }: { points: TrendPoint[]; monthly?: MonthPoint[] }) {
   const palette = useChartPalette();
   const [view, setView] = useState<View>("tokens");
   const [grain, setGrain] = useState<Grain>("default");
 
-  // 月视图数据:MonthPoint 与 TrendPoint 字段兼容,补 label 即可
-  const monthlyData = useMemo(
+  const monthlyData = useMemo<TrendRow[]>(
     () => (monthly ?? []).map((m) => ({ ...m, label: m.bucket })),
     [monthly],
   );
@@ -63,20 +60,48 @@ export function TrendChart({ points, monthly }: { points: TrendPoint[]; monthly?
   }, [monthly]);
 
   const isMonth = grain === "month" && monthlyData.length > 0;
-  const data = isMonth
-    ? monthlyData
-    : points.map((p) => ({ ...p, label: fmtBucket(p.bucket) }));
+  const data = useMemo<TrendRow[]>(
+    () => (isMonth ? monthlyData : points.map((p) => ({ ...p, label: fmtBucket(p.bucket) }))),
+    [isMonth, monthlyData, points],
+  );
   const hourly = !isMonth && (data[0]?.bucket.includes("T") ?? false);
-  // 全零序列(如缓存写历史恒为 0)不渲染,避免在堆叠顶部产生误导性描边
-  const visibleSeries = SERIES.filter((s) => data.some((d) => d[s.key]));
-  // 有值点只有一个时连不成线,绘制同色圆点兜底,避免"有数据却看不到"
-  // dot 用函数:零值点不画(对象形态会让整条序列的所有点都出点)
+
+  // 方向 A 静态流体柱图数据 + 各来源区间汇总（供图例展示）
+  const { fluidItems, grandTotal, sourceSummary, rowByKey } = useMemo(() => {
+    const srcTotals = new Map<string, number>();
+    const map = new Map<string, TrendRow>();
+    let grand = 0;
+    const items: FluidBarItem[] = data.map((d) => {
+      const total = d.inputTokens + d.outputTokens;
+      grand += total;
+      map.set(d.bucket, d);
+      if (d.bySource) {
+        for (const [k, v] of Object.entries(d.bySource)) {
+          if (v > 0) srcTotals.set(k, (srcTotals.get(k) ?? 0) + v);
+        }
+      }
+      return {
+        key: d.bucket,
+        label: d.label,
+        total,
+        bySource: d.bySource,
+        cost: d.cost,
+        peakLabel: fmtTokens(total),
+      };
+    });
+    const summary = SOURCE_ORDER.filter((id) => (srcTotals.get(id) ?? 0) > 0).map((id) => ({
+      id,
+      label: sourceLabel(id),
+      color: sourceColorVar(id),
+      tokens: srcTotals.get(id) ?? 0,
+    }));
+    return { fluidItems: items, grandTotal: grand, sourceSummary: summary, rowByKey: map };
+  }, [data]);
+
   const singleAny = (key: string) => data.filter((d: any) => d[key] != null).length === 1;
-  const singleVal = (key: string) => data.filter((d: any) => d[key] > 0).length === 1;
-  // 堆叠面积的点值 entry.value 是 [底,顶] 数组,不能直接比较;payload 里才是原始行值
   const dotOf = (color: string, key: string, single: boolean): ((p: any) => any) => (p: any) => {
     const v = p.payload?.[key];
-    return single && (view === "tokens" ? v > 0 : v != null) ? (
+    return single && v != null ? (
       <circle key={p.index} cx={p.cx} cy={p.cy} r={3} fill={color} stroke="none" />
     ) : null;
   };
@@ -93,6 +118,7 @@ export function TrendChart({ points, monthly }: { points: TrendPoint[]; monthly?
           </span>
         </>
       }
+      sub={view === "tokens" ? "按来源 Token 占比磨砂融合 · 费用虚线叠加" : undefined}
       actions={
         <div className="flex items-center gap-2">
           <Segmented
@@ -162,12 +188,20 @@ export function TrendChart({ points, monthly }: { points: TrendPoint[]; monthly?
             {isMonth && monthlyNote && (
               <>
                 <span>
-                  峰值月份 <span className="font-medium text-foreground">{monthlyNote.peak.bucket}</span>（输出 {fmtTokens(monthlyNote.peak.outputTokens)}）
+                  峰值月份 <span className="font-medium text-foreground">{monthlyNote.peak.bucket}</span>（输出{" "}
+                  {fmtTokens(monthlyNote.peak.outputTokens)}）
                 </span>
                 {monthlyNote.mom != null && (
                   <span>
-                    环比 <span className={cn("font-medium tabular-nums", monthlyNote.mom >= 0 ? "text-success" : "text-danger")}>
-                      {monthlyNote.mom >= 0 ? "+" : ""}{monthlyNote.mom.toFixed(1)}%
+                    环比{" "}
+                    <span
+                      className={cn(
+                        "font-medium tabular-nums",
+                        monthlyNote.mom >= 0 ? "text-success" : "text-danger",
+                      )}
+                    >
+                      {monthlyNote.mom >= 0 ? "+" : ""}
+                      {monthlyNote.mom.toFixed(1)}%
                     </span>
                   </span>
                 )}
@@ -175,133 +209,139 @@ export function TrendChart({ points, monthly }: { points: TrendPoint[]; monthly?
             )}
           </div>
         </>
+      ) : fluidItems.length === 0 ? (
+        <div className="px-2 py-12 text-center text-[13px] text-muted-foreground">该时间范围内没有数据</div>
       ) : (
         <>
-          <ResponsiveContainer width="100%" height={320} className="px-1 pb-2">
-            <ComposedChart data={data} margin={{ top: 8, right: 12, bottom: 0, left: 0 }}>
-              <CartesianGrid stroke={palette.grid} strokeDasharray="2 8" strokeOpacity={0.55} vertical={false} />
-              <XAxis
-                dataKey="label"
-                tick={{ fill: palette.tick, fontSize: 10.5 }}
-                tickLine={false}
-                axisLine={false}
-                minTickGap={24}
-              />
-              <YAxis
-                yAxisId="tokens"
-                tickFormatter={(v) => fmtTokens(v)}
-                tick={{ fill: palette.tick, fontSize: 10.5 }}
-                tickLine={false}
-                axisLine={false}
-                width={52}
-              />
-              <YAxis
-                yAxisId="cost"
-                orientation="right"
-                // 按数值绘制:不做币种折算(内部值即美元口径的原值)
-                tickFormatter={(v) => fmtCostRaw(v)}
-                tick={{ fill: palette.cost, fontSize: 11 }}
-                tickLine={false}
-                axisLine={false}
-                width={52}
-              />
-              <Tooltip
-                cursor={{ stroke: palette.tick, strokeDasharray: "4 4" }}
-                content={({ active, payload, label }) => {
-                  const rows = (payload ?? []).map((p: any) => ({
-                    key: p.dataKey,
-                    color: p.stroke ?? p.fill ?? p.color,
-                    name: p.name,
-                    value:
-                      p.dataKey === "cost"
-                        ? fmtCostRaw(p.value)
-                        : fmtTokens(p.value),
-                  }));
-                  // 总 token = 输入 + 输出(与 zcode provider_total_tokens 口径一致)
-                  const hasTokens = (payload ?? []).some(
-                    (p: any) => p.dataKey === "inputTokens" || p.dataKey === "outputTokens",
-                  );
-                  const total = (payload ?? []).reduce(
-                    (s: number, p: any) =>
-                      p.dataKey === "inputTokens" || p.dataKey === "outputTokens" ? s + (p.value ?? 0) : s,
-                    0,
-                  );
-                  return (
-                    <ChartTip
-                      active={active}
-                      label={label}
-                      rows={rows}
-                      total={hasTokens ? fmtTokens(total) : undefined}
-                      totalLabel="总 token"
-                    />
-                  );
-                }}
-              />
-              <defs>
-                {visibleSeries.map((s, i) => (
-                  <linearGradient key={s.key} id={`trend-fill-${i}`} x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="0%" stopColor={palette.series[i]} stopOpacity={0.34} />
-                    <stop offset="100%" stopColor={palette.series[i]} stopOpacity={0.02} />
-                  </linearGradient>
-                ))}
-              </defs>
-              {visibleSeries.map((s, i) => (
-                  <Area
-                    key={s.key}
-                    yAxisId="tokens"
-                    stackId="trend"
-                    type="monotone"
-                    dataKey={s.key}
-                    name={s.name}
-                    stroke={palette.series[i]}
-                    strokeWidth={1.8}
-                    fill={`url(#trend-fill-${i})`}
-                    fillOpacity={1}
-                    dot={dotOf(palette.series[i], s.key, singleVal(s.key))}
-                    activeDot={{ r: 4, strokeWidth: 2, stroke: "var(--cds-surface-2)" }}
-                    isAnimationActive={false}
-                  />
-                ))}
-              <Line
-                yAxisId="cost"
-                type="monotone"
-                dataKey="cost"
-                name="费用"
-                stroke={palette.cost}
-                strokeWidth={1.6}
-                strokeDasharray="4 4"
-                dot={dotOf(palette.cost, "cost", singleVal("cost"))}
-                activeDot={{ r: 3.5, strokeWidth: 2, stroke: "var(--cds-surface-2)" }}
-                isAnimationActive={false}
-              />
-            </ComposedChart>
-          </ResponsiveContainer>
-          <div className="flex flex-wrap items-center gap-4 px-4 pb-3 text-xs text-muted-foreground">
+          <div className="px-1 pb-2">
+            <FluidBarChart
+              items={fluidItems}
+              height={316}
+              ariaLabel="用量趋势柱状图"
+              showYAxis
+              formatY={fmtTokens}
+              showCostLine
+              formatCost={fmtCostRaw}
+              gridLines={4}
+              reflection
+              reflectionHeight={14}
+              maxBarWidth={isMonth ? 52 : 42}
+              minBarHeight={6}
+              showPeakBadge
+              prefix={isMonth ? "trend-month" : "trend-auto"}
+              renderTooltip={(hit) => {
+                const row = rowByKey.get(hit.item.key);
+                if (!row) return null;
+                const total = row.inputTokens + row.outputTokens;
+                const sortedShares = [...hit.shares].sort((a, b) => b.value - a.value);
+                return (
+                  <HintCard className="w-[236px]">
+                    <div className="flex items-baseline justify-between gap-2">
+                      <span className="text-[10.5px] font-medium text-muted-foreground">{row.label}</span>
+                      {row.cost > 0 && (
+                        <span className="font-mono text-[10.5px] tabular-nums text-muted-foreground">
+                          {fmtCostRaw(row.cost)}
+                        </span>
+                      )}
+                    </div>
+                    <div className="mt-1 flex items-baseline gap-1.5">
+                      <span className="text-[18px] font-semibold leading-none tabular-nums text-foreground">
+                        {fmtTokens(total)}
+                      </span>
+                      <span className="text-[10px] text-muted-foreground">总 Token</span>
+                    </div>
+
+                    {sortedShares.length > 0 && (
+                      <div className="mt-2 space-y-1 border-t border-border/50 pt-2">
+                        {sortedShares.length > 1 && (
+                          <div className="mb-1.5 flex h-1.5 w-full overflow-hidden rounded-full bg-accent/60">
+                            {sortedShares.map((s) => (
+                              <span
+                                key={s.id}
+                                style={{
+                                  width: `${Math.max(2, s.share * 100)}%`,
+                                  background: sourceColorVar(s.id),
+                                }}
+                              />
+                            ))}
+                          </div>
+                        )}
+                        {sortedShares.map((s) => (
+                          <div key={s.id} className="flex items-center gap-1.5 text-[11px]">
+                            <span
+                              className="size-2 shrink-0 rounded-full"
+                              style={{ background: sourceColorVar(s.id) }}
+                            />
+                            <span className="text-muted-foreground">{sourceLabel(s.id)}</span>
+                            <span className="ml-auto font-mono tabular-nums text-foreground">
+                              {fmtTokens(s.value)}
+                            </span>
+                            <span className="w-[34px] text-right font-mono text-[10px] tabular-nums text-muted-foreground">
+                              {Math.round(s.share * 100)}%
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    <div className="mt-2 grid grid-cols-3 gap-1 border-t border-border/50 pt-1.5 text-[10px] tabular-nums">
+                      <div>
+                        <div className="text-muted-foreground">输入</div>
+                        <div className="font-medium text-foreground">{fmtTokens(row.inputTokens)}</div>
+                      </div>
+                      <div>
+                        <div className="text-muted-foreground">输出</div>
+                        <div className="font-medium text-foreground">{fmtTokens(row.outputTokens)}</div>
+                      </div>
+                      <div>
+                        <div className="text-muted-foreground">缓存写</div>
+                        <div className="font-medium text-foreground">{fmtTokens(row.cacheCreateTokens)}</div>
+                      </div>
+                    </div>
+                  </HintCard>
+                );
+              }}
+            />
+          </div>
+
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 px-4 pb-3 text-xs text-muted-foreground">
             <span className="inline-flex items-center gap-1.5">
               总 token
-              <span className="tabular-nums">
-                {fmtTokens(data.reduce((s, d) => s + d.inputTokens + d.outputTokens, 0))}
-              </span>
+              <span className="font-medium tabular-nums text-foreground">{fmtTokens(grandTotal)}</span>
             </span>
-            {visibleSeries.map((s, i) => (
-              <span key={s.key} className="inline-flex items-center gap-1.5">
-                <span className="size-2 rounded-full" style={{ background: palette.series[i] }} />
-                {s.name}
+            {sourceSummary.map((s) => (
+              <span key={s.id} className="inline-flex items-center gap-1.5">
+                <span className="size-2 rounded-full" style={{ background: s.color }} />
+                {s.label}
+                {sourceSummary.length > 1 && (
+                  <span className="tabular-nums opacity-70">{fmtShare(s.tokens, grandTotal)}</span>
+                )}
               </span>
             ))}
             <span className="inline-flex items-center gap-1.5">
-              <span className="inline-block h-0.5 w-3 rounded-full" style={{ background: palette.cost }} />
+              <span
+                className="inline-block h-0 w-3.5 border-t-[1.5px] border-dashed"
+                style={{ borderColor: palette.cost }}
+              />
               费用
             </span>
             {isMonth && monthlyNote && (
               <>
                 <span>
-                  峰值月份 <span className="font-medium text-foreground">{monthlyNote.peak.bucket}</span>（输出 {fmtTokens(monthlyNote.peak.outputTokens)}）
+                  峰值月份 <span className="font-medium text-foreground">{monthlyNote.peak.bucket}</span>（输出{" "}
+                  {fmtTokens(monthlyNote.peak.outputTokens)}）
                 </span>
                 {monthlyNote.mom != null && (
                   <span>
-                    环比 <span className={cn("font-medium tabular-nums", monthlyNote.mom >= 0 ? "text-success" : "text-danger")}>
-                      {monthlyNote.mom >= 0 ? "+" : ""}{monthlyNote.mom.toFixed(1)}%
+                    环比{" "}
+                    <span
+                      className={cn(
+                        "font-medium tabular-nums",
+                        monthlyNote.mom >= 0 ? "text-success" : "text-danger",
+                      )}
+                    >
+                      {monthlyNote.mom >= 0 ? "+" : ""}
+                      {monthlyNote.mom.toFixed(1)}%
                     </span>
                   </span>
                 )}
@@ -313,4 +353,3 @@ export function TrendChart({ points, monthly }: { points: TrendPoint[]; monthly?
     </Panel>
   );
 }
-

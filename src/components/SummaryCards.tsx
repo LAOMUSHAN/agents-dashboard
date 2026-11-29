@@ -1,7 +1,8 @@
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown } from "lucide-react";
-import type { Summary, TrendPoint } from "../../shared/types";
+import type { SourceFilter, Summary, TrendPoint } from "../../shared/types";
 import { costSplitCandidates, fmtHitRate, fmtSpeed, fmtTokens } from "../format";
+import { sourcePartialNote } from "@/lib/sourceRegistry";
 import { Delta, Sparkline } from "./ui/data-viz";
 import { cn } from "@/lib/utils";
 
@@ -183,7 +184,7 @@ export function SummaryCards({
   /** 聚合范围下不完整的指标（如 DSH 不提供 reasoning tokens） */
   capabilities?: string[];
   /** 当前数据源范围；用于把「仅 zcode」与「部分来源未提供」说清楚 */
-  source?: "all" | "zcode" | "dsh" | "claude";
+  source?: SourceFilter;
 }) {
   const [more, setMore] = useState(false);
   // 费用候选按精度排好序（完整 2 位小数在前，缩写兜底在后），首个用作探针测量前的
@@ -196,14 +197,8 @@ export function SummaryCards({
   const partialReasoning = capabilities.includes("reasoningTokens");
   const partialCacheWrite = capabilities.includes("cacheCreateTokens");
   const partialDecode = capabilities.includes("decodeSpeed");
-  const partialNote =
-    source === "dsh"
-      ? "（DSH 未提供）"
-      : source === "claude"
-        ? "（Claude 未提供）"
-        : source === "all"
-          ? "（部分来源未提供）"
-          : "（仅 zcode）";
+  const agTiming = capabilities.includes("antigravityTiming");
+  const partialNote = sourcePartialNote(source);
 
   const series = {
     tokens: trend.map((p) => p.inputTokens + p.outputTokens),
@@ -254,9 +249,13 @@ export function SummaryCards({
           label: "解码速度",
           value: fmtSpeed(summary.decodeTokensPerSec),
           unit: "tok/s",
-          hint: partialDecode
-            ? "输出 ÷ (LLM 耗时 − 首 token) · 仅含有流式时间戳的请求"
-            : "输出 ÷ (LLM 耗时 − 首 token)",
+          hint: agTiming
+            ? source === "antigravity"
+              ? "输出 ÷ (LLM 耗时 − 首 token) · Antigravity 首 token 含思考阶段，解码速度口径与其他来源不同"
+              : "输出 ÷ (LLM 耗时 − 首 token) · 含 Antigravity（首 token 含思考阶段，口径与 DSH/zcode 不同）"
+            : partialDecode
+              ? "输出 ÷ (LLM 耗时 − 首 token) · 仅含有流式时间戳的请求"
+              : "输出 ÷ (LLM 耗时 − 首 token)",
           series: series.decode,
           mode: "pct",
           avg: true,

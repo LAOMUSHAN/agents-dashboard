@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode, type UIEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type UIEvent } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import type { HeatCell, SourceFilter } from "../shared/types";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
@@ -7,7 +7,7 @@ import { fmtDuration, fmtNumber, fmtTokensCompact, setUsdCnyRate } from "./forma
 import { ActivityHeatmap } from "./components/ActivityHeatmap";
 import { AgentStatsPanel } from "./components/AgentStatsPanel";
 import { ContextComposition } from "./components/ContextComposition";
-import { useRange } from "./components/DateRangePicker";
+import { isPreset, useRange } from "./components/DateRangePicker";
 import { Dropdown, type DropdownOption } from "./components/Dropdown";
 import { ErrorPanel } from "./components/ErrorPanel";
 import { InsightCard } from "./components/InsightCard";
@@ -31,8 +31,8 @@ import { dashboardKeys, dashboardViewKey, useDashboardQuery } from "./data/dashb
 import type { DashboardRequest, ViewRequest } from "./data/requests";
 import { useDebouncedValue } from "./hooks/useDebouncedValue";
 import { syncToday } from "./hooks/useTodayStart";
-import { scopeLabel, sourceLabel } from "./lib/source";
-import { getThemeMode, setThemeMode, type ThemeMode } from "./theme";
+import { isSourceFilter, scopeLabel, sourceLabel } from "./lib/sourceRegistry";
+import { applySourceTheme, getThemeMode, setThemeMode, type ThemeMode } from "./theme";
 import {
   defaultOverviewLayout,
   normalizeOverviewLayout,
@@ -69,12 +69,12 @@ function getRefreshSec(): number {
   return REFRESH_OPTIONS.includes(v) ? v : 5;
 }
 
-// 数据源范围：全部 / zcode / DSH / Claude；落盘 ui-prefs.json，localStorage 只作即时缓存
+// 数据源范围：全部 / zcode / DSH / Claude / Antigravity；落盘 ui-prefs.json，localStorage 只作即时缓存
 const SOURCE_KEY = "sourceScope";
 
 function getInitialSource(): SourceFilter {
   const v = localStorage.getItem(SOURCE_KEY);
-  return v === "zcode" || v === "dsh" || v === "claude" ? v : "all";
+  return isSourceFilter(v) ? v : "all";
 }
 
 // 内容分区:面板较多,按主题拆成标签页避免整页无限滚动。
@@ -111,22 +111,33 @@ function getInitialTab(): Tab {
 }
 
 export default function App() {
-  const rangeState = useRange();
-  const { range } = rangeState;
+  // ui-prefs.json 是整文件写入：保存前先合并已有字段，避免两个设置互相覆盖
+  const prefsRef = useRef<Record<string, unknown>>({});
+  const savePrefs = useCallback((patch: Record<string, unknown>) => {
+    prefsRef.current = { ...prefsRef.current, ...patch };
+    api.saveUiPrefs(prefsRef.current).catch(() => undefined);
+  }, []);
+
+  const rangeState = useRange(savePrefs);
+  const { range, hydrateRange } = rangeState;
   const [refreshSec, setRefreshSecState] = useState<number>(getRefreshSec);
   const [source, setSource] = useState<SourceFilter>(getInitialSource);
   // 隐藏到托盘时暂停刷新与索引；唤回时补一次
   const [visible, setVisible] = useState(true);
   const [themeMode, setThemeModeState] = useState<ThemeMode>(getThemeMode);
   const [tab, setTab] = useState<Tab>(getInitialTab);
+  const [navCollapsedPref, setNavCollapsedPref] = useState<boolean | undefined>(undefined);
   // 总览模块的顺序与显隐；旧版的「展开更多分析」折叠按钮由设置页取代
   const [overviewLayout, setOverviewLayout] = useState<OverviewLayout>(() => defaultOverviewLayout());
-  // ui-prefs.json 是整文件写入：保存前先合并已有字段，避免两个设置互相覆盖
-  const prefsRef = useRef<Record<string, unknown>>({});
   const queryClient = useQueryClient();
   // 内容列滚动容器：切页复位与顶栏发丝线都读它，不再依赖 window.scrollTo
   const mainRef = useRef<HTMLElement>(null);
   const [scrolled, setScrolled] = useState(false);
+
+  // 切换数据源同步全局强调色主题（html[data-source]），各 Agent 固定身份色徽标不受影响
+  useEffect(() => {
+    applySourceTheme(source);
+  }, [source]);
 
   // 请求的完整身份。控件用实时值；视图只用快照里的 request。
   // rateWindowSec 跟随刷新间隔：顶栏的实时速度就是「最近一个刷新周期」的吞吐。
@@ -201,6 +212,7 @@ export default function App() {
   const switchTab = (t: Tab) => {
     setTab(t);
     localStorage.setItem(TAB_KEY, t);
+    savePrefs({ activeTab: t });
     // 滚动发生在 main 上，window.scrollTo 不会生效；先复位再挂载新页
     mainRef.current?.scrollTo({ top: 0 });
     setScrolled(false);
@@ -212,11 +224,6 @@ export default function App() {
     setScrolled((prev) => (prev === next ? prev : next));
   };
 
-  const savePrefs = (patch: Record<string, unknown>) => {
-    prefsRef.current = { ...prefsRef.current, ...patch };
-    api.saveUiPrefs(prefsRef.current).catch(() => undefined);
-  };
-
   const setRefreshSec = (sec: number) => {
     localStorage.setItem(REFRESH_KEY, String(sec));
     setRefreshSecState(sec);
@@ -225,6 +232,7 @@ export default function App() {
 
   const setSourceScope = (v: SourceFilter) => {
     setSource(v);
+    applySourceTheme(v);
     localStorage.setItem(SOURCE_KEY, v);
     savePrefs({ sourceScope: v });
   };
@@ -234,8 +242,8 @@ export default function App() {
     savePrefs({ overviewModules: next });
   };
 
-  // 刷新间隔以配置文件为准（localStorage 只作即时缓存），
-  // 修掉 WebView 存储被清理或 dev/release 换源后重启回到 5 秒的问题
+  // 全部界面偏好统一以 ui-prefs.json 为准（localStorage 只作首屏即时缓存），
+  // 防止 WebView 存储被清理或 dev/release 换源后重启丢失主题、范围、侧栏与标签页
   useEffect(() => {
     api
       .getUiPrefs()
@@ -247,14 +255,35 @@ export default function App() {
           setRefreshSecState(v);
         }
         const s = prefs.sourceScope;
-        if (s === "all" || s === "zcode" || s === "dsh" || s === "claude") {
+        if (isSourceFilter(s)) {
           localStorage.setItem(SOURCE_KEY, s);
           setSource(s);
+          applySourceTheme(s);
+        }
+        const tm = prefs.themeMode;
+        if (tm === "auto" || tm === "light" || tm === "dark") {
+          setThemeMode(tm);
+          setThemeModeState(tm);
+        }
+        const activeTab = prefs.activeTab;
+        if (typeof activeTab === "string" && TABS.some((t) => t.value === activeTab)) {
+          localStorage.setItem(TAB_KEY, activeTab);
+          setTab(activeTab as Tab);
+        }
+        if (typeof prefs.navCollapsed === "boolean") {
+          setNavCollapsedPref(prefs.navCollapsed);
+        }
+        if (isPreset(prefs.rangePreset)) {
+          const custom =
+            prefs.rangeCustom && typeof prefs.rangeCustom === "object"
+              ? (prefs.rangeCustom as { from?: string; to?: string })
+              : null;
+          hydrateRange(prefs.rangePreset, custom);
         }
         setOverviewLayout(normalizeOverviewLayout(prefs.overviewModules));
       })
       .catch(() => undefined);
-  }, []);
+  }, [hydrateRange]);
 
   // 托盘隐藏/唤回：隐藏时停掉刷新与 DSH 索引，唤回立即补一次。
   // App 退出后进程结束，不会留下任何后台活动。
@@ -291,6 +320,7 @@ export default function App() {
   const setTheme = (mode: ThemeMode) => {
     setThemeMode(mode);
     setThemeModeState(mode);
+    savePrefs({ themeMode: mode });
   };
 
   // 侧栏数据源行尾：各来源在区间内的总 Token。后端按未筛选口径返回，
@@ -357,6 +387,8 @@ export default function App() {
         onScopeChange={setSourceScope}
         range={rangeState}
         sourceTokens={sourceTokens}
+        collapsedPref={navCollapsedPref}
+        onCollapsedPersist={(collapsed) => savePrefs({ navCollapsed: collapsed })}
         status={{
           scopeLabel: scopeLabel(source),
           sources,
@@ -460,10 +492,16 @@ export default function App() {
                         node = <TrendChart points={trend} monthly={monthlyTrend} />;
                         break;
                       case "modelTrend":
-                        node = <ModelTrendChart points={modelTrend} />;
+                        node = <ModelTrendChart points={modelTrend} models={models} />;
                         break;
                       case "providerTrend":
-                        node = <ProviderTrendChart points={providerTrend} names={providerNames} />;
+                        node = (
+                          <ProviderTrendChart
+                            points={providerTrend}
+                            names={providerNames}
+                            providers={providers}
+                          />
+                        );
                         break;
                       case "context":
                         node = <ContextComposition summary={summary} tools={tools} />;
@@ -517,13 +555,20 @@ export default function App() {
                 </>
               )}
 
-              {tab === "breakdown" && <ProviderTable stats={providers} models={models} projects={projects} />}
+              {tab === "breakdown" && (
+                <ProviderTable
+                  stats={providers}
+                  models={models}
+                  projects={projects}
+                  source={committedSource}
+                />
+              )}
 
               {tab === "health" && (
                 <>
                   <div className="grid-2">
                     <ErrorPanel stats={errors} />
-                    <LatencyPanel stats={latency} />
+                    <LatencyPanel stats={latency} capabilities={capabilities} />
                   </div>
                   <ToolStatsPanel
                     stats={tools}
@@ -532,7 +577,7 @@ export default function App() {
                 </>
               )}
 
-              {tab === "log" && <RequestLog range={range} source={source} />}
+              {tab === "log" && <RequestLog range={debouncedRequest.range} source={debouncedRequest.source} />}
 
               {tab === "settings" && (
                 <>

@@ -1,19 +1,12 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { SourceFilter, SourceStatus, TokenRate } from "../../shared/types";
 import { fmtTimestamp, fmtTokens } from "../format";
+import { SOURCE_ORDER, SOURCE_REGISTRY } from "@/lib/sourceRegistry";
 import { Hint } from "./ui/hint";
 import { cn } from "@/lib/utils";
 
 const PATH_SCALE = 1000;
 const CLOSE_DURATION_MS = 120; // 数据到达后补满最后一小段至 100% 的闭环时长
-
-/** 弹窗里的来源顺序与颜色：zcode 灰 / DSH 蓝 / Claude 陶土，与来源徽标保持一致 */
-const SOURCE_ORDER = ["zcode", "dsh", "claude"] as const;
-const SOURCE_META: Record<string, { label: string; color: string }> = {
-  zcode: { label: "zcode", color: "var(--cds-text-muted)" },
-  dsh: { label: "DSH", color: "var(--cds-dsh)" },
-  claude: { label: "Claude", color: "var(--cds-clay)" },
-};
 
 /**
  * 顶栏实时 Token 速度（总速度口径）+ 描边倒计时进度环。
@@ -89,7 +82,7 @@ export function TokenRateBadge({
   const stateLabel = pending ? "等待数据" : isFetching ? "采样中" : active ? "活跃" : "空闲";
 
   // 弹窗按当前数据源范围列出所有来源：没有调用的来源补 0，未接入的显示「未接入」。
-  // 顺序固定为 zcode → DSH → Claude，与顶部数据源切换器一致。
+  // 顺序固定为 zcode → DSH → Claude → Antigravity，与侧栏数据源顺序一致。
   const sourceRows = useMemo(() => {
     const ids = scope === "all" ? SOURCE_ORDER : [scope];
     const rates = new Map((displayRate?.bySource ?? []).map((s) => [s.source, s]));
@@ -97,15 +90,19 @@ export function TokenRateBadge({
     return ids.map((id) => {
       const row = rates.get(id);
       const status = statuses.get(id);
+      const meta = SOURCE_REGISTRY[id];
       return {
         id,
-        label: status?.label ?? SOURCE_META[id]?.label ?? id,
-        color: SOURCE_META[id]?.color ?? "var(--cds-text-muted)",
+        label: status?.label ?? meta?.label ?? id,
+        color: meta?.colorVar ?? "var(--cds-text-muted)",
         available: status?.available ?? true,
         contribution: row?.tokensPerSec ?? 0,
       };
     });
   }, [displayRate, scope, sources]);
+  const hasAgTiming =
+    scope === "antigravity" ||
+    (displayRate?.bySource ?? []).some((s) => s.source === "antigravity");
 
   // 分项分母用分项之和（= 总速度）；用它算占比，堆叠条永远正好铺满
   const compositionTotal = sourceRows.reduce((sum, s) => sum + s.contribution, 0);
@@ -277,7 +274,7 @@ export function TokenRateBadge({
   return (
     // 大卡片用不透明底：HintCard 默认的半透明 + 毛玻璃会让底下的图表文字透出来
     <Hint
-      className="w-[356px] bg-popover p-4"
+      className="w-[432px] bg-popover p-4"
       content={
         <div className="text-popover-foreground">
           {/* 标题行：名称 + 采样状态 */}
@@ -473,6 +470,7 @@ export function TokenRateBadge({
 
               <p className="mt-1.5 text-[10px] leading-relaxed text-muted-foreground/80">
                 分项 = 来源输出 ÷ 全体忙碌并集；合计 = 总速度，输入不计入。
+                {hasAgTiming ? " Antigravity 首 token 含思考阶段，解码速度口径与其他来源不同。" : ""}
               </p>
             </>
           ) : (

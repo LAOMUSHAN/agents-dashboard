@@ -11,6 +11,8 @@ import {
 } from "recharts";
 import { fmtBucket, fmtCostRaw, fmtShare, fmtSpeed, fmtTokens } from "../format";
 import { useChartPalette } from "../hooks/useChartPalette";
+import { deriveSourceShade } from "../lib/fluidBarRenderer";
+import { useResolvedTheme } from "../theme";
 import { Panel } from "./ui/panel";
 import { Segmented } from "./ui/segmented";
 import { ChartTip } from "./ui/chart-tip";
@@ -77,11 +79,15 @@ export function TrendBarChart({
   title,
   points,
   nameOf,
+  sourceOf,
 }: {
   title: string;
   points: TrendDatum[];
   nameOf: (name: string) => string;
+  /** 可选归属来源映射：存在时按来源主题色的同色系明度阶梯着色 */
+  sourceOf?: (name: string) => string | undefined;
 }) {
+  const theme = useResolvedTheme();
   const palette = useChartPalette();
   const [metric, setMetric] = useState<Metric>("tokens");
   const [hover, setHover] = useState<Hover | null>(null);
@@ -111,7 +117,27 @@ export function TrendBarChart({
   }, [points]);
   const series = seriesInfo.list;
   const topSet = useMemo(() => new Set(series.filter((name) => name !== OTHER)), [series]);
-  const colorIndex = useMemo(() => new Map(series.map((name, i) => [name, i])), [series]);
+  const colorMap = useMemo(() => {
+    const map = new Map<string, string>();
+    const perSourceRank = new Map<string, number>();
+    let fallbackIdx = 0;
+    for (const name of series) {
+      if (name === OTHER) {
+        map.set(name, palette.series[palette.series.length - 1]);
+        continue;
+      }
+      const src = sourceOf?.(name);
+      if (src) {
+        const rank = perSourceRank.get(src) ?? 0;
+        perSourceRank.set(src, rank + 1);
+        map.set(name, deriveSourceShade(src, rank, theme));
+      } else {
+        map.set(name, colorOf(palette, name, fallbackIdx));
+        fallbackIdx += 1;
+      }
+    }
+    return map;
+  }, [series, sourceOf, palette, theme]);
 
   const keyOf = (name: string) => (topSet.has(name) ? name : series.includes(OTHER) ? OTHER : null);
 
@@ -161,7 +187,7 @@ export function TrendBarChart({
     setHover(null);
   }, [points, metric]);
 
-  const colorOfName = (name: string) => colorOf(palette, name, colorIndex.get(name) ?? 0);
+  const colorOfName = (name: string) => colorMap.get(name) ?? colorOf(palette, name, 0);
 
   const positionOf = (e: ReactMouseEvent, cardH: number) => {
     const rect = chartRef.current?.getBoundingClientRect();

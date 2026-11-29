@@ -2,23 +2,84 @@ import { useMemo } from "react";
 import { Cell, Pie, PieChart, ResponsiveContainer, Tooltip } from "recharts";
 import type { Summary, ToolStat } from "../../shared/types";
 import { fmtNumber, fmtPercent, fmtTokens } from "../format";
+import { useChartPalette } from "../hooks/useChartPalette";
 import { HintCard } from "./ui/hint";
 import { Panel } from "./ui/panel";
 
 /** 工具调用按前缀归类;未匹配的归"其他" */
 function classifyTool(toolName: string): string {
-  if (toolName.startsWith("mcp__")) return "MCP";
+  if (toolName.startsWith("mcp__") || toolName === "call_mcp_tool" || toolName === "list_resources" || toolName === "read_resource") {
+    return "MCP";
+  }
   const n = toolName.toLowerCase();
-  if (n === "bash" || n === "shell" || n.startsWith("terminal")) return "Shell";
-  if (["read", "edit", "write", "glob", "grep", "notebookedit", "multiedit"].includes(n)) return "文件";
+  if (
+    n === "bash" ||
+    n === "shell" ||
+    n.startsWith("terminal") ||
+    n === "run_command" ||
+    n === "command_status" ||
+    n === "send_command_input" ||
+    n === "read_terminal"
+  ) {
+    return "Shell";
+  }
+  if (
+    [
+      "read",
+      "edit",
+      "write",
+      "glob",
+      "grep",
+      "notebookedit",
+      "multiedit",
+      "read_file",
+      "write_file",
+      "edit_file",
+      "view_file",
+      "write_to_file",
+      "replace_file_content",
+      "multi_replace_file_content",
+      "grep_search",
+      "find_by_name",
+      "list_dir",
+      "view_file_outline",
+      "view_code_item",
+      "view_content_chunk",
+    ].includes(n)
+  ) {
+    return "文件";
+  }
   if (n === "skill" || n === "skills" || n.startsWith("skill__")) return "Skill";
-  if (n === "webfetch" || n === "websearch" || n.startsWith("web_")) return "Web";
-  if (["agent", "task", "taskoutput", "sendmessage", "todocheck"].includes(n)) return "代理协作";
-  if (n === "todowrite" || n === "todoread") return "任务清单";
+  if (
+    n === "webfetch" ||
+    n === "websearch" ||
+    n.startsWith("web_") ||
+    n === "search_web" ||
+    n === "read_url_content"
+  ) {
+    return "Web";
+  }
+  if (
+    [
+      "agent",
+      "task",
+      "taskoutput",
+      "sendmessage",
+      "todocheck",
+      "invoke_subagent",
+      "manage_subagents",
+      "send_message",
+      "ask_question",
+      "browser_subagent",
+    ].includes(n)
+  ) {
+    return "代理协作";
+  }
+  if (n === "todowrite" || n === "todoread" || n === "manage_task" || n === "schedule") {
+    return "任务清单";
+  }
   return "其他";
 }
-
-const CAT_COLORS = ["#60a5fa", "#4ade80", "#fb923c", "#c084fc", "#f472b6", "#facc15", "#2dd4bf", "#94a3b8"];
 
 type Slice = { name: string; value: number };
 
@@ -45,6 +106,7 @@ function PieTip({
 }
 
 export function ContextComposition({ summary, tools }: { summary: Summary | null; tools: ToolStat[] }) {
+  const palette = useChartPalette();
   const tokenSlices = useMemo<Slice[]>(() => {
     if (!summary) return [];
     const s: Slice[] = [
@@ -88,7 +150,7 @@ export function ContextComposition({ summary, tools }: { summary: Summary | null
               isAnimationActive={false}
             >
               {slices.map((_, i) => (
-                <Cell key={i} fill={CAT_COLORS[i % (CAT_COLORS.length - 1)]} />
+                <Cell key={i} fill={palette.series[i % palette.series.length]} />
               ))}
             </Pie>
             <Tooltip content={<PieTip unit={unit} />} />
@@ -98,7 +160,7 @@ export function ContextComposition({ summary, tools }: { summary: Summary | null
       <div className="flex flex-wrap justify-center gap-x-3 gap-y-1 px-2">
         {slices.map((s, i) => (
           <span key={s.name} className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
-            <span className="h-2 w-2 rounded-full" style={{ background: CAT_COLORS[i % (CAT_COLORS.length - 1)] }} />
+            <span className="h-2 w-2 rounded-full" style={{ background: palette.series[i % palette.series.length] }} />
             {s.name}
             <span className="tabular-nums">
               {unit === "tokens" ? fmtTokens(s.value) : fmtNumber(s.value)}

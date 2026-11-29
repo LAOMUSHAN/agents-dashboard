@@ -4,8 +4,10 @@
 @custom-variant dark (&:is(.dark *));
 
 /* ==========================================================================
-   shadcn 语义变量 → CDS 令牌映射
-   令牌本体在 styles/cds-tokens.css；这里只做语义桥接，组件不必直接记 hex。
+   语义变量 → CDS 双层令牌映射
+   令牌本体在 styles/cds-tokens.css；
+   - primary / clay / ring 跟随动态数据源主题层（--accent-*）
+   - src-* 永远绑定固定身份色层，绝不因切换数据源串台
    ========================================================================== */
 :root {
   --background: var(--cds-surface-1);
@@ -14,12 +16,10 @@
   --card-foreground: var(--cds-text-primary);
   --popover: var(--cds-surface-popover);
   --popover-foreground: var(--cds-text-primary);
-  --primary: var(--brand);
-  --primary-foreground: #ffffff;
+  --primary: var(--accent-brand);
+  --primary-foreground: var(--accent-contrast);
   --secondary: var(--cds-alpha-1);
   --secondary-foreground: var(--cds-text-primary);
-  /* 注意：旧组件仍占用 --muted/--accent/--border 三个变量名（styles.css 的桥接层），
-     这里用 --ui-* 避免同名覆盖，Tailwind 再映射到 --color-*。 */
   --ui-muted: var(--cds-alpha-1);
   --muted-foreground: var(--cds-text-muted);
   --ui-accent: var(--cds-alpha-2);
@@ -27,29 +27,21 @@
   --destructive: var(--cds-fill-danger);
   --ui-border: var(--cds-border);
   --input: var(--cds-border);
-  --ring: var(--cds-clay);
-  --chart-1: var(--cds-clay);
+  --ring: var(--accent-brand);
+  --chart-1: var(--accent-brand);
   --chart-2: var(--cds-gray-400);
   --chart-3: var(--cds-orange-200);
   --chart-4: var(--cds-gray-600);
   --chart-5: var(--cds-orange-400);
-  /* 统一外壳：侧栏与内容列共用同一底色，结构只靠发丝线与留白 */
   --sidebar: var(--background);
   --sidebar-foreground: var(--cds-text-primary);
-  --sidebar-primary: var(--brand);
-  --sidebar-primary-foreground: #ffffff;
+  --sidebar-primary: var(--accent-brand);
+  --sidebar-primary-foreground: var(--accent-contrast);
   --sidebar-accent: var(--cds-alpha-1);
   --sidebar-accent-foreground: var(--cds-text-primary);
   --sidebar-border: var(--cds-border);
-  --sidebar-ring: var(--cds-clay);
+  --sidebar-ring: var(--accent-brand);
   --radius: 8px;
-}
-
-.dark {
-  --primary: var(--cds-clay);
-  --primary-foreground: #1a1a19;
-  --sidebar-primary: var(--cds-clay);
-  --sidebar-primary-foreground: #1a1a19;
 }
 
 @theme inline {
@@ -95,19 +87,49 @@
   --color-sidebar-border: var(--sidebar-border);
   --color-sidebar-ring: var(--sidebar-ring);
 
-  /* CDS 表面阶梯与品牌色，供新组件直接用 */
+  /* CDS 表面阶梯与动态强调色 */
   --color-surface-0: var(--cds-surface-0);
   --color-surface-1: var(--cds-surface-1);
   --color-surface-2: var(--cds-surface-2);
   --color-surface-3: var(--cds-surface-3);
   --color-surface-popover: var(--cds-surface-popover);
-  --color-clay: var(--cds-clay);
-  --color-clay-hover: var(--cds-clay-hover);
-  --color-clay-soft: var(--cds-clay-soft);
-  --color-dsh: var(--cds-dsh);
-  --color-dsh-text: var(--cds-dsh-text);
-  --color-dsh-soft: var(--cds-dsh-soft);
-  --color-dsh-border: var(--cds-dsh-border);
+  --color-clay: var(--accent-brand);
+  --color-clay-hover: var(--accent-hover);
+  --color-clay-soft: var(--accent-soft);
+  --color-accent-text: var(--accent-text);
+  --color-accent-border: var(--accent-border);
+
+  /* 固定数据源身份色（供 SourceBadge / StatBadge / 侧栏圆点使用） */
+  --color-src-claude: var(--src-claude);
+  --color-src-claude-text: var(--src-claude-text);
+  --color-src-claude-soft: var(--src-claude-soft);
+  --color-src-claude-border: var(--src-claude-border);
+
+  --color-src-dsh: var(--src-dsh);
+  --color-src-dsh-text: var(--src-dsh-text);
+  --color-src-dsh-soft: var(--src-dsh-soft);
+  --color-src-dsh-border: var(--src-dsh-border);
+
+  --color-src-ag: var(--src-antigravity);
+  --color-src-ag-text: var(--src-antigravity-text);
+  --color-src-ag-soft: var(--src-antigravity-soft);
+  --color-src-ag-border: var(--src-antigravity-border);
+
+  --color-src-zcode: var(--src-zcode);
+  --color-src-zcode-text: var(--src-zcode-text);
+  --color-src-zcode-soft: var(--src-zcode-soft);
+  --color-src-zcode-border: var(--src-zcode-border);
+
+  /* 兼容旧工具类名 */
+  --color-dsh: var(--src-dsh);
+  --color-dsh-text: var(--src-dsh-text);
+  --color-dsh-soft: var(--src-dsh-soft);
+  --color-dsh-border: var(--src-dsh-border);
+  --color-ag: var(--src-antigravity);
+  --color-ag-text: var(--src-antigravity-text);
+  --color-ag-soft: var(--src-antigravity-soft);
+  --color-ag-border: var(--src-antigravity-border);
+
   --color-text-primary: var(--cds-text-primary);
   --color-text-secondary: var(--cds-text-secondary);
   --color-text-muted: var(--cds-text-muted);
@@ -142,16 +164,28 @@
   }
 
   ::selection {
-    background: var(--cds-clay-soft);
+    background: var(--accent-soft);
   }
 
   :where(button, a, [role="tab"], [role="button"], [tabindex]):focus-visible {
-    outline: 2px solid var(--cds-clay);
+    outline: 2px solid var(--accent-brand);
     outline-offset: 2px;
   }
 }
 
-/* 时间列分段截断：秒 → 分 → 时，日期永远保留；隐藏测量时去掉 time-l* 类量完整时间戳 */
+/* 四色融合圆点（「全部」聚合源标识） */
+.source-dot-all {
+  background: conic-gradient(
+    from 210deg,
+    var(--src-claude),
+    var(--src-antigravity),
+    var(--src-dsh),
+    var(--src-zcode),
+    var(--src-claude)
+  );
+}
+
+/* 时间列分段截断：秒 → 分 → 时，日期永远保留 */
 .time-l1 .time-ss {
   display: none;
 }

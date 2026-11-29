@@ -9,6 +9,7 @@
 //! 这样 `queries.rs` 里的 SQL 不用改表名，只多一个 `source` 列可用；
 //! 数据源范围（全部/zcode/DSH/Claude）在视图定义里过滤，查询函数无需关心。
 
+use crate::antigravity;
 use crate::claude;
 use crate::zcode_history;
 use crate::error::AppError;
@@ -38,6 +39,11 @@ const CLAUDE_MODEL: &str = "SELECT 'claude', 'cc:' || id, 'cc:' || session_id, m
      input_tokens, output_tokens, reasoning_tokens, cache_read_input_tokens, \
      cache_creation_input_tokens, retry_count, cancelled_by_user, context_exceeded, \
      error_type, error_code, error_message FROM claude_model_usage";
+const AG_MODEL: &str = "SELECT 'antigravity', 'ag:' || id, 'ag:' || session_id, model_id, \
+     'ag:' || provider_id, agent, status, started_at, duration_ms, time_to_first_token_ms, \
+     input_tokens, output_tokens, reasoning_tokens, cache_read_input_tokens, \
+     cache_creation_input_tokens, retry_count, cancelled_by_user, context_exceeded, \
+     error_type, error_code, error_message FROM antigravity_model_usage";
 
 // session 用 TEMP TABLE 而不是 VIEW：带命名空间前缀的 id 必须是真实列 + 索引，
 /// 否则 model_usage 与 session 的 join 用不上索引，7 万行会退化成几十秒。
@@ -47,6 +53,8 @@ const DSH_SESSION_INSERT: &str = "INSERT INTO session(source,id,parent_id,direct
      SELECT 'dsh', 'dsh:' || id, 'dsh:' || parent_id, directory, title, task_type FROM dsh_session";
 const CLAUDE_SESSION_INSERT: &str = "INSERT INTO session(source,id,parent_id,directory,title,task_type)
      SELECT 'claude', 'cc:' || id, 'cc:' || parent_id, directory, title, task_type FROM claude_session";
+const AG_SESSION_INSERT: &str = "INSERT INTO session(source,id,parent_id,directory,title,task_type)
+     SELECT 'antigravity', 'ag:' || id, 'ag:' || parent_id, directory, title, task_type FROM antigravity_session";
 
 // ZCode 早期用量（model_usage 表出现之前）：从 message.data / part.data 物化到索引库，
 // 与实时行同属 'zcode' 源、共用 'zc:' 命名空间前缀（session 直接复用 zc.session）。
@@ -60,6 +68,7 @@ const ZH_TOOL: &str = "SELECT 'zcode', tool_name, status, started_at, duration_m
 const ZC_TOOL: &str = "SELECT 'zcode', tool_name, status, started_at, duration_ms FROM zc.tool_usage";
 const DSH_TOOL: &str = "SELECT 'dsh', tool_name, status, started_at, duration_ms FROM dsh_tool_usage";
 const CLAUDE_TOOL: &str = "SELECT 'claude', tool_name, status, started_at, duration_ms FROM claude_tool_usage";
+const AG_TOOL: &str = "SELECT 'antigravity', tool_name, status, started_at, duration_ms FROM antigravity_tool_usage";
 
 /// zcode 库不存在时用它顶上，让两个分支的视图结构保持一致（空表）。
 const EMPTY_ZCODE_SCHEMA: &str = "
@@ -88,9 +97,11 @@ pub fn open_query(
             index_path.display()
         ))
     })?;
-    // Claude / ZCode 历史索引表由索引器建；这里兜底建表，保证没跑过索引时视图也能创建
+    // 各源索引表由各自索引器建；这里兜底建表，保证任意源尚未建索引时视图也能创建
+    crate::dsh::ensure_tables(&conn)?;
     claude::ensure_tables(&conn)?;
     zcode_history::ensure_tables(&conn)?;
+    antigravity::ensure_tables(&conn)?;
     attach_zcode(&conn, zcode_path)?;
 
     // session 物化成临时表（约 3 千行）：命名空间 id 作为真实主键，join 才走索引。
@@ -105,11 +116,12 @@ pub fn open_query(
     .map_err(|e| AppError::Unavailable(format!("创建会话查询面失败: {e}")))?;
     match filter {
         SourceFilter::All => conn.execute_batch(&format!(
-            "{ZC_SESSION_INSERT}; {DSH_SESSION_INSERT}; {CLAUDE_SESSION_INSERT};"
+            "{ZC_SESSION_INSERT}; {DSH_SESSION_INSERT}; {CLAUDE_SESSION_INSERT}; {AG_SESSION_INSERT};"
         )),
         SourceFilter::Zcode => conn.execute_batch(ZC_SESSION_INSERT),
         SourceFilter::Dsh => conn.execute_batch(DSH_SESSION_INSERT),
         SourceFilter::Claude => conn.execute_batch(CLAUDE_SESSION_INSERT),
+        SourceFilter::Antigravity => conn.execute_batch(AG_SESSION_INSERT),
     }
     .map_err(|e| AppError::Unavailable(format!("填充会话查询面失败: {e}")))?;
 
@@ -118,12 +130,13 @@ pub fn open_query(
     let zc_tool = format!("{ZC_TOOL} UNION ALL {ZH_TOOL}");
     let (model, tool) = match filter {
         SourceFilter::All => (
-            format!("{zc_model} UNION ALL {DSH_MODEL} UNION ALL {CLAUDE_MODEL}"),
-            format!("{zc_tool} UNION ALL {DSH_TOOL} UNION ALL {CLAUDE_TOOL}"),
+            format!("{zc_model} UNION ALL {DSH_MODEL} UNION ALL {CLAUDE_MODEL} UNION ALL {AG_MODEL}"),
+            format!("{zc_tool} UNION ALL {DSH_TOOL} UNION ALL {CLAUDE_TOOL} UNION ALL {AG_TOOL}"),
         ),
         SourceFilter::Zcode => (zc_model, zc_tool),
         SourceFilter::Dsh => (DSH_MODEL.to_string(), DSH_TOOL.to_string()),
         SourceFilter::Claude => (CLAUDE_MODEL.to_string(), CLAUDE_TOOL.to_string()),
+        SourceFilter::Antigravity => (AG_MODEL.to_string(), AG_TOOL.to_string()),
     };
     conn.execute_batch(&format!(
         "CREATE TEMP VIEW model_usage({MODEL_COLUMNS}) AS {model};

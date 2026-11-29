@@ -1,18 +1,76 @@
-import { sourceLabel } from "@/lib/source";
+import { sourceLabel, sourceMeta } from "@/lib/sourceRegistry";
+import { cn } from "@/lib/utils";
 import { StatBadge } from "./ui/stat-badge";
 
-/** 数据源徽标：聚合视图里区分同名模型/供应商行 */
+/** 数据源徽标：绑定固定身份色层，用于需要文字说明的卡片/详情场景 */
 export function SourceBadge({ source, className }: { source: string; className?: string }) {
-  const tone = source === "dsh" ? "dsh" : source === "claude" ? "info" : "muted";
-  const title =
-    source === "dsh"
-      ? "来自 DSH 会话日志"
-      : source === "claude"
-        ? "来自 Claude Code 会话日志"
-        : "来自 zcode 用量库";
+  const meta = sourceMeta(source);
   return (
-    <StatBadge tone={tone} className={className} title={title}>
+    <StatBadge
+      tone={meta?.tone ?? "muted"}
+      className={className}
+      title={meta?.description ?? `来自 ${source}`}
+    >
       {sourceLabel(source)}
     </StatBadge>
+  );
+}
+
+/**
+ * 紧凑数据源主题色圆点：用于「请求日志 / 用量明细」首列与侧栏，
+ * 释放约 60px 横向空间给对话名与模型名，悬停自动展示来源说明。
+ */
+export function SourceDot({
+  source,
+  active = false,
+  warn = false,
+  size = "sm",
+  className,
+  showTitle = true,
+}: {
+  source: string;
+  active?: boolean;
+  warn?: boolean;
+  size?: "sm" | "md";
+  className?: string;
+  showTitle?: boolean;
+}) {
+  const isAll = source === "all";
+  const meta = sourceMeta(source);
+  const dim = size === "md" ? "size-2.5" : "size-[7px]";
+
+  if (isAll) {
+    return (
+      <span
+        aria-hidden={!showTitle}
+        title={showTitle ? "全部数据源" : undefined}
+        className={cn("source-dot-all inline-block shrink-0 rounded-full transition-[opacity,box-shadow] duration-200", dim, className)}
+        style={{
+          opacity: active ? 1 : 0.82,
+          boxShadow: active ? "0 0 0 2.5px var(--accent-soft)" : undefined,
+        }}
+      />
+    );
+  }
+
+  const color = meta?.colorVar ?? "var(--cds-text-muted)";
+  const soft = meta?.softVar ?? "var(--cds-alpha-2)";
+  const title = showTitle ? (meta ? `${meta.label} · ${meta.description}` : source) : undefined;
+
+  return (
+    <span
+      aria-hidden={!showTitle}
+      title={title}
+      className={cn("inline-block shrink-0 rounded-full transition-[opacity,box-shadow,transform] duration-200", dim, className)}
+      style={{
+        background: warn ? "transparent" : color,
+        opacity: warn ? 0.9 : active ? 1 : 0.78,
+        boxShadow: warn
+          ? `inset 0 0 0 1.5px var(--cds-fill-warn)`
+          : active
+            ? `0 0 0 3px ${soft}`
+            : `0 0 0 1.5px ${soft}`,
+      }}
+    />
   );
 }

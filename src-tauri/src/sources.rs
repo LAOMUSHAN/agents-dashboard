@@ -1,12 +1,12 @@
 //! 数据源范围与状态。
 //!
-//! 查询层把三个源（zcode / DSH / Claude Code）投影成一个带 `source` 列的查询面；
+//! 查询层把四个源（zcode / DSH / Claude Code / Antigravity）投影成一个带 `source` 列的查询面；
 //! 本模块只定义范围枚举、展示名和路径，不持有任何连接或后台任务。
 
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
-/// 前端传来的数据源范围：全部 / 只看 zcode / 只看 DSH / 只看 Claude Code。
+/// 前端传来的数据源范围：全部 / 只看 zcode / 只看 DSH / 只看 Claude Code / 只看 Antigravity。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum SourceFilter {
@@ -15,6 +15,7 @@ pub enum SourceFilter {
     Zcode,
     Dsh,
     Claude,
+    Antigravity,
 }
 
 impl SourceFilter {
@@ -26,6 +27,7 @@ impl SourceFilter {
             SourceFilter::Zcode => id == SourceId::Zcode,
             SourceFilter::Dsh => id == SourceId::Dsh,
             SourceFilter::Claude => id == SourceId::Claude,
+            SourceFilter::Antigravity => id == SourceId::Antigravity,
         }
     }
 }
@@ -35,6 +37,7 @@ pub enum SourceId {
     Zcode,
     Dsh,
     Claude,
+    Antigravity,
 }
 
 impl SourceId {
@@ -43,6 +46,7 @@ impl SourceId {
             SourceId::Zcode => "zcode",
             SourceId::Dsh => "dsh",
             SourceId::Claude => "claude",
+            SourceId::Antigravity => "antigravity",
         }
     }
 
@@ -51,6 +55,7 @@ impl SourceId {
             SourceId::Zcode => "zcode",
             SourceId::Dsh => "DSH",
             SourceId::Claude => "Claude",
+            SourceId::Antigravity => "Antigravity",
         }
     }
 }
@@ -62,7 +67,7 @@ pub struct SourceStatus {
     pub id: &'static str,
     pub label: &'static str,
     pub available: bool,
-    /// DSH 索引最后更新时间（epoch ms）；zcode 是实时库，固定 0
+    /// DSH/Claude/Antigravity 索引最后更新时间（epoch ms）；zcode 是实时库，固定 0
     pub indexed_at: i64,
     pub error: Option<String>,
 }
@@ -81,4 +86,8 @@ pub fn dsh_sessions_root() -> PathBuf {
 
 pub fn claude_projects_root() -> PathBuf {
     crate::claude::default_projects_root()
+}
+
+pub fn antigravity_roots() -> Vec<PathBuf> {
+    crate::antigravity::default_roots()
 }

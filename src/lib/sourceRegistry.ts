@@ -1,0 +1,119 @@
+import type { SourceFilter, SourceId } from "../../shared/types";
+import type { ResolvedTheme } from "../theme";
+
+export type SourceBadgeTone = "claude" | "dsh" | "ag" | "zcode";
+
+export interface SourceMeta {
+  id: SourceId;
+  label: string;
+  shortLabel: string;
+  description: string;
+  /** true = 走本地增量索引（有 indexedAt）；false = 直读实时库 */
+  indexed: boolean;
+  tone: SourceBadgeTone;
+  /** 固定身份色 CSS 变量（永不随切源变化） */
+  colorVar: string;
+  textVar: string;
+  softVar: string;
+  borderVar: string;
+  /** Canvas OKLab 流体融合用精确 hex（与 cds-tokens.css 严格一致） */
+  hex: { dark: string; light: string };
+  partialNote: string;
+}
+
+/** 固定展示与堆叠顺序：zcode → DSH → Claude → Antigravity */
+export const SOURCE_ORDER: readonly SourceId[] = ["zcode", "dsh", "claude", "antigravity"] as const;
+
+export const SOURCE_REGISTRY: Record<SourceId, SourceMeta> = {
+  zcode: {
+    id: "zcode",
+    label: "zcode",
+    shortLabel: "ZC",
+    description: "来自 zcode 用量库",
+    indexed: false,
+    tone: "zcode",
+    colorVar: "var(--src-zcode)",
+    textVar: "var(--src-zcode-text)",
+    softVar: "var(--src-zcode-soft)",
+    borderVar: "var(--src-zcode-border)",
+    hex: { dark: "#a68bf8", light: "#885cf2" },
+    partialNote: "（仅 zcode）",
+  },
+  dsh: {
+    id: "dsh",
+    label: "DSH",
+    shortLabel: "DSH",
+    description: "来自 DSH 会话日志",
+    indexed: true,
+    tone: "dsh",
+    colorVar: "var(--src-dsh)",
+    textVar: "var(--src-dsh-text)",
+    softVar: "var(--src-dsh-soft)",
+    borderVar: "var(--src-dsh-border)",
+    hex: { dark: "#679efe", light: "#4a85f4" },
+    partialNote: "（DSH 未提供）",
+  },
+  claude: {
+    id: "claude",
+    label: "Claude",
+    shortLabel: "CC",
+    description: "来自 Claude Code 会话日志",
+    indexed: true,
+    tone: "claude",
+    colorVar: "var(--src-claude)",
+    textVar: "var(--src-claude-text)",
+    softVar: "var(--src-claude-soft)",
+    borderVar: "var(--src-claude-border)",
+    hex: { dark: "#df7b59", light: "#d46540" },
+    partialNote: "（Claude 未提供）",
+  },
+  antigravity: {
+    id: "antigravity",
+    label: "Antigravity",
+    shortLabel: "AG",
+    description: "来自 Antigravity 会话库",
+    indexed: true,
+    tone: "ag",
+    colorVar: "var(--src-antigravity)",
+    textVar: "var(--src-antigravity-text)",
+    softVar: "var(--src-antigravity-soft)",
+    borderVar: "var(--src-antigravity-border)",
+    hex: { dark: "#2dd4bf", light: "#14b09d" },
+    partialNote: "（Antigravity 口径有差异）",
+  },
+};
+
+export function isSourceId(v: unknown): v is SourceId {
+  return typeof v === "string" && Object.prototype.hasOwnProperty.call(SOURCE_REGISTRY, v);
+}
+
+export function isSourceFilter(v: unknown): v is SourceFilter {
+  return v === "all" || isSourceId(v);
+}
+
+export function sourceMeta(id: string): SourceMeta | null {
+  return isSourceId(id) ? SOURCE_REGISTRY[id] : null;
+}
+
+export function sourceLabel(id: string): string {
+  return sourceMeta(id)?.label ?? id;
+}
+
+export function scopeLabel(filter: SourceFilter): string {
+  return filter === "all" ? "全部来源" : `仅 ${sourceLabel(filter)}`;
+}
+
+export function sourceColorVar(id: string): string {
+  return sourceMeta(id)?.colorVar ?? "var(--cds-text-muted)";
+}
+
+export function sourceColorHex(id: string, theme: ResolvedTheme): string {
+  const m = sourceMeta(id);
+  if (!m) return theme === "dark" ? "#8a8a8a" : "#787670";
+  return m.hex[theme];
+}
+
+export function sourcePartialNote(scope: SourceFilter): string {
+  if (scope === "all") return "（部分来源未提供）";
+  return SOURCE_REGISTRY[scope]?.partialNote ?? "";
+}
