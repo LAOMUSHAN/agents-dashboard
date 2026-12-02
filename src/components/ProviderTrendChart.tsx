@@ -1,16 +1,22 @@
-import { useMemo } from "react";
-import type { ProviderStat, ProviderTrendPoint } from "../../shared/types";
+import { useCallback, useMemo } from "react";
+import type { ProviderStat, ProviderTrendPoint, TrendGranularity } from "../../shared/types";
+import { api } from "../api";
+import type { DashboardRequest } from "../data/requests";
 import { TrendBarChart, type TrendDatum } from "./TrendBarChart";
 
 export function ProviderTrendChart({
   points,
   names,
   providers,
+  request,
+  dataUpdatedAt,
 }: {
   points: ProviderTrendPoint[];
   /** providerId -> 展示名(来自按供应商表格的数据) */
   names: Record<string, string>;
   providers?: ProviderStat[];
+  request?: DashboardRequest;
+  dataUpdatedAt?: number;
 }) {
   const data = useMemo<TrendDatum[]>(
     () => points.map((p) => ({ bucket: p.bucket, values: p.providers })),
@@ -25,12 +31,24 @@ export function ProviderTrendChart({
     return out;
   }, [providers]);
 
+  const fetchByGranularity = useCallback(
+    async (req: DashboardRequest, grain: TrendGranularity): Promise<TrendDatum[]> => {
+      const rows = await api.providerTrend(req.range, req.source, grain);
+      return rows.map((p) => ({ bucket: p.bucket, values: p.providers }));
+    },
+    [],
+  );
+
   return (
     <TrendBarChart
       title="供应商用量趋势"
+      queryKind="providerTrend"
       points={data}
       nameOf={(id) => names[id] ?? id}
       sourceOf={providers && providers.length > 0 ? (id) => sourceByProvider.get(id) : undefined}
+      request={request}
+      dataUpdatedAt={dataUpdatedAt}
+      fetchByGranularity={fetchByGranularity}
     />
   );
 }

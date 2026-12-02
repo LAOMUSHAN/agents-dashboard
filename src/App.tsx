@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type UIEvent } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import type { HeatCell, SourceFilter } from "../shared/types";
+import type { HeatCell, SourceFilter, SourceId } from "../shared/types";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { api } from "./api";
 import { fmtDuration, fmtNumber, fmtTokensCompact, setUsdCnyRate } from "./format";
@@ -31,7 +31,7 @@ import { dashboardKeys, dashboardViewKey, useDashboardQuery } from "./data/dashb
 import type { DashboardRequest, ViewRequest } from "./data/requests";
 import { useDebouncedValue } from "./hooks/useDebouncedValue";
 import { syncToday } from "./hooks/useTodayStart";
-import { isSourceFilter, scopeLabel, sourceLabel } from "./lib/sourceRegistry";
+import { SOURCE_ORDER, isSourceFilter, scopeLabel, sourceLabel } from "./lib/sourceRegistry";
 import { applySourceTheme, getThemeMode, setThemeMode, type ThemeMode } from "./theme";
 import {
   defaultOverviewLayout,
@@ -134,11 +134,6 @@ export default function App() {
   const mainRef = useRef<HTMLElement>(null);
   const [scrolled, setScrolled] = useState(false);
 
-  // 切换数据源同步全局强调色主题（html[data-source]），各 Agent 固定身份色徽标不受影响
-  useEffect(() => {
-    applySourceTheme(source);
-  }, [source]);
-
   // 请求的完整身份。控件用实时值；视图只用快照里的 request。
   // rateWindowSec 跟随刷新间隔：顶栏的实时速度就是「最近一个刷新周期」的吞吐。
   const request = useMemo<DashboardRequest>(
@@ -232,7 +227,6 @@ export default function App() {
 
   const setSourceScope = (v: SourceFilter) => {
     setSource(v);
-    applySourceTheme(v);
     localStorage.setItem(SOURCE_KEY, v);
     savePrefs({ sourceScope: v });
   };
@@ -258,7 +252,6 @@ export default function App() {
         if (isSourceFilter(s)) {
           localStorage.setItem(SOURCE_KEY, s);
           setSource(s);
-          applySourceTheme(s);
         }
         const tm = prefs.themeMode;
         if (tm === "auto" || tm === "light" || tm === "dark") {
@@ -333,6 +326,29 @@ export default function App() {
     }
     return map;
   }, [payload]);
+
+  // 选中「全部」时，主题色跟随当前时间范围内 Token 用量最高的 Agent；
+  // 区间无用量或首屏尚未返回时回退中性钛灰 ("all")。
+  const dominantSource = useMemo<SourceId | null>(() => {
+    if (!sourceTokens) return null;
+    let bestId: SourceId | null = null;
+    let bestTokens = 0;
+    for (const id of SOURCE_ORDER) {
+      const tokens = sourceTokens[id] ?? 0;
+      if (tokens > bestTokens) {
+        bestTokens = tokens;
+        bestId = id;
+      }
+    }
+    return bestId;
+  }, [sourceTokens]);
+
+  const themeSource: SourceFilter = source === "all" ? dominantSource ?? "all" : source;
+
+  // 切换数据源或时间范围导致主导 Agent 变化时，同步全局强调色主题（各 Agent 固定身份色徽标不受影响）
+  useEffect(() => {
+    applySourceTheme(themeSource);
+  }, [themeSource]);
 
   // 侧栏行尾指标：每页在当前范围下的一个主数值，口径与页面内一致
   const navMetrics = useMemo<Record<string, string | null>>(() => {
@@ -489,10 +505,24 @@ export default function App() {
                         );
                         break;
                       case "trend":
-                        node = <TrendChart points={trend} monthly={monthlyTrend} />;
+                        node = (
+                          <TrendChart
+                            points={trend}
+                            monthly={monthlyTrend}
+                            request={snapshot?.request ?? request}
+                            dataUpdatedAt={dashboard.dataUpdatedAt}
+                          />
+                        );
                         break;
                       case "modelTrend":
-                        node = <ModelTrendChart points={modelTrend} models={models} />;
+                        node = (
+                          <ModelTrendChart
+                            points={modelTrend}
+                            models={models}
+                            request={snapshot?.request ?? request}
+                            dataUpdatedAt={dashboard.dataUpdatedAt}
+                          />
+                        );
                         break;
                       case "providerTrend":
                         node = (
@@ -500,6 +530,8 @@ export default function App() {
                             points={providerTrend}
                             names={providerNames}
                             providers={providers}
+                            request={snapshot?.request ?? request}
+                            dataUpdatedAt={dashboard.dataUpdatedAt}
                           />
                         );
                         break;

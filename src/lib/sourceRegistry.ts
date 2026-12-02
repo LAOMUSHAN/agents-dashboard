@@ -36,7 +36,7 @@ export const SOURCE_REGISTRY: Record<SourceId, SourceMeta> = {
     textVar: "var(--src-zcode-text)",
     softVar: "var(--src-zcode-soft)",
     borderVar: "var(--src-zcode-border)",
-    hex: { dark: "#a68bf8", light: "#885cf2" },
+    hex: { dark: "#ecebe6", light: "#2c2d31" },
     partialNote: "（仅 zcode）",
   },
   dsh: {
@@ -50,7 +50,7 @@ export const SOURCE_REGISTRY: Record<SourceId, SourceMeta> = {
     textVar: "var(--src-dsh-text)",
     softVar: "var(--src-dsh-soft)",
     borderVar: "var(--src-dsh-border)",
-    hex: { dark: "#679efe", light: "#4a85f4" },
+    hex: { dark: "#5a9cf8", light: "#3574e2" },
     partialNote: "（DSH 未提供）",
   },
   claude: {
@@ -64,7 +64,7 @@ export const SOURCE_REGISTRY: Record<SourceId, SourceMeta> = {
     textVar: "var(--src-claude-text)",
     softVar: "var(--src-claude-soft)",
     borderVar: "var(--src-claude-border)",
-    hex: { dark: "#df7b59", light: "#d46540" },
+    hex: { dark: "#e6984d", light: "#cb7522" },
     partialNote: "（Claude 未提供）",
   },
   antigravity: {
@@ -78,7 +78,7 @@ export const SOURCE_REGISTRY: Record<SourceId, SourceMeta> = {
     textVar: "var(--src-antigravity-text)",
     softVar: "var(--src-antigravity-soft)",
     borderVar: "var(--src-antigravity-border)",
-    hex: { dark: "#2dd4bf", light: "#14b09d" },
+    hex: { dark: "#f26152", light: "#e04a3d" },
     partialNote: "（Antigravity 口径有差异）",
   },
 };

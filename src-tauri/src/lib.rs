@@ -223,9 +223,9 @@ impl Inner {
         let (summary, trend, model_trend, provider_trend, models, projects, providers, tools, agents, errors, latency, activity, monthly_trend, token_rate, source_totals) =
             std::thread::scope(|s| -> Result<_, AppError> {
                 let summary = s.spawn(move || queries::get_summary(&c0, range, p));
-                let trend = s.spawn(move || queries::get_trend(&c1, range, p));
-                let model_trend = s.spawn(move || queries::get_trend_by_model(&c2, range, p));
-                let provider_trend = s.spawn(move || queries::get_trend_by_provider(&c3, range, p));
+                let trend = s.spawn(move || queries::get_trend(&c1, range, p, None));
+                let model_trend = s.spawn(move || queries::get_trend_by_model(&c2, range, p, None));
+                let provider_trend = s.spawn(move || queries::get_trend_by_provider(&c3, range, p, None));
                 let models = s.spawn(move || queries::get_model_stats(&c4, range, p));
                 let projects = s.spawn(move || queries::get_project_stats(&c5, range, p));
                 let providers = s.spawn(move || queries::get_provider_stats(&c6, range, p, &names));
@@ -332,27 +332,68 @@ fn get_summary(state: tauri::State<AppState>, range: types::Range) -> Result<typ
 }
 
 #[tauri::command]
-fn get_trend(state: tauri::State<AppState>, range: types::Range) -> Result<Vec<types::TrendPoint>, String> {
-    let conn = state.conn()?;
-    queries::get_trend(&conn, &range, &state.pricing_path).map_err(|e| e.to_string())
+async fn get_trend(
+    state: tauri::State<'_, AppState>,
+    range: types::Range,
+    source: Option<SourceFilter>,
+    granularity: Option<types::TrendGranularity>,
+) -> Result<Vec<types::TrendPoint>, AppError> {
+    let inner = state.inner.clone();
+    let filter = source.unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || {
+        inner.ensure_dsh(false);
+        inner.ensure_claude(false);
+        inner.ensure_antigravity(false);
+        inner.ensure_zcode_history(false);
+        let conn = inner.query_conn(filter)?;
+        queries::get_trend(&conn, &range, &inner.pricing_path, granularity).map_err(AppError::from)
+    })
+    .await
+    .map_err(|e| AppError::Task(e.to_string()))?
 }
 
 #[tauri::command]
-fn get_trend_by_model(
-    state: tauri::State<AppState>,
+async fn get_trend_by_model(
+    state: tauri::State<'_, AppState>,
     range: types::Range,
-) -> Result<Vec<types::ModelTrendPoint>, String> {
-    let conn = state.conn()?;
-    queries::get_trend_by_model(&conn, &range, &state.pricing_path).map_err(|e| e.to_string())
+    source: Option<SourceFilter>,
+    granularity: Option<types::TrendGranularity>,
+) -> Result<Vec<types::ModelTrendPoint>, AppError> {
+    let inner = state.inner.clone();
+    let filter = source.unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || {
+        inner.ensure_dsh(false);
+        inner.ensure_claude(false);
+        inner.ensure_antigravity(false);
+        inner.ensure_zcode_history(false);
+        let conn = inner.query_conn(filter)?;
+        queries::get_trend_by_model(&conn, &range, &inner.pricing_path, granularity)
+            .map_err(AppError::from)
+    })
+    .await
+    .map_err(|e| AppError::Task(e.to_string()))?
 }
 
 #[tauri::command]
-fn get_trend_by_provider(
-    state: tauri::State<AppState>,
+async fn get_trend_by_provider(
+    state: tauri::State<'_, AppState>,
     range: types::Range,
-) -> Result<Vec<types::ProviderTrendPoint>, String> {
-    let conn = state.conn()?;
-    queries::get_trend_by_provider(&conn, &range, &state.pricing_path).map_err(|e| e.to_string())
+    source: Option<SourceFilter>,
+    granularity: Option<types::TrendGranularity>,
+) -> Result<Vec<types::ProviderTrendPoint>, AppError> {
+    let inner = state.inner.clone();
+    let filter = source.unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || {
+        inner.ensure_dsh(false);
+        inner.ensure_claude(false);
+        inner.ensure_antigravity(false);
+        inner.ensure_zcode_history(false);
+        let conn = inner.query_conn(filter)?;
+        queries::get_trend_by_provider(&conn, &range, &inner.pricing_path, granularity)
+            .map_err(AppError::from)
+    })
+    .await
+    .map_err(|e| AppError::Task(e.to_string()))?
 }
 
 #[tauri::command]

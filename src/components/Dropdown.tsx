@@ -131,7 +131,7 @@ export function Dropdown<T extends string | number>({
         <div
           onClick={(e) => e.stopPropagation()}
           className={cn(
-            "absolute z-50 rounded-panel bg-popover p-1 shadow-popover",
+            "app-scroll absolute z-50 max-h-[calc(100vh-56px)] overflow-y-auto rounded-panel bg-popover p-1 shadow-popover",
             variant === "compact" ? "min-w-20" : variant === "field" || variant === "icon" ? "min-w-44" : "min-w-36",
             menuPlacement === "above" && "cds-pop bottom-full mb-1 origin-bottom",
             menuPlacement === "below" && "cds-pop right-0 mt-1 origin-top",

@@ -1,5 +1,5 @@
 import type { Range } from "../api";
-import { DAY_MS, addDays } from "../lib/day";
+import { DAY_MS, addDays, startOfMonth, startOfWeek } from "../lib/day";
 import type { Preset } from "./requests";
 
 /**
@@ -25,8 +25,17 @@ export function rangeForPreset(
     // 这样查询身份稳定、刷新时窗口自动前移，跨度也正好 24h（后端按小时分桶）
     case "24h":
       return { lastHours: 24 };
+    // 近两天：昨天零点至今（自然日昨天 + 今天）
+    case "2d":
+      return { from: addDays(new Date(todayStart), -1).getTime() };
+    // 本周：本周一零点至今（本地周一起算，与周桶和日历口径一致）
+    case "thisWeek":
+      return { from: startOfWeek(todayStart) };
     case "7d":
       return { from: now - 7 * DAY_MS };
+    // 本月：当月 1 日零点至今
+    case "thisMonth":
+      return { from: startOfMonth(todayStart) };
     case "30d":
       return { from: now - 30 * DAY_MS };
     case "custom": {

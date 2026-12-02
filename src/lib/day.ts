@@ -21,3 +21,20 @@ export function nextMidnight(ms: number): number {
   d.setHours(24, 0, 0, 0);
   return d.getTime();
 }
+
+/** 某一时刻所在本地自然周（周一起算）的周一零点 */
+export function startOfWeek(ms: number): number {
+  const d = new Date(ms);
+  d.setHours(0, 0, 0, 0);
+  const diff = (d.getDay() + 6) % 7;
+  d.setDate(d.getDate() - diff);
+  return d.getTime();
+}
+
+/** 某一时刻所在本地自然月的 1 日零点 */
+export function startOfMonth(ms: number): number {
+  const d = new Date(ms);
+  d.setDate(1);
+  d.setHours(0, 0, 0, 0);
+  return d.getTime();
+}

@@ -1,5 +1,5 @@
 import { keepPreviousData, queryOptions, useQuery } from "@tanstack/react-query";
-import type { DashboardPayload } from "../../shared/types";
+import type { DashboardPayload, TrendGranularity } from "../../shared/types";
 import { api } from "../api";
 import type { Committed } from "./committed";
 import type { DashboardRequest } from "./requests";
@@ -26,6 +26,24 @@ export const dashboardKeys = {
       request.customFrom,
       request.customTo,
       request.rateWindowSec,
+    ] as const,
+  /** 非默认粒度的按需趋势查询（挂在 "dashboard" 根下，刷新/改价时自动同步失效） */
+  trendGrain: (
+    kind: "trend" | "modelTrend" | "providerTrend",
+    request: DashboardRequest,
+    granularity: TrendGranularity,
+  ) =>
+    [
+      "dashboard",
+      kind,
+      granularity,
+      request.source,
+      request.preset,
+      request.range.from ?? null,
+      request.range.to ?? null,
+      request.range.lastHours ?? null,
+      request.customFrom,
+      request.customTo,
     ] as const,
 };
 

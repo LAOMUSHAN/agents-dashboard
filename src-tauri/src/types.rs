@@ -139,6 +139,16 @@ pub struct Range {
     pub to: Option<i64>,
 }
 
+/// 趋势图分桶粒度；缺省按时间范围跨度自动推导（≤24h 按小时，否则按天）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TrendGranularity {
+    Hour,
+    Day,
+    Week,
+    Month,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Summary {

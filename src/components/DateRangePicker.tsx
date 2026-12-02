@@ -13,14 +13,28 @@ const PRESETS: Array<{ key: Preset; label: string }> = [
   { key: "today", label: "今天" },
   { key: "yesterday", label: "昨天" },
   { key: "24h", label: "24小时" },
+  { key: "2d", label: "近两天" },
+  { key: "thisWeek", label: "本周" },
   { key: "7d", label: "近 7 天" },
+  { key: "thisMonth", label: "本月" },
   { key: "30d", label: "近 30 天" },
   { key: "all", label: "全部" },
 ];
 
 const PRESET_KEY = "rangePreset";
 const CUSTOM_KEY = "rangeCustom";
-const PRESET_KEYS: Preset[] = ["today", "yesterday", "24h", "7d", "30d", "all", "custom"];
+const PRESET_KEYS: Preset[] = [
+  "today",
+  "yesterday",
+  "24h",
+  "2d",
+  "thisWeek",
+  "7d",
+  "thisMonth",
+  "30d",
+  "all",
+  "custom",
+];
 
 export function isPreset(v: unknown): v is Preset {
   return typeof v === "string" && PRESET_KEYS.includes(v as Preset);

@@ -17,6 +17,7 @@ import type {
   Summary,
   ToolStat,
   MonthPoint,
+  TrendGranularity,
   TrendPoint,
 } from "../shared/types";
 
@@ -45,11 +46,12 @@ export const api = {
   dashboard: (range: Range, source: SourceFilter = "all", rateWindowSec?: number) =>
     invoke<DashboardPayload>("get_dashboard", { range: resolveRange(range), source, rateWindowSec }),
   summary: (range: Range) => invoke<Summary>("get_summary", { range: resolveRange(range) }),
-  trend: (range: Range) => invoke<TrendPoint[]>("get_trend", { range: resolveRange(range) }),
-  modelTrend: (range: Range) =>
-    invoke<ModelTrendPoint[]>("get_trend_by_model", { range: resolveRange(range) }),
-  providerTrend: (range: Range) =>
-    invoke<ProviderTrendPoint[]>("get_trend_by_provider", { range: resolveRange(range) }),
+  trend: (range: Range, source: SourceFilter = "all", granularity?: TrendGranularity) =>
+    invoke<TrendPoint[]>("get_trend", { range: resolveRange(range), source, granularity }),
+  modelTrend: (range: Range, source: SourceFilter = "all", granularity?: TrendGranularity) =>
+    invoke<ModelTrendPoint[]>("get_trend_by_model", { range: resolveRange(range), source, granularity }),
+  providerTrend: (range: Range, source: SourceFilter = "all", granularity?: TrendGranularity) =>
+    invoke<ProviderTrendPoint[]>("get_trend_by_provider", { range: resolveRange(range), source, granularity }),
   models: (range: Range) => invoke<ModelStat[]>("get_models", { range: resolveRange(range) }),
   projects: (range: Range) => invoke<ProjectStat[]>("get_projects", { range: resolveRange(range) }),
   providers: (range: Range) => invoke<ProviderStat[]>("get_providers", { range: resolveRange(range) }),

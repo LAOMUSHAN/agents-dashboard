@@ -12,10 +12,12 @@ import type { Committed } from "../data/committed";
 import type { ViewRequest } from "../data/requests";
 import { fmtTokens } from "../format";
 import { useTodayStart } from "../hooks/useTodayStart";
-import { DAY_MS, addDays, startOfDay } from "../lib/day";
+import { DAY_MS, addDays, startOfDay, startOfMonth, startOfWeek } from "../lib/day";
 import { buildOklabCssGradient } from "../lib/fluidBarRenderer";
 import { SOURCE_ORDER, sourceColorVar, sourceLabel } from "../lib/sourceRegistry";
+import { describeAxisBucket } from "../lib/trendGranularity";
 import { useResolvedTheme, type ResolvedTheme } from "../theme";
+import { ChartMetric, ChartMetricsStrip } from "./ui/chart-metrics";
 import { barScale } from "./ui/data-viz";
 import { FluidBarChart, type FluidBarItem } from "./ui/fluid-bar-chart";
 import { HintCard, Hint, HintText } from "./ui/hint";
@@ -143,16 +145,6 @@ function sortedSourceBreakdown(bySource?: Record<string, number>) {
     value,
     share: value / total,
   }));
-}
-
-function Metric({ label, value, hint }: { label: string; value: string; hint?: string }) {
-  return (
-    <span className="inline-flex items-baseline gap-1.5 whitespace-nowrap">
-      <span className="text-[10px] tracking-[0.04em] text-muted-foreground">{label}</span>
-      <span className="text-[12px] font-semibold tabular-nums text-foreground">{value}</span>
-      {hint && <span className="text-[10px] text-muted-foreground">{hint}</span>}
-    </span>
-  );
 }
 
 function SourceLegend({ sources }: { sources: string[] }) {
@@ -451,15 +443,15 @@ function HourBars({
   return (
     <div className="mt-1">
       <FluidBarChart
+        mode="blended"
         items={items}
-        height={142}
+        height={146}
         ariaLabel={ariaLabel}
         gridLines={2}
         reflection
-        reflectionHeight={14}
+        reflectionHeight={10}
         maxBarWidth={34}
         minBarHeight={5}
-        xLabelStep={2}
         showPeakBadge
         prefix="act-hour"
         pinnedKey={pinned?.cellKey ?? null}
@@ -500,6 +492,7 @@ function DailyBars({
         return {
           key: `daybar|${key}`,
           label: fmtDay(key),
+          axisMeta: describeAxisBucket(key),
           total: tokens,
           bySource: daySources.get(key),
           peakLabel: fmtTokens(tokens),
@@ -508,20 +501,18 @@ function DailyBars({
     [keys, totals, daySources],
   );
 
-  const step = keys.length > 40 ? 5 : keys.length > 20 ? 3 : 1;
-
   return (
     <div className="mt-1">
       <FluidBarChart
+        mode="blended"
         items={items}
-        height={186}
+        height={190}
         ariaLabel="每日总 Token"
         gridLines={3}
         reflection
-        reflectionHeight={14}
-        maxBarWidth={36}
+        reflectionHeight={10}
+        maxBarWidth={40}
         minBarHeight={5}
-        xLabelStep={step}
         showPeakBadge
         prefix="act-day"
         pinnedKey={pinned?.cellKey ?? null}
@@ -572,6 +563,9 @@ export function ActivityHeatmap({
       case "yesterday":
         anchor = range.to;
         break;
+      case "2d":
+        anchor = range.from != null ? addDays(new Date(range.from), 1).getTime() : undefined;
+        break;
       case "7d":
         anchor = range.from != null ? range.from + 7 * DAY_MS : undefined;
         break;
@@ -615,9 +609,26 @@ export function ActivityHeatmap({
         if (from === to) return plain("single", [from], `近 24 小时 · ${fmtLongDay(from)}`);
         return plain("dates", dayKeys(from, to), `近 24 小时 · ${fmtDay(from)} – ${fmtDay(to)}`);
       }
+      case "2d": {
+        const keys = lastNDays(today, 2);
+        return plain("dates", keys, `近两天 · ${fmtDay(keys[0])} – ${fmtDay(keys[1])}`);
+      }
+      case "thisWeek": {
+        const from = dayKey(new Date(startOfWeek(today.getTime())));
+        const span = spanDays(from, todayKey);
+        if (span === 1) return plain("single", [todayKey], `本周 · ${fmtLongDay(todayKey)}`);
+        return plain("dates", dayKeys(from, todayKey), `本周 · ${fmtDay(from)} – ${fmtDay(todayKey)} · ${span} 天`);
+      }
       case "7d": {
         const keys = lastNDays(today, 7);
         return plain("dates", keys, `${fmtDay(keys[0])} – ${fmtDay(keys[6])} · 7 天`);
+      }
+      case "thisMonth": {
+        const from = dayKey(new Date(startOfMonth(today.getTime())));
+        const span = spanDays(from, todayKey);
+        if (span === 1) return plain("single", [todayKey], `本月 · ${fmtLongDay(todayKey)}`);
+        if (span > 14) return dayView(from, todayKey, span, true);
+        return plain("dates", dayKeys(from, todayKey), `本月 · ${fmtDay(from)} – ${fmtDay(todayKey)} · ${span} 天`);
       }
       case "30d": {
         const keys = lastNDays(today, 30);
@@ -645,7 +656,9 @@ export function ActivityHeatmap({
   }, [preset, range.from, range.to, customFrom, customTo, cellDays, today, todayKey, yesterdayKey, hourView]);
 
   const showHourToggle =
-    (preset === "30d" || preset === "all") && win.mode !== "single" && win.keys.length > 1;
+    (preset === "30d" || preset === "all" || (preset === "thisMonth" && win.keys.length > 14)) &&
+    win.mode !== "single" &&
+    win.keys.length > 1;
 
   const totalDays = win.keys.length;
   const shownKeys = useMemo(() => {
@@ -931,7 +944,7 @@ export function ActivityHeatmap({
   return (
     <Panel
       title="活跃时段"
-      sub="本地时间 · 总 Token · 按来源占比柔焦融合"
+      sub="本地时间 · 总 Token"
       actions={
         <div className="flex items-center gap-2">
           {showHourToggle && (
@@ -966,41 +979,41 @@ export function ActivityHeatmap({
           <Empty label={win.label} />
         ) : (
           <>
-            <div className="flex flex-wrap items-baseline gap-x-5 gap-y-1.5 px-1 pb-2.5">
-              <Metric
+            <ChartMetricsStrip className="pb-2.5">
+              <ChartMetric
                 label="总 Token"
                 value={fmtTokens(agg.total)}
                 hint={win.mode === "dates" && shownKeys.length < totalDays ? `近 ${shownKeys.length} 天` : undefined}
               />
               {agg.peakHour >= 0 && (
-                <Metric label="峰值" value={`${pad2(agg.peakHour)}:00`} hint={`${fmtTokens(agg.maxHour)} Token`} />
+                <ChartMetric label="峰值" value={`${pad2(agg.peakHour)}:00`} hint={`${fmtTokens(agg.maxHour)} Token`} />
               )}
               {win.mode === "single" ? (
-                <Metric label="活跃小时" value={`${agg.activeHours} 小时`} />
+                <ChartMetric label="活跃小时" value={`${agg.activeHours} 小时`} />
               ) : win.mode === "bars" ? (
                 <>
                   {agg.mostActive && (
-                    <Metric
+                    <ChartMetric
                       label="峰值日"
                       value={agg.mostActive.label}
                       hint={`${fmtTokens(agg.mostActive.tokens)} Token`}
                     />
                   )}
-                  <Metric label="活跃日" value={`${agg.activeDays} 天`} />
+                  <ChartMetric label="活跃日" value={`${agg.activeDays} 天`} />
                 </>
               ) : (
                 <>
                   {agg.mostActive && (
-                    <Metric
+                    <ChartMetric
                       label="最活跃日"
                       value={agg.mostActive.label}
                       hint={`${fmtTokens(agg.mostActive.tokens)} Token`}
                     />
                   )}
-                  <Metric label="活跃日" value={`${agg.activeDays} 天`} />
+                  <ChartMetric label="活跃日" value={`${agg.activeDays} 天`} />
                 </>
               )}
-            </div>
+            </ChartMetricsStrip>
 
             {win.mode === "dates" && totalDays > 7 && (
               <div className="flex items-center justify-between gap-3 px-1 pb-1.5 text-[10px] text-muted-foreground">

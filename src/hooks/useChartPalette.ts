@@ -16,11 +16,11 @@ export interface ChartPalette {
 }
 
 const PRIMARY_BY_SOURCE: Record<SourceFilter, { dark: string; light: string; costDark: string; costLight: string }> = {
-  all: { dark: "#df7b59", light: "#c6613f", costDark: "#e0c39a", costLight: "#8a5a3b" },
-  claude: { dark: "#df7b59", light: "#d46540", costDark: "#e8be96", costLight: "#8f5130" },
-  dsh: { dark: "#679efe", light: "#3b7bf0", costDark: "#b9ccf8", costLight: "#3b5998" },
-  antigravity: { dark: "#2dd4bf", light: "#11a593", costDark: "#9de8dc", costLight: "#1f6f65" },
-  zcode: { dark: "#a68bf8", light: "#7c4dff", costDark: "#d2c4fa", costLight: "#5b3ea8" },
+  all: { dark: "#9e9b93", light: "#68665f", costDark: "#e0c39a", costLight: "#8a5a3b" },
+  claude: { dark: "#e6984d", light: "#cb7522", costDark: "#f2cb9b", costLight: "#8d5218" },
+  dsh: { dark: "#5a9cf8", light: "#3574e2", costDark: "#b9ccf8", costLight: "#33589c" },
+  antigravity: { dark: "#f26152", light: "#e04a3d", costDark: "#f7b5ac", costLight: "#9c342b" },
+  zcode: { dark: "#ecebe6", light: "#2c2d31", costDark: "#c7c5bd", costLight: "#5c5d63" },
 };
 
 const SECONDARY_DARK = [

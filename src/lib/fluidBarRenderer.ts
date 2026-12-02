@@ -1,5 +1,6 @@
 import type { SourceId } from "../../shared/types";
 import { SOURCE_ORDER, sourceColorHex } from "./sourceRegistry";
+import type { AxisBucketMeta } from "./trendGranularity";
 import type { ResolvedTheme } from "../theme";
 
 export type SourceShare = {
@@ -9,11 +10,28 @@ export type SourceShare = {
   hex: string;
 };
 
+/** 离散堆叠分段（供模型 / 供应商用量趋势使用，自下而上堆叠） */
+export type FluidBarSegment = {
+  id: string;
+  label: string;
+  value: number;
+  hex: string;
+};
+
+export type FluidBarSegmentHit = FluidBarSegment & {
+  y: number;
+  h: number;
+};
+
 export type FluidBarItem = {
   key: string;
   label: string;
   total: number;
   bySource?: Record<string, number>;
+  /** 传入非空数组时走玻璃分段堆叠模式（mode="stacked"） */
+  segments?: FluidBarSegment[];
+  /** 可选智能时间轴元数据（跨日/跨月/跨年小杠杠与分段锚标） */
+  axisMeta?: AxisBucketMeta;
   cost?: number;
   /** 可选峰值标签；传入后仅在最高峰柱顶部显示克制微标 */
   peakLabel?: string;
@@ -21,14 +39,19 @@ export type FluidBarItem = {
 
 export type FluidBarHit = {
   index: number;
+  /** 柱体像素矩形 */
   x: number;
   y: number;
   w: number;
   h: number;
+  /** 所属等分槽位像素边界（供温和列聚焦背景带与命中吸附使用） */
+  slotX: number;
+  slotW: number;
   trackTop: number;
   trackH: number;
   item: FluidBarItem;
   shares: SourceShare[];
+  segments?: FluidBarSegmentHit[];
 };
 
 export type FluidChartLayout = {
@@ -36,6 +59,7 @@ export type FluidChartLayout = {
   padL: number;
   padR: number;
   padT: number;
+  padB: number;
   plotW: number;
   plotH: number;
   cssW: number;
@@ -135,7 +159,7 @@ function hashStr(str: string): number {
 
 /**
  * 复用单张模块级离屏 scratch canvas，避免每根柱子反复创建/销毁 DOM canvas，
- * 让 30–60 根柱子的单次静态烘焙保持在 2–6ms 以内。
+ * 让 30–168 根柱子的单次静态烘焙保持在 2–8ms 以内。
  */
 let scratchCanvas: HTMLCanvasElement | null = null;
 let scratchCtx: CanvasRenderingContext2D | null = null;
@@ -177,7 +201,7 @@ function roundRectPath(
 }
 
 // =========================================================================
-// 2. 来源占比整理 & 衍生色阶（Plan C1：模型/供应商趋势同色系谐调色）
+// 2. 来源占比整理 & 衍生色阶（模型 / 供应商趋势同色系谐调色）
 // =========================================================================
 
 export function toSourceShares(
@@ -230,7 +254,20 @@ export function deriveSourceShade(
   if (rankWithinSource <= 0) return baseHex;
   const [L, a, b] = hexToOklab(baseHex);
   const dark = theme === "dark";
-  // 交替向明/暗与轻微色相偏转展开，保证同源多个系列易分辨且不脏
+  const chroma = Math.hypot(a, b);
+
+  // 无彩色来源（如 zcode 深色珍珠白 / 浅色曜石黑）走纯明度阶梯，避免旋转零彩度导致同源多模型撞色
+  if (chroma < 0.025) {
+    const monoSteps = dark
+      ? [0, -0.11, -0.22, -0.33, -0.44, -0.54]
+      : [0, 0.12, 0.23, 0.34, 0.44, 0.53];
+    const dL = monoSteps[rankWithinSource % monoSteps.length];
+    const nL = Math.max(0.24, Math.min(0.94, L + dL));
+    const [r, g, bl] = oklabToRgb255(nL, a * 0.85, b * 0.85);
+    return rgb255ToHex(r, g, bl);
+  }
+
+  // 有彩色来源：交替向明/暗与轻微色相偏转展开，保证同源多个系列易分辨且不脏
   const offsets: Array<[number, number, number]> = dark
     ? [
         [0, 1, 0],
@@ -259,7 +296,127 @@ export function deriveSourceShade(
 }
 
 // =========================================================================
-// 3. 方向 A：磨砂玻璃 + 基线微倒影 单柱渲染器（无涡旋、无星点、零花哨）
+// 3. 共享玻璃光学收尾（顶部弯月高光 + 侧折光 + 底部收暗 + 发丝内描边 + 基线染色倒影 + 峰值微标）
+// =========================================================================
+
+function paintGlassFinish(
+  ctx: CanvasRenderingContext2D,
+  bx: number,
+  by: number,
+  bw: number,
+  bh: number,
+  rTop: number,
+  rBot: number,
+  dark: boolean,
+) {
+  const dense = bw <= 6;
+
+  // 顶部精准玻璃弯月面高光
+  const topH = Math.min(dense ? 6 : 14, bh * 0.28);
+  const topSpec = ctx.createLinearGradient(bx, by, bx, by + topH);
+  topSpec.addColorStop(0, dark ? "rgba(255,255,255,0.34)" : "rgba(255,255,255,0.52)");
+  topSpec.addColorStop(0.25, dark ? "rgba(255,255,255,0.08)" : "rgba(255,255,255,0.14)");
+  topSpec.addColorStop(1, "rgba(255,255,255,0)");
+  ctx.fillStyle = topSpec;
+  ctx.fillRect(bx, by, bw, topH);
+
+  // 高密度极细柱（如 7 天按小时 168 柱）收起宽侧光与重内描边，避免反吞柱色
+  if (!dense) {
+    const lw = Math.max(2, bw * 0.28);
+    const sideSpec = ctx.createLinearGradient(bx, by, bx + lw, by);
+    sideSpec.addColorStop(0, dark ? "rgba(255,255,255,0.14)" : "rgba(255,255,255,0.24)");
+    sideSpec.addColorStop(1, "rgba(255,255,255,0)");
+    ctx.fillStyle = sideSpec;
+    ctx.fillRect(bx, by, lw, bh);
+  }
+
+  // 底部轻收暗（稳稳落于基线）
+  const botH = Math.min(dense ? 8 : 16, bh * 0.24);
+  const bShade = ctx.createLinearGradient(bx, by + bh - botH, bx, by + bh);
+  bShade.addColorStop(0, "rgba(0,0,0,0)");
+  bShade.addColorStop(1, dark ? "rgba(0,0,0,0.22)" : "rgba(0,0,0,0.07)");
+  ctx.fillStyle = bShade;
+  ctx.fillRect(bx, by + bh - botH, bw, botH);
+
+  // 发丝内描边
+  if (!dense) {
+    const rim = ctx.createLinearGradient(bx, by, bx, by + bh);
+    rim.addColorStop(0, dark ? "rgba(255,255,255,0.24)" : "rgba(255,255,255,0.45)");
+    rim.addColorStop(0.5, dark ? "rgba(255,255,255,0.06)" : "rgba(0,0,0,0.04)");
+    rim.addColorStop(1, dark ? "rgba(255,255,255,0.02)" : "rgba(0,0,0,0.08)");
+    roundRectPath(
+      ctx,
+      bx + 0.5,
+      by + 0.5,
+      Math.max(1, bw - 1),
+      Math.max(1, bh - 0.5),
+      Math.max(1, rTop - 0.5),
+      Math.max(0.5, rBot - 0.5),
+    );
+    ctx.strokeStyle = rim;
+    ctx.lineWidth = 0.85;
+    ctx.stroke();
+  }
+}
+
+function paintBaselineReflection(
+  ctx: CanvasRenderingContext2D,
+  bx: number,
+  bw: number,
+  bh: number,
+  baseY: number,
+  bottomLab: Lab,
+  dark: boolean,
+  reflectionHeight: number,
+  alphaScale = 1,
+) {
+  const [rr, rg, rb] = oklabToRgb255(bottomLab[0], bottomLab[1], bottomLab[2]);
+  const refH = Math.min(reflectionHeight, Math.max(5, bh * 0.14));
+  const refY = baseY + 1.5;
+  ctx.save();
+  const rGrad = ctx.createLinearGradient(bx, refY, bx, refY + refH);
+  rGrad.addColorStop(0, `rgba(${rr},${rg},${rb},${(dark ? 0.25 : 0.15) * alphaScale})`);
+  rGrad.addColorStop(0.55, `rgba(${rr},${rg},${rb},${(dark ? 0.07 : 0.04) * alphaScale})`);
+  rGrad.addColorStop(1, `rgba(${rr},${rg},${rb},0)`);
+  roundRectPath(ctx, bx, refY, bw, refH, 1, 2.5);
+  ctx.fillStyle = rGrad;
+  ctx.fill();
+  ctx.restore();
+}
+
+function paintPeakPill(
+  ctx: CanvasRenderingContext2D,
+  bx: number,
+  by: number,
+  bw: number,
+  bh: number,
+  cssW: number,
+  peakLabel: string,
+  dark: boolean,
+) {
+  if (bh < 14) return;
+  ctx.save();
+  ctx.font = '600 10px "Segoe UI", ui-monospace, SFMono-Regular, Menlo, sans-serif';
+  const tw = ctx.measureText(peakLabel).width;
+  const pillW = Math.ceil(tw) + 16;
+  const pillH = 17;
+  const pillX = Math.max(4, Math.min(cssW - pillW - 4, bx + bw / 2 - pillW / 2));
+  const pillY = Math.max(2, by - 21);
+  roundRectPath(ctx, pillX, pillY, pillW, pillH, 8.5, 8.5);
+  ctx.fillStyle = dark ? "rgba(36,36,34,0.92)" : "rgba(255,255,255,0.94)";
+  ctx.fill();
+  ctx.strokeStyle = dark ? "rgba(255,255,255,0.16)" : "rgba(0,0,0,0.12)";
+  ctx.lineWidth = 0.8;
+  ctx.stroke();
+  ctx.fillStyle = dark ? "#f4f4f2" : "#161615";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(peakLabel, pillX + pillW / 2, pillY + pillH / 2 + 0.5);
+  ctx.restore();
+}
+
+// =========================================================================
+// 4. 方向 A（blended）：磨砂玻璃 + 基线染色倒影 融合柱渲染器（无涡旋、无星点、零花哨）
 // =========================================================================
 
 export function paintFrostedGlassBar(
@@ -269,11 +426,13 @@ export function paintFrostedGlassBar(
   opts: {
     theme: ResolvedTheme;
     barKey: string;
+    cssW?: number;
     phase?: number;
     reflection?: boolean;
     reflectionHeight?: number;
     isPeak?: boolean;
     peakLabel?: string;
+    highlightSeriesId?: string | null;
   },
 ) {
   const { x, y, w, h, trackTop, trackH } = rect;
@@ -282,16 +441,16 @@ export function paintFrostedGlassBar(
 
   const active = shares.filter((s) => s.share > 0.001);
   if (!active.length || h < 2) {
-    ctx.fillStyle = dark ? "rgba(255,255,255,0.07)" : "rgba(0,0,0,0.07)";
-    ctx.fillRect(x, trackTop + trackH - 2, w, 2);
+    ctx.fillStyle = dark ? "rgba(255,255,255,0.06)" : "rgba(0,0,0,0.06)";
+    ctx.fillRect(x, trackTop + trackH - 1.5, w, 1.5);
     return;
   }
 
   const bx = x;
-  const bw = Math.max(3, w);
+  const bw = Math.max(2.5, w);
   const bh = Math.max(4, h);
   const by = y;
-  const rTop = Math.min(bw * 0.34, 6);
+  const rTop = bw <= 6 ? Math.min(bw * 0.36, 2) : Math.min(bw * 0.34, 6);
   const rBot = 1;
 
   const sum = active.reduce((a, b) => a + b.share, 0);
@@ -311,9 +470,14 @@ export function paintFrostedGlassBar(
     cursor = v0;
   }
 
+  // 图例高亮过滤：若当前图例高亮某数据源且该柱不含该源，仅轻降自身饱和度与透明度
+  const dimBar = Boolean(
+    opts.highlightSeriesId && !segs.some((s) => s.id === opts.highlightSeriesId),
+  );
+
   // 1) 离屏 OKLab 像素级 IGN 磨砂微粒柔焦基底
-  const pw = Math.max(4, Math.min(96, Math.round(bw)));
-  const ph = Math.max(8, Math.min(360, Math.round(bh)));
+  const pw = Math.max(3, Math.min(96, Math.round(bw)));
+  const ph = Math.max(6, Math.min(360, Math.round(bh)));
   const scratch = getScratch(pw, ph);
   if (!scratch) return;
   const { canvas: off, ctx: octx } = scratch;
@@ -337,7 +501,6 @@ export function paintFrostedGlassBar(
     const vertGrad = (0.42 - v) * (dark ? 0.085 : 0.055);
     for (let px = 0; px < pw; px++) {
       const u = (px + 0.5) / pw;
-      // 极其克制的自然柔弧（打破机械水平切线，绝不杂乱）
       const gentleArc = 0.042 * Math.sin(u * Math.PI * 1.35 + p0) + (u - 0.5) * 0.055 * tiltSign;
       const noise = ign(px + xBase, py + yBase) - 0.5;
 
@@ -368,7 +531,6 @@ export function paintFrostedGlassBar(
         }
         const roughEnt = Math.max(0, 1 - maxP);
 
-        // 交界带 IGN 磨砂微粒扩散采样
         const vDiffused = vBase + noise * (0.022 + roughEnt * 0.145);
         wSum = 0;
         maxP = 0;
@@ -390,15 +552,14 @@ export function paintFrostedGlassBar(
         entropy = Math.max(0, 1 - maxP);
       }
 
-      // 方向 A 温和圆柱受光面 + 交界微粒柔光防灰 + 磨砂绒感
       const du = (u - 0.36) / 0.36;
       const cylLight = Math.exp(-(du * du)) * 0.058;
       const edgeRoll = Math.pow(Math.abs(u - 0.5) * 2, 2.4) * (dark ? 0.062 : 0.038);
-      const seamLift = entropy * (dark ? 0.042 : 0.025);
+      const seamLift = entropy * (dark ? 0.042 : 0.036);
       const frostGrain = noise * 0.02;
 
       L = Math.max(0.08, Math.min(0.95, L + vertGrad + cylLight - edgeRoll + seamLift + frostGrain));
-      const cMul = satFactor * (1 + entropy * 0.14);
+      const cMul = satFactor * (1 + entropy * 0.16);
       A *= cMul;
       B *= cMul;
 
@@ -412,99 +573,170 @@ export function paintFrostedGlassBar(
   }
   octx.putImageData(img, 0, 0);
 
-  // 2) 裁剪绘制磨砂玻璃柱体 + 顶部 1px 弯月面高光 + 左侧柔光箱折光 + 底部收暗 + 发丝内描边
+  // 2) 裁剪绘制磨砂玻璃柱体 + 统一光学收尾
   ctx.save();
+  if (dimBar) ctx.globalAlpha = 0.28;
   roundRectPath(ctx, bx, by, bw, bh, rTop, rBot);
   ctx.clip();
   ctx.drawImage(off, bx, by, bw, bh);
-
-  // 顶部精准玻璃弯月面高光
-  const topH = Math.min(14, bh * 0.28);
-  const topSpec = ctx.createLinearGradient(bx, by, bx, by + topH);
-  topSpec.addColorStop(0, dark ? "rgba(255,255,255,0.34)" : "rgba(255,255,255,0.52)");
-  topSpec.addColorStop(0.22, dark ? "rgba(255,255,255,0.08)" : "rgba(255,255,255,0.14)");
-  topSpec.addColorStop(1, "rgba(255,255,255,0)");
-  ctx.fillStyle = topSpec;
-  ctx.fillRect(bx, by, bw, topH);
-
-  // 左前侧柔光箱垂直折光
-  const lw = Math.max(2, bw * 0.28);
-  const sideSpec = ctx.createLinearGradient(bx, by, bx + lw, by);
-  sideSpec.addColorStop(0, dark ? "rgba(255,255,255,0.14)" : "rgba(255,255,255,0.24)");
-  sideSpec.addColorStop(1, "rgba(255,255,255,0)");
-  ctx.fillStyle = sideSpec;
-  ctx.fillRect(bx, by, lw, bh);
-
-  // 底部轻收暗（稳稳落于基线）
-  const botH = Math.min(18, bh * 0.24);
-  const bShade = ctx.createLinearGradient(bx, by + bh - botH, bx, by + bh);
-  bShade.addColorStop(0, "rgba(0,0,0,0)");
-  bShade.addColorStop(1, dark ? "rgba(0,0,0,0.22)" : "rgba(0,0,0,0.07)");
-  ctx.fillStyle = bShade;
-  ctx.fillRect(bx, by + bh - botH, bw, botH);
-
-  // 发丝内描边
-  const rim = ctx.createLinearGradient(bx, by, bx, by + bh);
-  rim.addColorStop(0, dark ? "rgba(255,255,255,0.24)" : "rgba(255,255,255,0.45)");
-  rim.addColorStop(0.5, dark ? "rgba(255,255,255,0.06)" : "rgba(0,0,0,0.04)");
-  rim.addColorStop(1, dark ? "rgba(255,255,255,0.02)" : "rgba(0,0,0,0.08)");
-  roundRectPath(
-    ctx,
-    bx + 0.5,
-    by + 0.5,
-    Math.max(1, bw - 1),
-    Math.max(1, bh - 0.5),
-    Math.max(1, rTop - 0.5),
-    Math.max(0.5, rBot - 0.5),
-  );
-  ctx.strokeStyle = rim;
-  ctx.lineWidth = 0.85;
-  ctx.stroke();
+  paintGlassFinish(ctx, bx, by, bw, bh, rTop, rBot, dark);
   ctx.restore();
 
   // 3) 基线下方柔和染色镜面倒影（取底部来源色）
   if (reflection) {
-    const bot = segs[0];
-    const [rr, rg, rb] = oklabToRgb255(bot.lab[0], bot.lab[1], bot.lab[2]);
-    const maxRef = opts.reflectionHeight ?? 14;
-    const refH = Math.min(maxRef, Math.max(6, bh * 0.16));
-    const refY = trackTop + trackH + 1.5;
-    ctx.save();
-    const rGrad = ctx.createLinearGradient(bx, refY, bx, refY + refH);
-    rGrad.addColorStop(0, `rgba(${rr},${rg},${rb},${dark ? 0.24 : 0.14})`);
-    rGrad.addColorStop(0.55, `rgba(${rr},${rg},${rb},${dark ? 0.065 : 0.035})`);
-    rGrad.addColorStop(1, `rgba(${rr},${rg},${rb},0)`);
-    roundRectPath(ctx, bx, refY, bw, refH, 1, 3);
-    ctx.fillStyle = rGrad;
-    ctx.fill();
-    ctx.restore();
+    paintBaselineReflection(
+      ctx,
+      bx,
+      bw,
+      bh,
+      trackTop + trackH,
+      segs[0].lab,
+      dark,
+      opts.reflectionHeight ?? 10,
+      dimBar ? 0.28 : 1,
+    );
   }
 
-  // 4) 可选峰值静谧微标（克制小胶囊，不抢主画面）
-  if (opts.isPeak && opts.peakLabel && bh >= 16) {
-    ctx.save();
-    ctx.font = '600 9.5px ui-monospace, SFMono-Regular, Menlo, monospace';
-    const tw = ctx.measureText(opts.peakLabel).width;
-    const pillW = tw + 10;
-    const pillH = 15;
-    const pillX = Math.max(4, bx + bw / 2 - pillW / 2);
-    const pillY = Math.max(2, by - 19);
-    roundRectPath(ctx, pillX, pillY, pillW, pillH, 7.5, 7.5);
-    ctx.fillStyle = dark ? "rgba(36,36,34,0.92)" : "rgba(255,255,255,0.94)";
-    ctx.fill();
-    ctx.strokeStyle = dark ? "rgba(255,255,255,0.16)" : "rgba(0,0,0,0.12)";
-    ctx.lineWidth = 0.8;
-    ctx.stroke();
-    ctx.fillStyle = dark ? "#f4f4f2" : "#161615";
-    ctx.textAlign = "center";
-    ctx.textBaseline = "middle";
-    ctx.fillText(opts.peakLabel, pillX + pillW / 2, pillY + pillH / 2 + 0.5);
-    ctx.restore();
+  // 4) 可选峰值静谧微标
+  if (opts.isPeak && opts.peakLabel) {
+    paintPeakPill(ctx, bx, by, bw, bh, opts.cssW ?? bx + bw + 40, opts.peakLabel, dark);
   }
 }
 
 // =========================================================================
-// 4. 轻量 OKLab CSS 渐变（高密度 15×18px 热力矩阵格 & 6px 分布条专用）
+// 5. 方向 A（stacked）：离散分段磨砂玻璃堆叠柱（模型 / 供应商趋势专用，清晰边界 + 统一玻璃质感）
+// =========================================================================
+
+function paintFrostedStackedBar(
+  ctx: CanvasRenderingContext2D,
+  rect: { x: number; y: number; w: number; h: number; trackTop: number; trackH: number },
+  segments: FluidBarSegment[],
+  opts: {
+    theme: ResolvedTheme;
+    cssW: number;
+    reflection?: boolean;
+    reflectionHeight?: number;
+    isPeak?: boolean;
+    peakLabel?: string;
+    highlightSeriesId?: string | null;
+  },
+): FluidBarSegmentHit[] {
+  const { x, y, w, h, trackTop, trackH } = rect;
+  const dark = opts.theme === "dark";
+  const reflection = opts.reflection ?? true;
+  const active = segments.filter((s) => s.value > 0);
+  if (!active.length || h < 2) {
+    ctx.fillStyle = dark ? "rgba(255,255,255,0.06)" : "rgba(0,0,0,0.06)";
+    ctx.fillRect(x, trackTop + trackH - 1.5, w, 1.5);
+    return [];
+  }
+
+  const bx = x;
+  const bw = Math.max(2.5, w);
+  const bh = Math.max(4, h);
+  const by = y;
+  const rTop = bw <= 6 ? Math.min(bw * 0.36, 2) : Math.min(bw * 0.34, 6);
+  const rBot = 1;
+
+  const total = active.reduce((s, seg) => s + seg.value, 0);
+  if (total <= 0) return [];
+
+  // 自下而上分配各段像素高度（极小非零段保 1.5px 可见，剩余按比例分配，总和精确等于 bh）
+  const segHits: FluidBarSegmentHit[] = [];
+  const rawHeights = active.map((s) => (s.value / total) * bh);
+  const minSegH = bh >= active.length * 2 ? 1.5 : 0;
+  let adjusted = rawHeights.map((rh) => (rh < minSegH ? minSegH : rh));
+  const sumH = adjusted.reduce((a, b) => a + b, 0);
+  if (sumH > 0) {
+    const scale = bh / sumH;
+    adjusted = adjusted.map((ah) => ah * scale);
+  }
+
+  let cursorBottom = by + bh;
+  for (let i = 0; i < active.length; i++) {
+    const seg = active[i];
+    const sh = i === active.length - 1 ? Math.max(0.5, cursorBottom - by) : adjusted[i];
+    const sy = cursorBottom - sh;
+    segHits.push({ ...seg, y: sy, h: sh });
+    cursorBottom = sy;
+  }
+
+  const hl = opts.highlightSeriesId;
+  const hasHighlightMatch = hl ? segHits.some((s) => s.id === hl) : false;
+
+  ctx.save();
+  roundRectPath(ctx, bx, by, bw, bh, rTop, rBot);
+  ctx.clip();
+
+  // 逐段绘制带温和圆柱受光的玻璃色段 + 1px 清晰分段线
+  const sepColor = dark ? "rgba(18,18,17,0.52)" : "rgba(255,255,255,0.62)";
+  for (let i = 0; i < segHits.length; i++) {
+    const seg = segHits[i];
+    const lab = hexToOklab(seg.hex);
+    const dimmed = Boolean(hl && seg.id !== hl);
+    const [rHi, gHi, bHi] = oklabToRgb255(
+      Math.min(0.95, lab[0] + (dark ? 0.055 : 0.045)),
+      lab[1] * 1.03,
+      lab[2] * 1.03,
+    );
+    const [rMid, gMid, bMid] = oklabToRgb255(lab[0], lab[1], lab[2]);
+    const [rLo, gLo, bLo] = oklabToRgb255(
+      Math.max(0.08, lab[0] - (dark ? 0.055 : 0.04)),
+      lab[1] * 0.98,
+      lab[2] * 0.98,
+    );
+
+    ctx.save();
+    if (dimmed) ctx.globalAlpha = 0.24;
+    // 横向柔和圆柱立体光（与方向 A 磨砂玻璃的 du=(u-0.36) 光场呼应）
+    const grad = ctx.createLinearGradient(bx, seg.y, bx + bw, seg.y);
+    grad.addColorStop(0, `rgb(${rMid},${gMid},${bMid})`);
+    grad.addColorStop(0.36, `rgb(${rHi},${gHi},${bHi})`);
+    grad.addColorStop(1, `rgb(${rLo},${gLo},${bLo})`);
+    ctx.fillStyle = grad;
+    ctx.fillRect(bx, seg.y, bw, seg.h + 0.5);
+
+    // 段落间极细 1px 玻璃切缝（保证相邻同色系模型边界清晰）
+    if (i > 0 && seg.h >= 2.5 && bh >= 10) {
+      ctx.fillStyle = sepColor;
+      ctx.fillRect(bx, Math.round(seg.y + seg.h) - 0.5, bw, 1);
+    }
+    ctx.restore();
+  }
+
+  // 与 blended 完全同源的玻璃表面光学收尾
+  ctx.save();
+  if (hl && !hasHighlightMatch) ctx.globalAlpha = 0.28;
+  paintGlassFinish(ctx, bx, by, bw, bh, rTop, rBot, dark);
+  ctx.restore();
+  ctx.restore();
+
+  // 基线柔和染色倒影（取底层主段色彩，与用量趋势 100% 统一）
+  if (reflection && segHits.length > 0) {
+    const botSeg = segHits[0];
+    const botDimmed = Boolean(hl && botSeg.id !== hl);
+    paintBaselineReflection(
+      ctx,
+      bx,
+      bw,
+      bh,
+      trackTop + trackH,
+      hexToOklab(botSeg.hex),
+      dark,
+      opts.reflectionHeight ?? 10,
+      botDimmed ? 0.24 : 1,
+    );
+  }
+
+  if (opts.isPeak && opts.peakLabel) {
+    paintPeakPill(ctx, bx, by, bw, bh, opts.cssW, opts.peakLabel, dark);
+  }
+
+  return segHits;
+}
+
+// =========================================================================
+// 6. 轻量 OKLab CSS 渐变（高密度 15×18px 热力矩阵格 & 6px 分布条专用）
 // =========================================================================
 
 export function buildOklabCssGradient(
@@ -572,8 +804,44 @@ export function buildOklabCssGradient(
 }
 
 // =========================================================================
-// 5. 完整单 Canvas 静态柱图渲染（一次烘焙、零动画循环、返回命中区）
+// 7. 智能 X 轴分组与日界/月界小杠杠计算
 // =========================================================================
+
+interface AxisGroupSpan {
+  key: string;
+  label: string;
+  start: number;
+  end: number; // inclusive
+  isDayGroup: boolean;
+}
+
+function computeAxisGroups(items: FluidBarItem[]): AxisGroupSpan[] {
+  const groups: AxisGroupSpan[] = [];
+  for (let i = 0; i < items.length; i++) {
+    const meta = items[i].axisMeta;
+    if (!meta?.groupKey) continue;
+    const prev = groups[groups.length - 1];
+    if (prev && prev.key === meta.groupKey) {
+      prev.end = i;
+    } else {
+      groups.push({
+        key: meta.groupKey,
+        label: meta.groupLabel ?? meta.groupKey,
+        start: i,
+        end: i,
+        isDayGroup: Boolean(meta.isDayGroup),
+      });
+    }
+  }
+  return groups;
+}
+
+// =========================================================================
+// 8. 完整单 Canvas 静态柱图渲染（等分槽位、支持 blended / stacked、智能日界轴、零常驻动画）
+// =========================================================================
+
+const AXIS_FONT = '500 11px ui-monospace, "SFMono-Regular", "Segoe UI", "Microsoft YaHei", sans-serif';
+const GROUP_FONT = '500 10.5px "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif';
 
 export function renderFluidBarChart(
   canvas: HTMLCanvasElement,
@@ -582,6 +850,7 @@ export function renderFluidBarChart(
     cssW: number;
     cssH: number;
     theme: ResolvedTheme;
+    mode?: "blended" | "stacked";
     fallbackHex?: string;
     showYAxis?: boolean;
     formatY?: (v: number) => string;
@@ -597,10 +866,13 @@ export function renderFluidBarChart(
     showXLabels?: boolean;
     showPeakBadge?: boolean;
     prefix?: string;
+    highlightSeriesId?: string | null;
+    padLeft?: number;
+    padRight?: number;
   },
 ): FluidChartLayout {
   const cssW = Math.max(180, Math.round(opts.cssW));
-  const cssH = Math.max(88, Math.round(opts.cssH));
+  const cssH = Math.max(96, Math.round(opts.cssH));
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
 
   if (canvas.width !== Math.round(cssW * dpr)) canvas.width = Math.round(cssW * dpr);
@@ -608,24 +880,47 @@ export function renderFluidBarChart(
 
   const ctx = canvas.getContext("2d");
   if (!ctx) {
-    return { hits: [], padL: 0, padR: 0, padT: 0, plotW: cssW, plotH: cssH, cssW, cssH };
+    return { hits: [], padL: 0, padR: 0, padT: 0, padB: 0, plotW: cssW, plotH: cssH, cssW, cssH };
   }
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, cssW, cssH);
 
   const dark = opts.theme === "dark";
   const reflection = opts.reflection ?? true;
+  const reflectionHeight = opts.reflectionHeight ?? 10;
   const showYAxis = opts.showYAxis ?? false;
   const showCostLine = Boolean(opts.showCostLine && items.some((it) => (it.cost ?? 0) > 0));
   const showXLabels = opts.showXLabels ?? true;
   const showPeakBadge = opts.showPeakBadge ?? false;
 
-  const padL = showYAxis ? 50 : 6;
-  const padR = showCostLine ? 48 : 6;
-  const padT = showPeakBadge ? 22 : 10;
-  const padB = showXLabels ? (reflection ? 30 : 20) : reflection ? 16 : 6;
+  const padL = opts.padLeft ?? (showYAxis ? 56 : 8);
+  const padR = opts.padRight ?? (showCostLine ? 48 : 12);
+  const padT = showPeakBadge ? 26 : 10;
+
+  const n = items.length;
   const plotW = Math.max(40, cssW - padL - padR);
+  const slotW = n > 0 ? plotW / n : plotW;
+
+  // 判断底部 X 轴排版模式：
+  // 1) 跨日小时且每槽够宽（24h 跨 2 天）：主行显示小时 + 次行显示日期段锚标 + 日界小杠杠
+  // 2) 跨多日高密度小时（如 7d 168 桶，slotW < 18）：单行直接按日界分割，每段居中显示清晰日期
+  // 3) 常规单行刻度（单日小时 / 多日 / 周 / 月），跨月/跨年处画轻分割杠
+  const groups = showXLabels ? computeAxisGroups(items) : [];
+  const hasMultiGroups = groups.length > 1;
+  const isMultiDayHourly = hasMultiGroups && groups.every((g) => g.isDayGroup);
+  const denseGroupOnly = isMultiDayHourly && slotW < 18;
+  const twoRowAxis = showXLabels && isMultiDayHourly && !denseGroupOnly;
+
+  const refBand = reflection ? reflectionHeight + 3 : 2;
+  const padB = !showXLabels
+    ? reflection
+      ? reflectionHeight + 6
+      : 6
+    : twoRowAxis
+      ? refBand + 34
+      : refBand + 20;
   const plotH = Math.max(36, cssH - padT - padB);
+  const baseY = padT + plotH;
 
   const maxV = Math.max(1, ...items.map((it) => it.total));
   let peakIdx = -1;
@@ -637,13 +932,14 @@ export function renderFluidBarChart(
     }
   });
 
-  // 网格线 + 左右 Y 轴刻度 + 底部基线
+  // 1) 水平虚线网格 + 左右 Y 轴刻度（统一 11px 清晰字体）
   ctx.save();
   const grids = opts.gridLines ?? 3;
   ctx.strokeStyle = dark ? "rgba(255,255,255,0.065)" : "rgba(0,0,0,0.065)";
   ctx.setLineDash([2, 6]);
   ctx.lineWidth = 1;
-  const tickColor = dark ? "#86847d" : "#7a7872";
+  const tickColor = dark ? "#97958e" : "#6c6a64";
+  const groupColor = dark ? "#b2b0a8" : "#55534e";
   const costColor = opts.costStroke ?? (dark ? "#e8d0b0" : "#825636");
   const maxCost = showCostLine ? Math.max(0.0001, ...items.map((it) => it.cost ?? 0)) : 0;
 
@@ -656,67 +952,119 @@ export function renderFluidBarChart(
 
     if (showYAxis && opts.formatY) {
       ctx.fillStyle = tickColor;
-      ctx.font = '10px ui-monospace, SFMono-Regular, Menlo, monospace';
+      ctx.font = AXIS_FONT;
       ctx.textAlign = "right";
       ctx.textBaseline = "middle";
-      ctx.fillText(opts.formatY((maxV * g) / grids), padL - 7, gy);
+      ctx.fillText(opts.formatY((maxV * g) / grids), padL - 8, gy);
     }
     if (showCostLine && opts.formatCost) {
       ctx.fillStyle = costColor;
-      ctx.font = '10px ui-monospace, SFMono-Regular, Menlo, monospace';
+      ctx.font = AXIS_FONT;
       ctx.textAlign = "left";
       ctx.textBaseline = "middle";
-      ctx.fillText(opts.formatCost((maxCost * g) / grids), cssW - padR + 7, gy);
+      ctx.fillText(opts.formatCost((maxCost * g) / grids), cssW - padR + 8, gy);
     }
   }
 
+  // 2) 跨日 / 跨月 / 跨年竖向分割线（小杠杠 + 绘图区极淡导引虚线）
+  if (hasMultiGroups) {
+    const dividerPlotStroke = dark ? "rgba(255,255,255,0.09)" : "rgba(0,0,0,0.08)";
+    const dividerTickStroke = dark ? "rgba(255,255,255,0.26)" : "rgba(0,0,0,0.22)";
+    for (let gi = 1; gi < groups.length; gi++) {
+      const boundaryX = Math.round(padL + groups[gi].start * slotW) + 0.5;
+      // 绘图区极轻虚线导引
+      ctx.strokeStyle = dividerPlotStroke;
+      ctx.setLineDash([2, 5]);
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(boundaryX, padT);
+      ctx.lineTo(boundaryX, baseY);
+      ctx.stroke();
+
+      // 基线下方清晰实线小杠杠：隔开前后两天 / 月 / 年
+      ctx.strokeStyle = dividerTickStroke;
+      ctx.setLineDash([]);
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(boundaryX, baseY + 2);
+      ctx.lineTo(boundaryX, cssH - 4);
+      ctx.stroke();
+    }
+  }
+
+  // 底部基线
   ctx.setLineDash([]);
-  ctx.strokeStyle = dark ? "rgba(255,255,255,0.13)" : "rgba(0,0,0,0.12)";
+  ctx.strokeStyle = dark ? "rgba(255,255,255,0.14)" : "rgba(0,0,0,0.13)";
+  ctx.lineWidth = 1;
   ctx.beginPath();
-  ctx.moveTo(padL, padT + plotH + 0.5);
-  ctx.lineTo(cssW - padR, padT + plotH + 0.5);
+  ctx.moveTo(padL, baseY + 0.5);
+  ctx.lineTo(cssW - padR, baseY + 0.5);
   ctx.stroke();
   ctx.restore();
 
-  const n = items.length;
   if (n === 0) {
-    return { hits: [], padL, padR, padT, plotW, plotH, cssW, cssH };
+    return { hits: [], padL, padR, padT, padB, plotW, plotH, cssW, cssH };
   }
 
-  // 柱宽与间距自适应：少桶时限宽不拉扯成巨块，多桶时压缩缝隙
-  const gap = n > 50 ? 2 : n > 28 ? 3 : 4;
-  const rawBarW = (plotW - gap * (n - 1)) / n;
+  // 3) 等分槽位居中几何布局（彻底消除少桶居中抱团，与全总览槽位垂直对齐）
   const maxBarW = opts.maxBarWidth ?? 44;
-  const barW = Math.max(3, Math.min(maxBarW, rawBarW));
-  const usedW = n * barW + (n - 1) * gap;
-  const startX = padL + Math.max(0, (plotW - usedW) / 2);
+  const fillRatio =
+    n <= 8 ? 0.52 : n <= 16 ? 0.58 : n <= 36 ? 0.64 : n <= 80 ? 0.72 : 0.78;
+  const minGap = n > 100 ? 1 : n > 40 ? 1.5 : 3;
+  const barW = Math.max(
+    2.5,
+    Math.min(maxBarW, slotW * fillRatio, Math.max(2.5, slotW - minGap)),
+  );
+  const minBarH = opts.minBarHeight ?? 5;
+  const isStacked =
+    opts.mode === "stacked" || (opts.mode == null && items.some((it) => (it.segments?.length ?? 0) > 0));
 
-  const minBarH = opts.minBarHeight ?? 6;
-  const step =
-    opts.xLabelStep ?? (n <= 10 ? 1 : n <= 24 ? 2 : n <= 40 ? 4 : Math.max(5, Math.ceil(n / 10)));
   const hits: FluidBarHit[] = [];
 
   for (let i = 0; i < n; i++) {
     const it = items[i];
-    const shares = toSourceShares(it.bySource, opts.theme, opts.fallbackHex, it.total);
-    const bx = startX + i * (barW + gap);
+    const slotX = padL + i * slotW;
+    const bx = slotX + (slotW - barW) / 2;
     const bh = it.total > 0 ? Math.max(minBarH, (it.total / maxV) * (plotH - 4)) : 0;
-    const by = padT + plotH - bh;
+    const by = baseY - bh;
 
-    paintFrostedGlassBar(
-      ctx,
-      { x: bx, y: by, w: barW, h: bh, trackTop: padT, trackH: plotH },
-      shares,
-      {
-        theme: opts.theme,
-        barKey: `${opts.prefix ?? "bar"}-${it.key}`,
-        phase: 0.6 + i * 0.32,
-        reflection,
-        reflectionHeight: opts.reflectionHeight,
-        isPeak: showPeakBadge && i === peakIdx && peakVal > 0,
-        peakLabel: it.peakLabel,
-      },
-    );
+    let shares: SourceShare[] = [];
+    let segHits: FluidBarSegmentHit[] | undefined;
+
+    if (isStacked) {
+      segHits = paintFrostedStackedBar(
+        ctx,
+        { x: bx, y: by, w: barW, h: bh, trackTop: padT, trackH: plotH },
+        it.segments ?? [],
+        {
+          theme: opts.theme,
+          cssW,
+          reflection,
+          reflectionHeight,
+          isPeak: showPeakBadge && i === peakIdx && peakVal > 0,
+          peakLabel: it.peakLabel,
+          highlightSeriesId: opts.highlightSeriesId,
+        },
+      );
+    } else {
+      shares = toSourceShares(it.bySource, opts.theme, opts.fallbackHex, it.total);
+      paintFrostedGlassBar(
+        ctx,
+        { x: bx, y: by, w: barW, h: bh, trackTop: padT, trackH: plotH },
+        shares,
+        {
+          theme: opts.theme,
+          barKey: `${opts.prefix ?? "bar"}-${it.key}`,
+          cssW,
+          phase: 0.6 + i * 0.32,
+          reflection,
+          reflectionHeight,
+          isPeak: showPeakBadge && i === peakIdx && peakVal > 0,
+          peakLabel: it.peakLabel,
+          highlightSeriesId: opts.highlightSeriesId,
+        },
+      );
+    }
 
     hits.push({
       index: i,
@@ -724,37 +1072,147 @@ export function renderFluidBarChart(
       y: by,
       w: barW,
       h: bh,
+      slotX,
+      slotW,
       trackTop: padT,
       trackH: plotH,
       item: it,
       shares,
+      segments: segHits,
     });
-
-    if (showXLabels && (i % step === 0 || i === n - 1)) {
-      // 防止最后一个标签与前一个标签重叠
-      const tooCloseToEnd = i !== n - 1 && n - 1 - i < Math.ceil(step * 0.55);
-      if (!tooCloseToEnd) {
-        ctx.fillStyle = tickColor;
-        ctx.font = '9.5px ui-monospace, SFMono-Regular, Menlo, monospace';
-        ctx.textAlign = "center";
-        ctx.textBaseline = "alphabetic";
-        ctx.fillText(it.label, bx + barW / 2, cssH - 5);
-      }
-    }
   }
 
-  // 可选费用参考虚线（叠加于柱体上方，零动画）
+  // 4) 智能 X 轴刻度渲染（测宽防重叠 + 跨日锚标）
+  if (showXLabels) {
+    ctx.save();
+    ctx.font = AXIS_FONT;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "alphabetic";
+    const mainTickY = baseY + refBand + 13;
+
+    if (denseGroupOnly) {
+      // 7 天按小时等高密度场景：每段日界之间居中标清晰日期，自动避让过窄首尾段
+      let lastRight = -Infinity;
+      for (const g of groups) {
+        const segLeft = padL + g.start * slotW;
+        const segRight = padL + (g.end + 1) * slotW;
+        const segW = segRight - segLeft;
+        const tw = ctx.measureText(g.label).width;
+        if (segW < tw + 4) continue;
+        const cx = (segLeft + segRight) / 2;
+        if (cx - tw / 2 < lastRight + 6) continue;
+        ctx.fillStyle = groupColor;
+        ctx.fillText(g.label, cx, mainTickY);
+        lastRight = cx + tw / 2;
+      }
+    } else {
+      // 决定每个桶该用的简洁文案（槽位宽用 tick，窄时退回 shortTick）
+      const rawLabels = items.map((it, idx) => {
+        const meta = it.axisMeta;
+        if (!meta) return it.label;
+        // 跨年首月加上年份前缀（如 "26/1月"），避免全年都带年份占宽
+        if (meta.groupKey && /^\d{4}$/.test(meta.groupKey) && idx > 0) {
+          const prevKey = items[idx - 1].axisMeta?.groupKey;
+          if (prevKey && prevKey !== meta.groupKey) {
+            return `${meta.groupKey.slice(2)}/${meta.tick}`;
+          }
+        }
+        return meta.tick;
+      });
+      const maxLabelW = Math.max(
+        ...rawLabels.map((l) => ctx.measureText(l).width),
+        14,
+      );
+      const useShort =
+        maxLabelW + 8 > slotW && items.some((it) => Boolean(it.axisMeta?.shortTick));
+      const labels = useShort
+        ? items.map((it, idx) => {
+            const meta = it.axisMeta;
+            if (!meta) return it.label;
+            // 跨月首日仍保留完整月/日，便于辨识新月份
+            const prevG = idx > 0 ? items[idx - 1].axisMeta?.groupKey : undefined;
+            if (idx === 0 || (meta.groupKey && prevG && prevG !== meta.groupKey)) {
+              return meta.tick;
+            }
+            return meta.shortTick ?? meta.tick;
+          })
+        : rawLabels;
+
+      const sampleMaxW = Math.max(...labels.map((l) => ctx.measureText(l).width), 14);
+      const autoStep = Math.max(1, Math.ceil((sampleMaxW + 10) / Math.max(1, slotW)));
+      const step = opts.xLabelStep != null ? Math.max(opts.xLabelStep, autoStep) : autoStep;
+
+      // 优先保留分组边界首项（例如跨日后的 00 点、跨月后的 1 日）
+      const boundaryStarts = new Set<number>(groups.slice(1).map((g) => g.start));
+      const chosen: number[] = [];
+      for (let i = 0; i < n; i++) {
+        if (i === 0 || i === n - 1 || boundaryStarts.has(i) || i % step === 0) {
+          chosen.push(i);
+        }
+      }
+
+      // 基于真实文本像素宽度做一次碰撞去重，保证绝不叠字
+      let lastRight = -Infinity;
+      ctx.fillStyle = tickColor;
+      for (let ci = 0; ci < chosen.length; ci++) {
+        const idx = chosen[ci];
+        const text = labels[idx];
+        const cx = padL + (idx + 0.5) * slotW;
+        const tw = ctx.measureText(text).width;
+        const left = cx - tw / 2;
+        const right = cx + tw / 2;
+
+        // 避免倒数第二个标签挤掉最后一个（或边界首项）
+        const nextIdx = chosen[ci + 1];
+        const isPriority = idx === 0 || idx === n - 1 || boundaryStarts.has(idx);
+        if (left < lastRight + 5) continue;
+        if (!isPriority && nextIdx != null) {
+          const nextIsPriority = nextIdx === n - 1 || boundaryStarts.has(nextIdx);
+          if (nextIsPriority) {
+            const nextCx = padL + (nextIdx + 0.5) * slotW;
+            const nextTw = ctx.measureText(labels[nextIdx]).width;
+            if (right + 5 > nextCx - nextTw / 2) continue;
+          }
+        }
+        ctx.fillText(text, cx, mainTickY);
+        lastRight = right;
+      }
+
+      // 跨日小时视图第二行：在每个日期段内标一次简洁日期（如 "12/1" ┆ "12/2"），绝不越过分割线
+      if (twoRowAxis) {
+        ctx.font = GROUP_FONT;
+        ctx.fillStyle = groupColor;
+        const groupY = mainTickY + 15;
+        let lastGrpRight = -Infinity;
+        for (const g of groups) {
+          const segLeft = padL + g.start * slotW;
+          const segRight = padL + (g.end + 1) * slotW;
+          const segW = segRight - segLeft;
+          const tw = ctx.measureText(g.label).width;
+          if (segW < tw + 4) continue;
+          const cx = (segLeft + segRight) / 2;
+          if (cx - tw / 2 < lastGrpRight + 8) continue;
+          ctx.fillText(g.label, cx, groupY);
+          lastGrpRight = cx + tw / 2;
+        }
+      }
+    }
+    ctx.restore();
+  }
+
+  // 5) 可选费用参考虚线（叠加于柱体上方，零动画；高密度 168 桶时自动收轻透明度避免割裂细柱）
   if (showCostLine) {
     ctx.save();
     ctx.strokeStyle = costColor;
-    ctx.lineWidth = 1.6;
+    ctx.globalAlpha = n > 60 ? 0.58 : 0.92;
+    ctx.lineWidth = n > 60 ? 1.25 : 1.6;
     ctx.setLineDash([3, 4]);
     ctx.beginPath();
     let started = false;
     for (let i = 0; i < n; i++) {
       const c = items[i].cost ?? 0;
-      const cx = startX + i * (barW + gap) + barW / 2;
-      const cy = padT + plotH - (c / maxCost) * (plotH - 10);
+      const cx = padL + (i + 0.5) * slotW;
+      const cy = baseY - (c / maxCost) * (plotH - 10);
       if (!started) {
         ctx.moveTo(cx, cy);
         started = true;
@@ -763,15 +1221,14 @@ export function renderFluidBarChart(
       }
     }
     ctx.stroke();
-    // 单点或极稀疏点补小圆点
     const nonZeroCost = items.filter((it) => (it.cost ?? 0) > 0).length;
     if (nonZeroCost === 1) {
       ctx.setLineDash([]);
       ctx.fillStyle = costColor;
       items.forEach((it, i) => {
         if ((it.cost ?? 0) > 0) {
-          const cx = startX + i * (barW + gap) + barW / 2;
-          const cy = padT + plotH - ((it.cost ?? 0) / maxCost) * (plotH - 10);
+          const cx = padL + (i + 0.5) * slotW;
+          const cy = baseY - ((it.cost ?? 0) / maxCost) * (plotH - 10);
           ctx.beginPath();
           ctx.arc(cx, cy, 3, 0, Math.PI * 2);
           ctx.fill();
@@ -781,5 +1238,5 @@ export function renderFluidBarChart(
     ctx.restore();
   }
 
-  return { hits, padL, padR, padT, plotW, plotH, cssW, cssH };
+  return { hits, padL, padR, padT, padB, plotW, plotH, cssW, cssH };
 }

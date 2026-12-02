@@ -1,4 +1,6 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { keepPreviousData, useQuery } from "@tanstack/react-query";
+import { Loader2, X } from "lucide-react";
 import {
   CartesianGrid,
   ComposedChart,
@@ -8,19 +10,30 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import type { MonthPoint, TrendPoint } from "../../shared/types";
-import { fmtBucket, fmtCostRaw, fmtShare, fmtSpeed, fmtTokens } from "../format";
+import type { MonthPoint, TrendGranularity, TrendPoint } from "../../shared/types";
+import { api } from "../api";
+import { dashboardKeys, dashboardViewKey } from "../data/dashboard";
+import type { DashboardRequest } from "../data/requests";
+import { fmtCostRaw, fmtShare, fmtSpeed, fmtTokens } from "../format";
 import { useChartPalette } from "../hooks/useChartPalette";
 import { SOURCE_ORDER, sourceColorVar, sourceLabel } from "../lib/sourceRegistry";
+import {
+  GRANULARITY_SUB_LABEL,
+  describeAxisBucket,
+  fmtAxisTickCompact,
+  fmtBucketTooltip,
+  inferGranularity,
+  resolveGranularityConfig,
+} from "../lib/trendGranularity";
+import { ChartMetric, ChartMetricsStrip } from "./ui/chart-metrics";
+import { ChartTip } from "./ui/chart-tip";
 import { FluidBarChart, type FluidBarItem } from "./ui/fluid-bar-chart";
 import { HintCard } from "./ui/hint";
 import { Panel } from "./ui/panel";
 import { Segmented } from "./ui/segmented";
-import { ChartTip } from "./ui/chart-tip";
 import { cn } from "@/lib/utils";
 
 type View = "tokens" | "speed" | "decodeSpeed";
-type Grain = "default" | "month";
 
 const SEG = [
   { value: "tokens", label: "Token" },
@@ -28,52 +41,122 @@ const SEG = [
   { value: "decodeSpeed", label: "解码速度" },
 ] as const;
 
-const GRAIN_SEG = [
-  { value: "default", label: "自动" },
-  { value: "month", label: "月" },
-] as const;
+type TrendRow = (TrendPoint | MonthPoint) & {
+  tickLabel: string;
+  tipLabel: string;
+};
 
-type TrendRow = (TrendPoint | MonthPoint) & { label: string };
+const UNIT_BY_GRAIN: Record<TrendGranularity, string> = {
+  hour: "小时",
+  day: "天",
+  week: "周",
+  month: "月",
+};
 
-export function TrendChart({ points, monthly }: { points: TrendPoint[]; monthly?: MonthPoint[] }) {
+export function TrendChart({
+  points,
+  monthly,
+  request,
+  dataUpdatedAt = 0,
+}: {
+  points: TrendPoint[];
+  monthly?: MonthPoint[];
+  request?: DashboardRequest;
+  dataUpdatedAt?: number;
+}) {
   const palette = useChartPalette();
   const [view, setView] = useState<View>("tokens");
-  const [grain, setGrain] = useState<Grain>("default");
+  const [grainOverride, setGrainOverride] = useState<TrendGranularity | null>(null);
+  const [hoveredSource, setHoveredSource] = useState<string | null>(null);
 
-  const monthlyData = useMemo<TrendRow[]>(
-    () => (monthly ?? []).map((m) => ({ ...m, label: m.bucket })),
-    [monthly],
+  const rangeKey = request ? dashboardViewKey(request) : "";
+  useEffect(() => {
+    setGrainOverride(null);
+    setHoveredSource(null);
+  }, [rangeKey]);
+
+  const defaultBuckets = useMemo(() => points.map((p) => p.bucket), [points]);
+  const granCfg = useMemo(
+    () => resolveGranularityConfig(request, defaultBuckets),
+    [request, defaultBuckets],
   );
+  const effectiveGrain: TrendGranularity =
+    grainOverride && granCfg.options.some((o) => o.value === grainOverride)
+      ? grainOverride
+      : granCfg.defaultGranularity;
 
-  // 月视图图例注解:峰值月份与环比
-  const monthlyNote = useMemo(() => {
-    const rows = monthly ?? [];
-    if (rows.length === 0) return null;
-    const peak = rows.reduce((a, b) => (b.outputTokens > a.outputTokens ? b : a));
-    let mom: number | null = null;
-    if (rows.length >= 2) {
-      const last = rows[rows.length - 1];
-      const prev = rows[rows.length - 2];
-      if (prev.outputTokens > 0) mom = ((last.outputTokens - prev.outputTokens) / prev.outputTokens) * 100;
+  const needsCustomQuery = Boolean(request && effectiveGrain !== granCfg.defaultGranularity);
+
+  const customQuery = useQuery({
+    queryKey: request
+      ? dashboardKeys.trendGrain("trend", request, effectiveGrain)
+      : ["dashboard", "trend", "idle"],
+    queryFn: () => api.trend(request!.range, request!.source, effectiveGrain),
+    enabled: needsCustomQuery,
+    placeholderData: keepPreviousData,
+    refetchOnWindowFocus: false,
+  });
+
+  // 跟随主面板刷新同步按需粒度数据（不新增独立定时器，隐藏托盘时零后台活动）
+  const lastSyncRef = useRef(dataUpdatedAt);
+  useEffect(() => {
+    if (dataUpdatedAt && dataUpdatedAt !== lastSyncRef.current) {
+      lastSyncRef.current = dataUpdatedAt;
+      if (needsCustomQuery) void customQuery.refetch();
     }
-    return { peak, mom };
-  }, [monthly]);
+  }, [dataUpdatedAt, needsCustomQuery, customQuery.refetch]);
 
-  const isMonth = grain === "month" && monthlyData.length > 0;
+  const rawPoints = useMemo<Array<TrendPoint | MonthPoint>>(() => {
+    if (!needsCustomQuery) return points;
+    if (customQuery.data) return customQuery.data;
+    // 月粒度加载首帧直接借用主快照里的 monthly 兜底，避免闪烁
+    if (effectiveGrain === "month" && monthly && monthly.length > 0) return monthly;
+    return points;
+  }, [needsCustomQuery, customQuery.data, effectiveGrain, monthly, points]);
+
+  const activeGrain = useMemo<TrendGranularity>(() => {
+    if (rawPoints.length > 0) return inferGranularity(rawPoints[0].bucket);
+    return effectiveGrain;
+  }, [rawPoints, effectiveGrain]);
+
   const data = useMemo<TrendRow[]>(
-    () => (isMonth ? monthlyData : points.map((p) => ({ ...p, label: fmtBucket(p.bucket) }))),
-    [isMonth, monthlyData, points],
+    () =>
+      rawPoints.map((p, i) => ({
+        ...p,
+        tickLabel: fmtAxisTickCompact(p.bucket, i > 0 ? rawPoints[i - 1].bucket : undefined),
+        tipLabel: fmtBucketTooltip(p.bucket),
+      })),
+    [rawPoints],
   );
-  const hourly = !isMonth && (data[0]?.bucket.includes("T") ?? false);
 
-  // 方向 A 静态流体柱图数据 + 各来源区间汇总（供图例展示）
-  const { fluidItems, grandTotal, sourceSummary, rowByKey } = useMemo(() => {
+  // 方向 A 静态流体柱图数据 + 顶部摘要指标 + 来源图例汇总
+  const {
+    fluidItems,
+    grandTotal,
+    activeBuckets,
+    peakBucket,
+    sourceSummary,
+    rowByKey,
+    mom,
+    hasCost,
+  } = useMemo(() => {
     const srcTotals = new Map<string, number>();
     const map = new Map<string, TrendRow>();
     let grand = 0;
+    let activeCount = 0;
+    let bestRow: TrendRow | null = null;
+    let bestTotal = 0;
+    let anyCost = false;
+
     const items: FluidBarItem[] = data.map((d) => {
       const total = d.inputTokens + d.outputTokens;
       grand += total;
+      if (total > 0) activeCount += 1;
+      if (d.cost > 0) anyCost = true;
+      if (total > bestTotal) {
+        bestTotal = total;
+        bestRow = d;
+      }
       map.set(d.bucket, d);
       if (d.bySource) {
         for (const [k, v] of Object.entries(d.bySource)) {
@@ -82,21 +165,69 @@ export function TrendChart({ points, monthly }: { points: TrendPoint[]; monthly?
       }
       return {
         key: d.bucket,
-        label: d.label,
+        label: d.tickLabel,
+        axisMeta: describeAxisBucket(d.bucket),
         total,
         bySource: d.bySource,
         cost: d.cost,
         peakLabel: fmtTokens(total),
       };
     });
+
     const summary = SOURCE_ORDER.filter((id) => (srcTotals.get(id) ?? 0) > 0).map((id) => ({
       id,
       label: sourceLabel(id),
       color: sourceColorVar(id),
       tokens: srcTotals.get(id) ?? 0,
     }));
-    return { fluidItems: items, grandTotal: grand, sourceSummary: summary, rowByKey: map };
-  }, [data]);
+
+    // 按月时计算末两月总 Token 环比
+    let momPct: number | null = null;
+    if (activeGrain === "month" && data.length >= 2) {
+      const last = data[data.length - 1];
+      const prev = data[data.length - 2];
+      const prevTotal = prev.inputTokens + prev.outputTokens;
+      const lastTotal = last.inputTokens + last.outputTokens;
+      if (prevTotal > 0) momPct = ((lastTotal - prevTotal) / prevTotal) * 100;
+    }
+
+    return {
+      fluidItems: items,
+      grandTotal: grand,
+      activeBuckets: activeCount,
+      peakBucket: bestRow ? { label: (bestRow as TrendRow).tipLabel, total: bestTotal } : null,
+      sourceSummary: summary,
+      rowByKey: map,
+      mom: momPct,
+      hasCost: anyCost,
+    };
+  }, [data, activeGrain]);
+
+  const speedKey = view === "speed" ? "tokensPerSec" : "decodeTokensPerSec";
+  const speedName = view === "speed" ? "总速度" : "解码速度";
+
+  const speedSummary = useMemo(() => {
+    let bestVal = 0;
+    let bestLabel = "";
+    let count = 0;
+    let sum = 0;
+    for (const d of data) {
+      const v = d[speedKey];
+      if (v != null && Number.isFinite(v) && v > 0) {
+        count += 1;
+        sum += v;
+        if (v > bestVal) {
+          bestVal = v;
+          bestLabel = d.tipLabel;
+        }
+      }
+    }
+    return {
+      peak: bestVal > 0 ? { value: bestVal, label: bestLabel } : null,
+      avg: count > 0 ? sum / count : null,
+      count,
+    };
+  }, [data, speedKey]);
 
   const singleAny = (key: string) => data.filter((d: any) => d[key] != null).length === 1;
   const dotOf = (color: string, key: string, single: boolean): ((p: any) => any) => (p: any) => {
@@ -105,68 +236,90 @@ export function TrendChart({ points, monthly }: { points: TrendPoint[]; monthly?
       <circle key={p.index} cx={p.cx} cy={p.cy} r={3} fill={color} stroke="none" />
     ) : null;
   };
-  const speedKey = view === "speed" ? "tokensPerSec" : "decodeTokensPerSec";
-  const speedName = view === "speed" ? "总速度" : "解码速度";
+
+  const grainFetching = needsCustomQuery && customQuery.isFetching;
+  const maxBarWidth = activeGrain === "month" || activeGrain === "week" ? 50 : 44;
 
   return (
     <Panel
       title={
-        <>
-          用量趋势
-          <span className="ml-1.5 font-normal text-muted-foreground">
-            {isMonth ? "按月" : hourly ? "按小时" : "按天"}
+        <span className="inline-flex items-center gap-1.5">
+          <span>用量趋势</span>
+          <span className="font-normal text-muted-foreground">
+            {GRANULARITY_SUB_LABEL[activeGrain]}
+            {view !== "tokens" ? " · 折线" : ""}
           </span>
-        </>
+          {grainFetching && <Loader2 size={12} className="animate-spin text-muted-foreground" />}
+        </span>
       }
-      sub={view === "tokens" ? "按来源 Token 占比磨砂融合 · 费用虚线叠加" : undefined}
       actions={
         <div className="flex items-center gap-2">
-          <Segmented
-            value={grain}
-            options={GRAIN_SEG.map((g) => ({
-              ...g,
-              title: g.value === "month" ? "按月聚合" : "跨度 ≤24h 按小时,否则按天",
-            }))}
-            onChange={setGrain}
-          />
+          {granCfg.options.length > 1 && (
+            <Segmented
+              value={effectiveGrain}
+              options={granCfg.options}
+              onChange={(next) => setGrainOverride(next === granCfg.defaultGranularity ? null : next)}
+            />
+          )}
           <Segmented value={view} options={SEG} onChange={setView} />
         </div>
       }
     >
       {view !== "tokens" ? (
         <>
-          <ResponsiveContainer width="100%" height={320} className="px-1 pb-2">
-            <ComposedChart data={data} margin={{ top: 8, right: 12, bottom: 0, left: 0 }}>
-              <CartesianGrid stroke={palette.grid} strokeDasharray="2 8" strokeOpacity={0.55} vertical={false} />
+          {data.length > 0 && (
+            <ChartMetricsStrip>
+              {speedSummary.peak && (
+                <ChartMetric
+                  label={`峰值${speedName}`}
+                  value={`${fmtSpeed(speedSummary.peak.value)} tok/s`}
+                  hint={speedSummary.peak.label}
+                />
+              )}
+              {speedSummary.avg != null && (
+                <ChartMetric label="区间均速" value={`${fmtSpeed(speedSummary.avg)} tok/s`} />
+              )}
+              <ChartMetric
+                label={`有效${UNIT_BY_GRAIN[activeGrain]}`}
+                value={`${speedSummary.count} / ${data.length}`}
+              />
+            </ChartMetricsStrip>
+          )}
+          <ResponsiveContainer width="100%" height={286} className="px-1">
+            <ComposedChart data={data} margin={{ top: 14, right: 48, bottom: 8, left: 0 }}>
+              <CartesianGrid stroke={palette.grid} strokeDasharray="2 6" strokeOpacity={0.65} vertical={false} />
               <XAxis
-                dataKey="label"
-                tick={{ fill: palette.tick, fontSize: 10.5 }}
+                dataKey="tickLabel"
+                tick={{ fill: palette.tick, fontSize: 11 }}
                 tickLine={false}
-                axisLine={false}
+                axisLine={{ stroke: palette.grid }}
                 minTickGap={24}
               />
               <YAxis
                 yAxisId="speed"
                 tickFormatter={(v) => fmtSpeed(v)}
-                tick={{ fill: palette.tick, fontSize: 10.5 }}
+                tick={{ fill: palette.tick, fontSize: 11 }}
                 tickLine={false}
                 axisLine={false}
-                width={64}
+                width={56}
               />
               <Tooltip
-                cursor={{ stroke: palette.tick, strokeDasharray: "4 4" }}
-                content={({ active, payload, label }) => (
-                  <ChartTip
-                    active={active}
-                    label={label}
-                    rows={(payload ?? []).map((p: any) => ({
-                      key: p.dataKey,
-                      color: p.stroke ?? p.color,
-                      name: p.name,
-                      value: fmtSpeed(p.value),
-                    }))}
-                  />
-                )}
+                cursor={{ stroke: palette.tick, strokeDasharray: "4 4", strokeOpacity: 0.6 }}
+                content={({ active, payload }) => {
+                  const row = payload?.[0]?.payload as TrendRow | undefined;
+                  return (
+                    <ChartTip
+                      active={active}
+                      label={row?.tipLabel}
+                      rows={(payload ?? []).map((p: any) => ({
+                        key: p.dataKey,
+                        color: p.stroke ?? p.color,
+                        name: p.name,
+                        value: `${fmtSpeed(p.value)} tok/s`,
+                      }))}
+                    />
+                  );
+                }}
               />
               <Line
                 yAxisId="speed"
@@ -174,49 +327,50 @@ export function TrendChart({ points, monthly }: { points: TrendPoint[]; monthly?
                 dataKey={speedKey}
                 name={speedName}
                 stroke={palette.series[0]}
-                strokeWidth={1.5}
+                strokeWidth={1.75}
                 dot={dotOf(palette.series[0], speedKey, singleAny(speedKey))}
                 isAnimationActive={false}
               />
             </ComposedChart>
           </ResponsiveContainer>
-          <div className="flex flex-wrap items-center gap-4 px-4 pb-3 text-xs text-muted-foreground">
+          <div className="mt-1 flex flex-wrap items-center gap-x-4 gap-y-1 px-2 text-[11.5px] text-muted-foreground">
             <span className="inline-flex items-center gap-1.5">
               <span className="size-2 rounded-full" style={{ background: palette.series[0] }} />
-              {speedName}
+              {speedName}（tok/s）
             </span>
-            {isMonth && monthlyNote && (
-              <>
-                <span>
-                  峰值月份 <span className="font-medium text-foreground">{monthlyNote.peak.bucket}</span>（输出{" "}
-                  {fmtTokens(monthlyNote.peak.outputTokens)}）
-                </span>
-                {monthlyNote.mom != null && (
-                  <span>
-                    环比{" "}
-                    <span
-                      className={cn(
-                        "font-medium tabular-nums",
-                        monthlyNote.mom >= 0 ? "text-success" : "text-danger",
-                      )}
-                    >
-                      {monthlyNote.mom >= 0 ? "+" : ""}
-                      {monthlyNote.mom.toFixed(1)}%
-                    </span>
-                  </span>
-                )}
-              </>
-            )}
           </div>
         </>
       ) : fluidItems.length === 0 ? (
         <div className="px-2 py-12 text-center text-[13px] text-muted-foreground">该时间范围内没有数据</div>
       ) : (
         <>
-          <div className="px-1 pb-2">
+          <ChartMetricsStrip>
+            <ChartMetric label="总 Token" value={fmtTokens(grandTotal)} />
+            {peakBucket && (
+              <ChartMetric
+                label="峰值"
+                value={fmtTokens(peakBucket.total)}
+                hint={peakBucket.label}
+              />
+            )}
+            <ChartMetric
+              label={`活跃${UNIT_BY_GRAIN[activeGrain]}`}
+              value={`${activeBuckets} / ${data.length}`}
+            />
+            {mom != null && (
+              <ChartMetric
+                label="月环比"
+                value={`${mom >= 0 ? "+" : ""}${mom.toFixed(1)}%`}
+                valueClassName={mom >= 0 ? "text-success" : "text-danger"}
+              />
+            )}
+          </ChartMetricsStrip>
+
+          <div className="px-1">
             <FluidBarChart
+              mode="blended"
               items={fluidItems}
-              height={316}
+              height={286}
               ariaLabel="用量趋势柱状图"
               showYAxis
               formatY={fmtTokens}
@@ -224,20 +378,34 @@ export function TrendChart({ points, monthly }: { points: TrendPoint[]; monthly?
               formatCost={fmtCostRaw}
               gridLines={4}
               reflection
-              reflectionHeight={14}
-              maxBarWidth={isMonth ? 52 : 42}
-              minBarHeight={6}
+              reflectionHeight={10}
+              maxBarWidth={maxBarWidth}
+              minBarHeight={5}
               showPeakBadge
-              prefix={isMonth ? "trend-month" : "trend-auto"}
-              renderTooltip={(hit) => {
+              padLeft={56}
+              padRight={48}
+              tooltipWidth={244}
+              highlightSeriesId={hoveredSource}
+              prefix={`trend-${activeGrain}`}
+              renderTooltip={(hit, ctx) => {
                 const row = rowByKey.get(hit.item.key);
                 if (!row) return null;
                 const total = row.inputTokens + row.outputTokens;
                 const sortedShares = [...hit.shares].sort((a, b) => b.value - a.value);
                 return (
-                  <HintCard className="w-[236px]">
-                    <div className="flex items-baseline justify-between gap-2">
-                      <span className="text-[10.5px] font-medium text-muted-foreground">{row.label}</span>
+                  <HintCard className="relative w-[244px]">
+                    {ctx.pinned && (
+                      <button
+                        type="button"
+                        onClick={ctx.onClose}
+                        aria-label="关闭详情"
+                        className="absolute right-1.5 top-1.5 inline-flex size-5 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                      >
+                        <X size={12} />
+                      </button>
+                    )}
+                    <div className={cn("flex items-baseline justify-between gap-2", ctx.pinned && "pr-5")}>
+                      <span className="text-[10.5px] font-medium text-muted-foreground">{row.tipLabel}</span>
                       {row.cost > 0 && (
                         <span className="font-mono text-[10.5px] tabular-nums text-muted-foreground">
                           {fmtCostRaw(row.cost)}
@@ -245,10 +413,10 @@ export function TrendChart({ points, monthly }: { points: TrendPoint[]; monthly?
                       )}
                     </div>
                     <div className="mt-1 flex items-baseline gap-1.5">
-                      <span className="text-[18px] font-semibold leading-none tabular-nums text-foreground">
+                      <span className="text-[19px] font-semibold leading-none tabular-nums text-foreground">
                         {fmtTokens(total)}
                       </span>
-                      <span className="text-[10px] text-muted-foreground">总 Token</span>
+                      <span className="text-[10.5px] text-muted-foreground">总 Token</span>
                     </div>
 
                     {sortedShares.length > 0 && (
@@ -284,7 +452,7 @@ export function TrendChart({ points, monthly }: { points: TrendPoint[]; monthly?
                       </div>
                     )}
 
-                    <div className="mt-2 grid grid-cols-3 gap-1 border-t border-border/50 pt-1.5 text-[10px] tabular-nums">
+                    <div className="mt-2 grid grid-cols-3 gap-1 border-t border-border/50 pt-1.5 text-[10.5px] tabular-nums">
                       <div>
                         <div className="text-muted-foreground">输入</div>
                         <div className="font-medium text-foreground">{fmtTokens(row.inputTokens)}</div>
@@ -304,48 +472,38 @@ export function TrendChart({ points, monthly }: { points: TrendPoint[]; monthly?
             />
           </div>
 
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 px-4 pb-3 text-xs text-muted-foreground">
-            <span className="inline-flex items-center gap-1.5">
-              总 token
-              <span className="font-medium tabular-nums text-foreground">{fmtTokens(grandTotal)}</span>
-            </span>
-            {sourceSummary.map((s) => (
-              <span key={s.id} className="inline-flex items-center gap-1.5">
-                <span className="size-2 rounded-full" style={{ background: s.color }} />
-                {s.label}
-                {sourceSummary.length > 1 && (
-                  <span className="tabular-nums opacity-70">{fmtShare(s.tokens, grandTotal)}</span>
-                )}
+          <div className="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-1 px-2 text-[11.5px] text-muted-foreground">
+            {sourceSummary.map((s) => {
+              const active = hoveredSource === s.id;
+              const dimmed = hoveredSource != null && !active;
+              return (
+                <button
+                  key={s.id}
+                  type="button"
+                  onMouseEnter={() => setHoveredSource(s.id)}
+                  onMouseLeave={() => setHoveredSource(null)}
+                  className={cn(
+                    "inline-flex items-center gap-1.5 rounded px-1 py-0.5 transition-opacity hover:text-foreground",
+                    dimmed && "opacity-45",
+                    active && "text-foreground",
+                  )}
+                >
+                  <span className="size-2 rounded-full" style={{ background: s.color }} />
+                  <span>{s.label}</span>
+                  {sourceSummary.length > 1 && (
+                    <span className="tabular-nums opacity-75">{fmtShare(s.tokens, grandTotal)}</span>
+                  )}
+                </button>
+              );
+            })}
+            {hasCost && (
+              <span className="inline-flex items-center gap-1.5 px-1 py-0.5">
+                <span
+                  className="inline-block h-0 w-3.5 border-t-[1.5px] border-dashed"
+                  style={{ borderColor: palette.cost }}
+                />
+                <span>费用趋势</span>
               </span>
-            ))}
-            <span className="inline-flex items-center gap-1.5">
-              <span
-                className="inline-block h-0 w-3.5 border-t-[1.5px] border-dashed"
-                style={{ borderColor: palette.cost }}
-              />
-              费用
-            </span>
-            {isMonth && monthlyNote && (
-              <>
-                <span>
-                  峰值月份 <span className="font-medium text-foreground">{monthlyNote.peak.bucket}</span>（输出{" "}
-                  {fmtTokens(monthlyNote.peak.outputTokens)}）
-                </span>
-                {monthlyNote.mom != null && (
-                  <span>
-                    环比{" "}
-                    <span
-                      className={cn(
-                        "font-medium tabular-nums",
-                        monthlyNote.mom >= 0 ? "text-success" : "text-danger",
-                      )}
-                    >
-                      {monthlyNote.mom >= 0 ? "+" : ""}
-                      {monthlyNote.mom.toFixed(1)}%
-                    </span>
-                  </span>
-                )}
-              </>
             )}
           </div>
         </>

@@ -75,26 +75,26 @@
   --cds-orange-850: #240e07;
   --cds-orange-900: #0b0b0b;
 
-  /* 3A. 固定数据源身份色（浅色底：文字用深阶保证 11px ≥ 4.5:1 对比度） */
-  --src-claude: #d46540;
-  --src-claude-text: #c25124;
-  --src-claude-soft: rgba(212, 101, 64, 0.12);
-  --src-claude-border: rgba(212, 101, 64, 0.36);
+  /* 3A. 固定数据源身份色（方案 A · 浅色底：文字用深阶保证 11px ≥ 4.5:1 对比度） */
+  --src-claude: #cb7522;
+  --src-claude-text: #a85c12;
+  --src-claude-soft: rgba(203, 117, 34, 0.12);
+  --src-claude-border: rgba(203, 117, 34, 0.36);
 
-  --src-dsh: #4a85f4;
-  --src-dsh-text: #2563eb;
-  --src-dsh-soft: rgba(74, 133, 244, 0.13);
-  --src-dsh-border: rgba(74, 133, 244, 0.36);
+  --src-dsh: #3574e2;
+  --src-dsh-text: #225ac4;
+  --src-dsh-soft: rgba(53, 116, 226, 0.12);
+  --src-dsh-border: rgba(53, 116, 226, 0.36);
 
-  --src-antigravity: #14b09d;
-  --src-antigravity-text: #0f766e;
-  --src-antigravity-soft: rgba(20, 176, 157, 0.13);
-  --src-antigravity-border: rgba(20, 176, 157, 0.36);
+  --src-antigravity: #e04a3d;
+  --src-antigravity-text: #c2362a;
+  --src-antigravity-soft: rgba(224, 74, 61, 0.12);
+  --src-antigravity-border: rgba(224, 74, 61, 0.36);
 
-  --src-zcode: #885cf2;
-  --src-zcode-text: #6d28d9;
-  --src-zcode-soft: rgba(136, 92, 242, 0.12);
-  --src-zcode-border: rgba(136, 92, 242, 0.36);
+  --src-zcode: #2c2d31;
+  --src-zcode-text: #1f2024;
+  --src-zcode-soft: rgba(44, 45, 49, 0.10);
+  --src-zcode-border: rgba(44, 45, 49, 0.32);
 
   /* 旧名兼容别名（指向固定身份层） */
   --cds-dsh: var(--src-dsh);
@@ -106,15 +106,15 @@
   --cds-ag-soft: var(--src-antigravity-soft);
   --cds-ag-border: var(--src-antigravity-border);
 
-  /* 3B. 动态全局主题强调层（默认「全部」= 中性石墨，不抢多源流体图表的彩度） */
-  --accent-brand: #262624;
-  --accent-hover: #151515;
-  --accent-text: #1c1c1a;
-  --accent-light: #f2f1ed;
-  --accent-soft: rgba(38, 38, 36, 0.09);
-  --accent-border: rgba(38, 38, 36, 0.28);
+  /* 3B. 动态全局主题强调层（默认「全部」= 柔和暖钛灰，与 zcode 曜石黑清晰区分） */
+  --accent-brand: #68665f;
+  --accent-hover: #52504a;
+  --accent-text: #4a4944;
+  --accent-light: #f0efe9;
+  --accent-soft: rgba(104, 102, 95, 0.11);
+  --accent-border: rgba(104, 102, 95, 0.28);
   --accent-contrast: #ffffff;
-  --accent-glow: rgba(38, 38, 36, 0.18);
+  --accent-glow: rgba(104, 102, 95, 0.20);
 
   /* 全局强调色桥接：让导航选中条/火花线/进度环/按钮/焦点环统一跟随当前数据源 */
   --brand: var(--accent-brand);
@@ -221,50 +221,50 @@
 }
 
 /* ==========================================================================
-   浅色模式下的 4 个数据源全局主题覆写
+   浅色模式下的 4 个数据源全局主题覆写（方案 A）
    ========================================================================== */
 :root[data-source="claude"] {
-  --accent-brand: #d46540;
-  --accent-hover: #c25124;
-  --accent-text: #c25124;
-  --accent-light: #fbf3ef;
-  --accent-soft: rgba(212, 101, 64, 0.12);
-  --accent-border: rgba(212, 101, 64, 0.36);
+  --accent-brand: #cb7522;
+  --accent-hover: #b36317;
+  --accent-text: #a85c12;
+  --accent-light: #fdf5ec;
+  --accent-soft: rgba(203, 117, 34, 0.12);
+  --accent-border: rgba(203, 117, 34, 0.36);
   --accent-contrast: #ffffff;
-  --accent-glow: rgba(212, 101, 64, 0.25);
+  --accent-glow: rgba(203, 117, 34, 0.24);
 }
 
 :root[data-source="dsh"] {
-  --accent-brand: #3b7bf0;
-  --accent-hover: #2563eb;
-  --accent-text: #2563eb;
+  --accent-brand: #3574e2;
+  --accent-hover: #2563d1;
+  --accent-text: #225ac4;
   --accent-light: #eff6ff;
-  --accent-soft: rgba(59, 123, 240, 0.12);
-  --accent-border: rgba(59, 123, 240, 0.36);
+  --accent-soft: rgba(53, 116, 226, 0.12);
+  --accent-border: rgba(53, 116, 226, 0.36);
   --accent-contrast: #ffffff;
-  --accent-glow: rgba(59, 123, 240, 0.24);
+  --accent-glow: rgba(53, 116, 226, 0.24);
 }
 
 :root[data-source="antigravity"] {
-  --accent-brand: #11a593;
-  --accent-hover: #0d8a7b;
-  --accent-text: #0f766e;
-  --accent-light: #f0fdfa;
-  --accent-soft: rgba(17, 165, 147, 0.12);
-  --accent-border: rgba(17, 165, 147, 0.36);
+  --accent-brand: #e04a3d;
+  --accent-hover: #c93b2f;
+  --accent-text: #c2362a;
+  --accent-light: #fef2f1;
+  --accent-soft: rgba(224, 74, 61, 0.12);
+  --accent-border: rgba(224, 74, 61, 0.36);
   --accent-contrast: #ffffff;
-  --accent-glow: rgba(17, 165, 147, 0.24);
+  --accent-glow: rgba(224, 74, 61, 0.24);
 }
 
 :root[data-source="zcode"] {
-  --accent-brand: #7c4dff;
-  --accent-hover: #6d28d9;
-  --accent-text: #6d28d9;
-  --accent-light: #f5f3ff;
-  --accent-soft: rgba(124, 77, 255, 0.12);
-  --accent-border: rgba(124, 77, 255, 0.36);
+  --accent-brand: #242529;
+  --accent-hover: #141518;
+  --accent-text: #1c1d21;
+  --accent-light: #efeff1;
+  --accent-soft: rgba(36, 37, 41, 0.10);
+  --accent-border: rgba(36, 37, 41, 0.30);
   --accent-contrast: #ffffff;
-  --accent-glow: rgba(124, 77, 255, 0.24);
+  --accent-glow: rgba(36, 37, 41, 0.22);
 }
 
 /* ==========================================================================
@@ -279,36 +279,36 @@
   --cds-surface-3: var(--cds-gray-800);
   --cds-surface-popover: var(--cds-gray-750);
 
-  /* 深色固定数据源身份色 */
-  --src-claude: #df7b59;
-  --src-claude-text: #e68c6c;
-  --src-claude-soft: rgba(223, 123, 89, 0.17);
-  --src-claude-border: rgba(223, 123, 89, 0.44);
+  /* 深色固定数据源身份色（方案 A） */
+  --src-claude: #e6984d;
+  --src-claude-text: #f0ab67;
+  --src-claude-soft: rgba(230, 152, 77, 0.17);
+  --src-claude-border: rgba(230, 152, 77, 0.44);
 
-  --src-dsh: #679efe;
-  --src-dsh-text: #79abff;
-  --src-dsh-soft: rgba(103, 158, 254, 0.19);
-  --src-dsh-border: rgba(103, 158, 254, 0.45);
+  --src-dsh: #5a9cf8;
+  --src-dsh-text: #76b0ff;
+  --src-dsh-soft: rgba(90, 156, 248, 0.18);
+  --src-dsh-border: rgba(90, 156, 248, 0.45);
 
-  --src-antigravity: #2dd4bf;
-  --src-antigravity-text: #38e0ca;
-  --src-antigravity-soft: rgba(45, 212, 191, 0.17);
-  --src-antigravity-border: rgba(45, 212, 191, 0.42);
+  --src-antigravity: #f26152;
+  --src-antigravity-text: #ff7a6b;
+  --src-antigravity-soft: rgba(242, 97, 82, 0.17);
+  --src-antigravity-border: rgba(242, 97, 82, 0.44);
 
-  --src-zcode: #a68bf8;
-  --src-zcode-text: #b7a0ff;
-  --src-zcode-soft: rgba(166, 139, 248, 0.18);
-  --src-zcode-border: rgba(166, 139, 248, 0.44);
+  --src-zcode: #ecebe6;
+  --src-zcode-text: #f2f1ec;
+  --src-zcode-soft: rgba(236, 235, 230, 0.14);
+  --src-zcode-border: rgba(236, 235, 230, 0.36);
 
-  /* 深色默认「全部」= 中性钛白，克制且衬托多源流体图表 */
-  --accent-brand: #e4e3de;
-  --accent-hover: #f5f5f2;
-  --accent-text: #f0efe9;
-  --accent-light: rgba(228, 227, 222, 0.14);
-  --accent-soft: rgba(228, 227, 222, 0.12);
-  --accent-border: rgba(228, 227, 222, 0.30);
-  --accent-contrast: #151515;
-  --accent-glow: rgba(228, 227, 222, 0.24);
+  /* 深色默认「全部」= 柔和暖钛灰，与 zcode 高亮珍珠白清晰区分 */
+  --accent-brand: #9e9b93;
+  --accent-hover: #b4b1a9;
+  --accent-text: #cfcdc6;
+  --accent-light: rgba(158, 155, 147, 0.14);
+  --accent-soft: rgba(158, 155, 147, 0.13);
+  --accent-border: rgba(158, 155, 147, 0.32);
+  --accent-contrast: #141413;
+  --accent-glow: rgba(158, 155, 147, 0.24);
 
   --cds-alpha-0: hsla(0, 0%, 100%, 0);
   --cds-alpha-1: hsla(0, 0%, 100%, 0.05);
@@ -359,49 +359,49 @@
   --cds-text-muted: #8a8a8a;
 }
 
-/* 深色模式下的 4 个数据源全局主题覆写 */
+/* 深色模式下的 4 个数据源全局主题覆写（方案 A） */
 .dark[data-source="claude"] {
-  --accent-brand: #df7b59;
-  --accent-hover: #e78b6b;
-  --accent-text: #e68c6c;
-  --accent-light: rgba(223, 123, 89, 0.15);
-  --accent-soft: rgba(223, 123, 89, 0.16);
-  --accent-border: rgba(223, 123, 89, 0.42);
-  --accent-contrast: #191412;
-  --accent-glow: rgba(223, 123, 89, 0.34);
+  --accent-brand: #e6984d;
+  --accent-hover: #f0a862;
+  --accent-text: #f0ab67;
+  --accent-light: rgba(230, 152, 77, 0.15);
+  --accent-soft: rgba(230, 152, 77, 0.16);
+  --accent-border: rgba(230, 152, 77, 0.42);
+  --accent-contrast: #1a130b;
+  --accent-glow: rgba(230, 152, 77, 0.34);
 }
 
 .dark[data-source="dsh"] {
-  --accent-brand: #679efe;
-  --accent-hover: #82b0ff;
-  --accent-text: #79abff;
-  --accent-light: rgba(103, 158, 254, 0.16);
-  --accent-soft: rgba(103, 158, 254, 0.18);
-  --accent-border: rgba(103, 158, 254, 0.45);
-  --accent-contrast: #0f172a;
-  --accent-glow: rgba(103, 158, 254, 0.34);
+  --accent-brand: #5a9cf8;
+  --accent-hover: #74aeff;
+  --accent-text: #76b0ff;
+  --accent-light: rgba(90, 156, 248, 0.16);
+  --accent-soft: rgba(90, 156, 248, 0.18);
+  --accent-border: rgba(90, 156, 248, 0.45);
+  --accent-contrast: #0c1628;
+  --accent-glow: rgba(90, 156, 248, 0.34);
 }
 
 .dark[data-source="antigravity"] {
-  --accent-brand: #2dd4bf;
-  --accent-hover: #5eead4;
-  --accent-text: #38e0ca;
-  --accent-light: rgba(45, 212, 191, 0.15);
-  --accent-soft: rgba(45, 212, 191, 0.16);
-  --accent-border: rgba(45, 212, 191, 0.42);
-  --accent-contrast: #0b1917;
-  --accent-glow: rgba(45, 212, 191, 0.34);
+  --accent-brand: #f26152;
+  --accent-hover: #ff7769;
+  --accent-text: #ff7a6b;
+  --accent-light: rgba(242, 97, 82, 0.16);
+  --accent-soft: rgba(242, 97, 82, 0.17);
+  --accent-border: rgba(242, 97, 82, 0.44);
+  --accent-contrast: #1d0c0a;
+  --accent-glow: rgba(242, 97, 82, 0.34);
 }
 
 .dark[data-source="zcode"] {
-  --accent-brand: #a68bf8;
-  --accent-hover: #bea7ff;
-  --accent-text: #b7a0ff;
-  --accent-light: rgba(166, 139, 248, 0.16);
-  --accent-soft: rgba(166, 139, 248, 0.17);
-  --accent-border: rgba(166, 139, 248, 0.44);
-  --accent-contrast: #161124;
-  --accent-glow: rgba(166, 139, 248, 0.34);
+  --accent-brand: #ecebe6;
+  --accent-hover: #fafaf7;
+  --accent-text: #f5f4ef;
+  --accent-light: rgba(236, 235, 230, 0.15);
+  --accent-soft: rgba(236, 235, 230, 0.14);
+  --accent-border: rgba(236, 235, 230, 0.36);
+  --accent-contrast: #141413;
+  --accent-glow: rgba(236, 235, 230, 0.28);
 }
 
 /* 高分屏发丝细线补偿 */

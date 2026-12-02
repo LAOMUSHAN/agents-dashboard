@@ -505,45 +505,121 @@ fn overlap_ms(a: i64, b: i64, lo: i64, hi: i64) -> i64 {
     (b.min(hi) - a.max(lo)).max(0)
 }
 
-/// 解析时间范围并决定分桶粒度(跨度 ≤24h 按小时,否则按天)
+/// 解析时间范围并决定分桶粒度(缺省时跨度 ≤24h 按小时,否则按天)
 struct Buckets {
     from: i64,
     to: i64,
-    hourly: bool,
+    grain: TrendGranularity,
     bucket_expr: &'static str,
 }
 
-fn resolve_buckets(range: &Range, earliest: Option<i64>) -> Buckets {
+fn resolve_buckets(
+    range: &Range,
+    earliest: Option<i64>,
+    granularity: Option<TrendGranularity>,
+) -> Buckets {
+    use chrono::{Local, TimeZone, Timelike};
     let to = range.to.unwrap_or_else(now_ms);
-    let from = range.from.or(earliest).unwrap_or(to - 7 * 86400_000);
-    let hourly = to - from <= 24 * 3600_000;
-    let bucket_expr = if hourly {
-        "strftime('%Y-%m-%dT%H:00:00', mu.started_at/1000, 'unixepoch', 'localtime')"
+    let from = range.from.or(earliest).unwrap_or(to - 7 * 86_400_000);
+    // 修正半开零点上界（例如「昨天」to = 今天 00:00:00.000），避免补桶多吐次日 00:00 空桶
+    let fill_to = if range.to.is_some() && to > from {
+        let is_midnight = Local
+            .timestamp_millis_opt(to)
+            .single()
+            .map(|dt| dt.hour() == 0 && dt.minute() == 0 && dt.second() == 0 && dt.nanosecond() == 0)
+            .unwrap_or(false);
+        if is_midnight { to - 1 } else { to }
     } else {
-        "date(mu.started_at/1000, 'unixepoch', 'localtime')"
+        to
     };
-    Buckets { from, to, hourly, bucket_expr }
+    let grain = granularity.unwrap_or_else(|| {
+        if to - from <= 24 * 3_600_000 {
+            TrendGranularity::Hour
+        } else {
+            TrendGranularity::Day
+        }
+    });
+    let bucket_expr = match grain {
+        TrendGranularity::Hour => {
+            "strftime('%Y-%m-%dT%H:00:00', mu.started_at/1000, 'unixepoch', 'localtime')"
+        }
+        TrendGranularity::Day => "date(mu.started_at/1000, 'unixepoch', 'localtime')",
+        // 本地时间所在周的周一：weekday 0 取下一个周日（含当天），减 6 天即本周一
+        TrendGranularity::Week => {
+            "'W' || date(mu.started_at/1000, 'unixepoch', 'localtime', 'weekday 0', '-6 days')"
+        }
+        TrendGranularity::Month => "strftime('%Y-%m', mu.started_at/1000, 'unixepoch', 'localtime')",
+    };
+    Buckets {
+        from,
+        to: fill_to,
+        grain,
+        bucket_expr,
+    }
 }
 
 /// 从 from 到 to 补齐空桶让曲线连续(最多 500 个),make 负责生成每个桶的初始值。
 /// 桶键按本地时间生成,与 SQL 里的 'localtime' 修饰符一致
-fn fill_buckets<T>(from: i64, to: i64, hourly: bool, mut make: impl FnMut(&str) -> T) -> Vec<T> {
-    use chrono::{Duration, Local, TimeZone, Timelike};
-    let mut dt = Local.timestamp_millis_opt(from).single().unwrap_or_else(Local::now);
-    dt = dt.with_minute(0).and_then(|d| d.with_second(0)).and_then(|d| d.with_nanosecond(0)).unwrap();
-    if !hourly {
-        dt = dt.with_hour(0).and_then(|d| d.with_minute(0)).and_then(|d| d.with_second(0)).and_then(|d| d.with_nanosecond(0)).unwrap();
+fn fill_buckets<T>(
+    from: i64,
+    to: i64,
+    grain: TrendGranularity,
+    mut make: impl FnMut(&str) -> T,
+) -> Vec<T> {
+    use chrono::{Datelike, Duration, Local, TimeZone, Timelike};
+    let start = Local.timestamp_millis_opt(from).single().unwrap_or_else(Local::now);
+    let end = Local.timestamp_millis_opt(to).single().unwrap_or_else(Local::now);
+    if start > end {
+        return Vec::new();
     }
-    let step_ms = if hourly { 3_600_000 } else { 86_400_000 };
     let mut points = Vec::new();
-    while dt.timestamp_millis() <= to && points.len() < 500 {
-        let key = if hourly {
-            dt.format("%Y-%m-%dT%H:00:00").to_string()
-        } else {
-            dt.format("%Y-%m-%d").to_string()
-        };
-        points.push(make(&key));
-        dt += Duration::milliseconds(step_ms);
+    match grain {
+        TrendGranularity::Hour => {
+            let mut dt = start
+                .with_minute(0)
+                .and_then(|d| d.with_second(0))
+                .and_then(|d| d.with_nanosecond(0))
+                .unwrap();
+            while dt.timestamp_millis() <= to && points.len() < 500 {
+                let key = dt.format("%Y-%m-%dT%H:00:00").to_string();
+                points.push(make(&key));
+                dt += Duration::hours(1);
+            }
+        }
+        TrendGranularity::Day => {
+            let mut day = start.date_naive();
+            let end_day = end.date_naive();
+            while day <= end_day && points.len() < 500 {
+                let key = day.format("%Y-%m-%d").to_string();
+                points.push(make(&key));
+                day += Duration::days(1);
+            }
+        }
+        TrendGranularity::Week => {
+            let offset = start.date_naive().weekday().num_days_from_monday() as i64;
+            let mut week_mon = start.date_naive() - Duration::days(offset);
+            let end_day = end.date_naive();
+            while week_mon <= end_day && points.len() < 500 {
+                let key = week_mon.format("W%Y-%m-%d").to_string();
+                points.push(make(&key));
+                week_mon += Duration::days(7);
+            }
+        }
+        TrendGranularity::Month => {
+            let mut y = start.year();
+            let mut m = start.month();
+            let end_ym = (end.year(), end.month());
+            while (y, m) <= end_ym && points.len() < 500 {
+                let key = format!("{y:04}-{m:02}");
+                points.push(make(&key));
+                if m == 12 {
+                    y += 1;
+                    m = 1;
+                } else {
+                    m += 1;
+                }
+            }
+        }
     }
     points
 }
@@ -649,8 +725,13 @@ fn bucket_source_tokens(
     Ok(map)
 }
 
-pub fn get_trend(conn: &Connection, range: &Range, pricing_path: &std::path::Path) -> rusqlite::Result<Vec<TrendPoint>> {
-    let buckets = resolve_buckets(range, earliest_timestamp(conn)?);
+pub fn get_trend(
+    conn: &Connection,
+    range: &Range,
+    pricing_path: &std::path::Path,
+    granularity: Option<TrendGranularity>,
+) -> rusqlite::Result<Vec<TrendPoint>> {
+    let buckets = resolve_buckets(range, earliest_timestamp(conn)?, granularity);
     let (rows, _params) = bucket_model_rows(conn, range, "", "", buckets.bucket_expr)?;
     let source_by_bucket = bucket_source_tokens(conn, range, buckets.bucket_expr)?;
 
@@ -684,7 +765,7 @@ pub fn get_trend(conn: &Connection, range: &Range, pricing_path: &std::path::Pat
         s.3 += r.decode_duration_ms;
     }
 
-    let points = fill_buckets(buckets.from, buckets.to, buckets.hourly, |bucket| {
+    let points = fill_buckets(buckets.from, buckets.to, buckets.grain, |bucket| {
         let mut point = by_bucket.get(bucket).cloned().unwrap_or_else(|| TrendPoint {
             bucket: bucket.to_string(),
             input_tokens: 0,
@@ -722,8 +803,9 @@ pub fn get_trend_by_model(
     conn: &Connection,
     range: &Range,
     pricing_path: &std::path::Path,
+    granularity: Option<TrendGranularity>,
 ) -> rusqlite::Result<Vec<ModelTrendPoint>> {
-    let buckets = resolve_buckets(range, earliest_timestamp(conn)?);
+    let buckets = resolve_buckets(range, earliest_timestamp(conn)?, granularity);
     let (rows, _params) = bucket_model_rows(conn, range, "", "", buckets.bucket_expr)?;
 
     let cfg = pricing::load(pricing_path);
@@ -758,7 +840,7 @@ pub fn get_trend_by_model(
         );
     }
 
-    let points = fill_buckets(buckets.from, buckets.to, buckets.hourly, |bucket| ModelTrendPoint {
+    let points = fill_buckets(buckets.from, buckets.to, buckets.grain, |bucket| ModelTrendPoint {
         bucket: bucket.to_string(),
         models: by_bucket.get(bucket).cloned().unwrap_or_default(),
     });
@@ -777,8 +859,9 @@ pub fn get_trend_by_provider(
     conn: &Connection,
     range: &Range,
     pricing_path: &std::path::Path,
+    granularity: Option<TrendGranularity>,
 ) -> rusqlite::Result<Vec<ProviderTrendPoint>> {
-    let buckets = resolve_buckets(range, earliest_timestamp(conn)?);
+    let buckets = resolve_buckets(range, earliest_timestamp(conn)?, granularity);
 
     // provider 粒度的分桶查询(到模型一级,便于折算费用)
     let (where_sql, params) = build_where(range);
@@ -863,7 +946,7 @@ pub fn get_trend_by_provider(
         s.3 += r.decode_duration_ms;
     }
 
-    let points = fill_buckets(buckets.from, buckets.to, buckets.hourly, |bucket| {
+    let points = fill_buckets(buckets.from, buckets.to, buckets.grain, |bucket| {
         let mut providers = by_bucket.get(bucket).cloned().unwrap_or_default();
         if let Some(sp) = speed.get(bucket) {
             for (pid, tc) in providers.iter_mut() {
@@ -2285,7 +2368,7 @@ mod tests {
         let models = get_model_stats(&conn, &range, &path).expect("get_model_stats");
         let providers = get_provider_stats(&conn, &range, &path, &std::collections::HashMap::new()).expect("get_provider_stats");
         let projects = get_project_stats(&conn, &range, &path).expect("get_project_stats");
-        let trend = get_trend(&conn, &range, &path).expect("get_trend");
+        let trend = get_trend(&conn, &range, &path, None).expect("get_trend");
 
         let sum_models: f64 = models.iter().map(|m| m.cost).sum();
         let sum_providers: f64 = providers.iter().map(|p| p.cost).sum();
@@ -2515,7 +2598,7 @@ mod tests {
         assert_eq!(c.by_source.values().sum::<i64>(), c.tokens);
 
         let path = std::env::temp_dir().join("agents-dashboard-test-by-source-pricing.json");
-        let trend = get_trend(&conn, &range, &path).unwrap();
+        let trend = get_trend(&conn, &range, &path, None).unwrap();
         assert_eq!(trend.len(), 1);
         assert_eq!(trend[0].by_source.get("claude"), Some(&500));
         assert_eq!(trend[0].by_source.get("antigravity"), Some(&500));
@@ -2534,6 +2617,77 @@ mod tests {
             projects[0].by_source.values().sum::<i64>(),
             projects[0].input_tokens + projects[0].output_tokens
         );
+    }
+
+    /// 显式粒度（hour / day / week / month）与昨天零点半开边界校验
+    #[test]
+    fn trend_explicit_granularity_and_midnight_boundary() {
+        use chrono::{Local, TimeZone};
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session(id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT);
+             CREATE TABLE model_usage(
+                session_id TEXT, status TEXT, started_at INTEGER, duration_ms INTEGER,
+                time_to_first_token_ms INTEGER, input_tokens INTEGER, output_tokens INTEGER,
+                cache_read_input_tokens INTEGER, cache_creation_input_tokens INTEGER,
+                model_id TEXT, provider_id TEXT, source TEXT
+             );
+             INSERT INTO session VALUES ('s1', NULL, '/proj/a');",
+        )
+        .unwrap();
+
+        // 连续 14 天（横跨周一到周日两整周），每天 12:00 放一条请求，核对 SQLite 与 chrono 的周桶完全对齐
+        let base_day = Local.with_ymd_and_hms(2026, 11, 16, 0, 0, 0).single().unwrap(); // 周一
+        for d in 0..14i64 {
+            let ts = base_day.timestamp_millis() + d * 86_400_000 + 12 * 3_600_000;
+            conn.execute(
+                "INSERT INTO model_usage VALUES ('s1','completed',?,1000,200,100,50,0,0,'m1','p1','claude')",
+                params![ts],
+            )
+            .unwrap();
+        }
+        let path = std::env::temp_dir().join("agents-dashboard-test-grain-pricing.json");
+
+        // 1) 昨天风格半开零点上界：[11-16 00:00, 11-17 00:00] 应恰好 24 个小时桶，不多出 11-17T00
+        let y_range = Range {
+            from: Some(base_day.timestamp_millis()),
+            to: Some(base_day.timestamp_millis() + 86_400_000),
+        };
+        let y_pts = get_trend(&conn, &y_range, &path, Some(TrendGranularity::Hour)).unwrap();
+        assert_eq!(y_pts.len(), 24, "昨天零点边界应为 24 桶，实际 {:?}", y_pts.last().map(|p| &p.bucket));
+        assert!(y_pts[0].bucket.starts_with("2026-11-16T00"));
+        assert!(y_pts[23].bucket.starts_with("2026-11-16T23"));
+
+        // 2) 7 天显式按小时：恰好 168 桶且总量守恒
+        let w_range = Range {
+            from: Some(base_day.timestamp_millis()),
+            to: Some(base_day.timestamp_millis() + 7 * 86_400_000),
+        };
+        let h_pts = get_trend(&conn, &w_range, &path, Some(TrendGranularity::Hour)).unwrap();
+        assert_eq!(h_pts.len(), 168);
+        assert_eq!(h_pts.iter().map(|p| p.input_tokens + p.output_tokens).sum::<i64>(), 7 * 150);
+
+        // 3) 14 天按周：恰好 2 周（W2026-11-16 与 W2026-11-23），每周恰好 7 条 = 1050 tokens
+        let two_w_range = Range {
+            from: Some(base_day.timestamp_millis()),
+            to: Some(base_day.timestamp_millis() + 14 * 86_400_000),
+        };
+        let wk_pts = get_trend(&conn, &two_w_range, &path, Some(TrendGranularity::Week)).unwrap();
+        assert_eq!(wk_pts.len(), 2);
+        assert_eq!(wk_pts[0].bucket, "W2026-11-16");
+        assert_eq!(wk_pts[1].bucket, "W2026-11-23");
+        assert_eq!(wk_pts[0].input_tokens + wk_pts[0].output_tokens, 7 * 150);
+        assert_eq!(wk_pts[1].input_tokens + wk_pts[1].output_tokens, 7 * 150);
+
+        // 4) 模型与供应商趋势同样支持按周与按月
+        let wk_models = get_trend_by_model(&conn, &two_w_range, &path, Some(TrendGranularity::Week)).unwrap();
+        assert_eq!(wk_models.len(), 2);
+        assert_eq!(wk_models[0].models.get("m1").map(|v| v.tokens), Some(7 * 150));
+
+        let mo_providers = get_trend_by_provider(&conn, &two_w_range, &path, Some(TrendGranularity::Month)).unwrap();
+        assert_eq!(mo_providers.len(), 1);
+        assert_eq!(mo_providers[0].bucket, "2026-11");
+        assert_eq!(mo_providers[0].providers.get("p1").map(|v| v.tokens), Some(14 * 150));
     }
 }
 

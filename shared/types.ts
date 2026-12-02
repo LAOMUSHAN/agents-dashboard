@@ -80,8 +80,11 @@ export interface Summary {
   unpricedModels: string[];
 }
 
+/** 趋势图分桶粒度；缺省按时间范围跨度自动推导 */
+export type TrendGranularity = "hour" | "day" | "week" | "month";
+
 export interface TrendPoint {
-  /** 分桶键,小时桶为 "2026-08-21T14:00",天桶为 "2026-08-21" */
+  /** 分桶键：小时 "YYYY-MM-DDTHH:00:00"、日 "YYYY-MM-DD"、周 "WYYYY-MM-DD"、月 "YYYY-MM" */
   bucket: string;
   inputTokens: number;
   outputTokens: number;

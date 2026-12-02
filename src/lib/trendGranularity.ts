@@ -1,0 +1,290 @@
+import type { TrendGranularity } from "../../shared/types";
+import type { ViewRequest } from "../data/requests";
+import { DAY_MS, startOfDay } from "./day";
+
+export interface GranularityOption {
+  value: TrendGranularity;
+  label: string;
+  title: string;
+}
+
+const OPTION_META: Record<TrendGranularity, GranularityOption> = {
+  hour: { value: "hour", label: "小时", title: "按小时聚合" },
+  day: { value: "day", label: "日", title: "按自然日聚合" },
+  week: { value: "week", label: "周", title: "按自然周（周一起）聚合" },
+  month: { value: "month", label: "月", title: "按自然月聚合" },
+};
+
+export const GRANULARITY_SUB_LABEL: Record<TrendGranularity, string> = {
+  hour: "按小时",
+  day: "按日",
+  week: "按周",
+  month: "按月",
+};
+
+/** 从桶键解析近似时间戳（ms），用于推导「全部」范围的真实跨度天数 */
+function parseBucketMs(bucket: string): number | null {
+  const mHour = bucket.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):00:00$/);
+  if (mHour) {
+    return new Date(+mHour[1], +mHour[2] - 1, +mHour[3], +mHour[4]).getTime();
+  }
+  const mDay = bucket.match(/^W?(\d{4})-(\d{2})-(\d{2})$/);
+  if (mDay) {
+    return new Date(+mDay[1], +mDay[2] - 1, +mDay[3]).getTime();
+  }
+  const mMonth = bucket.match(/^(\d{4})-(\d{2})$/);
+  if (mMonth) {
+    return new Date(+mMonth[1], +mMonth[2] - 1, 1).getTime();
+  }
+  return null;
+}
+
+/** 从桶键推断粒度 */
+export function inferGranularity(bucket: string | undefined): TrendGranularity {
+  if (!bucket) return "day";
+  if (bucket.includes("T")) return "hour";
+  if (bucket.startsWith("W")) return "week";
+  if (/^\d{4}-\d{2}$/.test(bucket)) return "month";
+  return "day";
+}
+
+/**
+ * 计算当前快照范围的跨度天数（至少 1 天）。
+ * 优先按显式 preset / custom / range 推算；「全部」按已返回桶的首尾跨度计算。
+ */
+export function resolveSpanDays(request: ViewRequest | undefined, buckets: readonly string[]): number {
+  if (!request) {
+    if (buckets.length >= 2) {
+      const a = parseBucketMs(buckets[0]);
+      const b = parseBucketMs(buckets[buckets.length - 1]);
+      if (a != null && b != null && b >= a) {
+        return Math.max(1, Math.round((b - a) / DAY_MS) + 1);
+      }
+    }
+    return buckets[0]?.includes("T") ? 1 : Math.max(1, buckets.length);
+  }
+
+  switch (request.preset) {
+    case "today":
+    case "yesterday":
+    case "24h":
+      return 1;
+    case "2d":
+      return 2;
+    case "thisWeek":
+    case "thisMonth": {
+      if (request.range.from != null) {
+        const fromDay = startOfDay(request.range.from);
+        const toDay = startOfDay(request.range.to ?? Date.now());
+        if (toDay >= fromDay) {
+          return Math.max(1, Math.round((toDay - fromDay) / DAY_MS) + 1);
+        }
+      }
+      break;
+    }
+    case "7d":
+      return 7;
+    case "30d":
+      return 30;
+    case "custom": {
+      if (request.customFrom && request.customTo) {
+        const a = new Date(request.customFrom + "T00:00:00").getTime();
+        const b = new Date(request.customTo + "T00:00:00").getTime();
+        if (Number.isFinite(a) && Number.isFinite(b) && b >= a) {
+          return Math.max(1, Math.round((b - a) / DAY_MS) + 1);
+        }
+      }
+      if (request.range.from != null && request.range.to != null && request.range.to >= request.range.from) {
+        return Math.max(1, Math.ceil((request.range.to - request.range.from) / DAY_MS));
+      }
+      break;
+    }
+    case "all":
+      break;
+  }
+
+  // 「全部」或未完整闭合自定义范围：从数据桶反推真实跨度
+  if (buckets.length >= 2) {
+    const a = parseBucketMs(buckets[0]);
+    const b = parseBucketMs(buckets[buckets.length - 1]);
+    if (a != null && b != null && b >= a) {
+      return Math.max(1, Math.round((b - a) / DAY_MS) + 1);
+    }
+  }
+  return buckets[0]?.includes("T") ? 1 : Math.max(1, buckets.length);
+}
+
+/**
+ * 上下文自适应粒度规则：
+ * - ≤1 天（今天 / 昨天 / 24h / 单日自定义）：仅按小时（不显示多余切换器）
+ * - 2–14 天（含近 7 天）：小时 | 日，默认日
+ * - 15–60 天（含近 30 天）：日 | 周，默认日
+ * - >60 天（长跨度 / 全部）：日 | 周 | 月，默认日
+ *
+ * 默认粒度与后端 get_dashboard 保持一致，首屏与常规刷新零额外请求。
+ */
+export function resolveGranularityConfig(
+  request: ViewRequest | undefined,
+  buckets: readonly string[],
+): {
+  defaultGranularity: TrendGranularity;
+  options: GranularityOption[];
+  spanDays: number;
+} {
+  const spanDays = resolveSpanDays(request, buckets);
+  if (spanDays <= 1) {
+    return { defaultGranularity: "hour", options: [OPTION_META.hour], spanDays };
+  }
+  if (spanDays <= 14) {
+    return {
+      defaultGranularity: "day",
+      options: [OPTION_META.hour, OPTION_META.day],
+      spanDays,
+    };
+  }
+  if (spanDays <= 60) {
+    return {
+      defaultGranularity: "day",
+      options: [OPTION_META.day, OPTION_META.week],
+      spanDays,
+    };
+  }
+  return {
+    defaultGranularity: "day",
+    options: [OPTION_META.day, OPTION_META.week, OPTION_META.month],
+    spanDays,
+  };
+}
+
+/** 周桶 "WYYYY-MM-DD" → 所在周日日期对象 */
+function weekEndDate(monStr: string): Date | null {
+  const m = monStr.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return null;
+  const d = new Date(+m[1], +m[2] - 1, +m[3]);
+  d.setDate(d.getDate() + 6);
+  return d;
+}
+
+const pad2 = (n: number) => String(n).padStart(2, "0");
+
+/** 悬浮卡标题用的完整语义时间范围（如 "12-02 14:00–15:00" / "11-24 ~ 11-30" / "2026年12月"） */
+export function fmtBucketTooltip(bucket: string): string {
+  const mHour = bucket.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):00:00$/);
+  if (mHour) {
+    const endH = pad2(Number(mHour[4]) + 1);
+    return `${mHour[2]}-${mHour[3]} ${mHour[4]}:00–${endH}:00`;
+  }
+  const mWeek = bucket.match(/^W(\d{4}-\d{2}-\d{2})$/);
+  if (mWeek) {
+    const end = weekEndDate(mWeek[1]);
+    const startMd = mWeek[1].slice(5);
+    if (end) {
+      return `${startMd} ~ ${pad2(end.getMonth() + 1)}-${pad2(end.getDate())}（周）`;
+    }
+    return `${startMd} 当周`;
+  }
+  const mDay = bucket.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (mDay) {
+    return `${mDay[2]}-${mDay[3]}`;
+  }
+  const mMonth = bucket.match(/^(\d{4})-(\d{2})$/);
+  if (mMonth) {
+    return `${mMonth[1]}年${Number(mMonth[2])}月`;
+  }
+  return bucket;
+}
+
+/** 速度折线等纯文本 X 轴使用的紧凑刻度（小时仅显示 HH:00，跨日带月日） */
+export function fmtAxisTickCompact(bucket: string, prevBucket?: string): string {
+  const mHour = bucket.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):00:00$/);
+  if (mHour) {
+    const prevDay = prevBucket?.match(/^(\d{4}-\d{2}-\d{2})T/)?.[1];
+    const curDay = `${mHour[1]}-${mHour[2]}-${mHour[3]}`;
+    if (prevDay && prevDay !== curDay) {
+      return `${Number(mHour[2])}/${Number(mHour[3])} ${mHour[4]}`;
+    }
+    return `${mHour[4]}:00`;
+  }
+  const mWeek = bucket.match(/^W(\d{4}-\d{2}-\d{2})$/);
+  if (mWeek) {
+    const end = weekEndDate(mWeek[1]);
+    const s = `${Number(mWeek[1].slice(5, 7))}/${Number(mWeek[1].slice(8, 10))}`;
+    if (end) return `${s}–${end.getMonth() + 1}/${end.getDate()}`;
+    return s;
+  }
+  const mDay = bucket.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (mDay) {
+    return `${Number(mDay[2])}/${Number(mDay[3])}`;
+  }
+  const mMonth = bucket.match(/^(\d{4})-(\d{2})$/);
+  if (mMonth) {
+    const prevYear = prevBucket?.match(/^(\d{4})-\d{2}$/)?.[1];
+    if (!prevYear || prevYear !== mMonth[1]) {
+      return `${mMonth[1].slice(2)}/${Number(mMonth[2])}月`;
+    }
+    return `${Number(mMonth[2])}月`;
+  }
+  return bucket;
+}
+
+/**
+ * 提取桶的「时间分段分组」信息，供统一柱图引擎在跨日 / 跨月 / 跨年边界画竖向小杠杠和日期锚标。
+ */
+export interface AxisBucketMeta {
+  /** 主刻度短标签（小时桶为 "00"–"23"；日桶为 "12/02"；周桶为 "11/24–30"；月桶为 "12月"） */
+  tick: string;
+  /** 极窄槽位备选短标签（周桶如 "11/24"） */
+  shortTick?: string;
+  /** 分段归属键（小时桶=自然日 "2026-12-02"；日桶=自然月 "2026-12"；月桶=自然年 "2026"） */
+  groupKey?: string;
+  /** 分段锚标文案（小时桶="12/02"；日桶="12月"；月桶="2026"） */
+  groupLabel?: string;
+  /** 该分组是否代表日界（小时跨日需强调分割与日期段展示） */
+  isDayGroup?: boolean;
+}
+
+export function describeAxisBucket(bucket: string): AxisBucketMeta {
+  const mHour = bucket.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):00:00$/);
+  if (mHour) {
+    return {
+      tick: mHour[4],
+      groupKey: `${mHour[1]}-${mHour[2]}-${mHour[3]}`,
+      groupLabel: `${Number(mHour[2])}/${Number(mHour[3])}`,
+      isDayGroup: true,
+    };
+  }
+  const mWeek = bucket.match(/^W(\d{4})-(\d{2})-(\d{2})$/);
+  if (mWeek) {
+    const startMd = `${Number(mWeek[2])}/${Number(mWeek[3])}`;
+    const end = weekEndDate(`${mWeek[1]}-${mWeek[2]}-${mWeek[3]}`);
+    const rangeTick = end
+      ? end.getMonth() + 1 === Number(mWeek[2])
+        ? `${startMd}–${end.getDate()}`
+        : `${startMd}–${end.getMonth() + 1}/${end.getDate()}`
+      : startMd;
+    return {
+      tick: rangeTick,
+      shortTick: startMd,
+      groupKey: `${mWeek[1]}-${mWeek[2]}`,
+      groupLabel: `${Number(mWeek[2])}月`,
+    };
+  }
+  const mDay = bucket.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (mDay) {
+    return {
+      tick: `${Number(mDay[2])}/${Number(mDay[3])}`,
+      shortTick: `${Number(mDay[3])}`,
+      groupKey: `${mDay[1]}-${mDay[2]}`,
+      groupLabel: `${Number(mDay[2])}月`,
+    };
+  }
+  const mMonth = bucket.match(/^(\d{4})-(\d{2})$/);
+  if (mMonth) {
+    return {
+      tick: `${Number(mMonth[2])}月`,
+      groupKey: mMonth[1],
+      groupLabel: `${mMonth[1]}年`,
+    };
+  }
+  return { tick: bucket };
+}

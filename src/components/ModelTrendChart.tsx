@@ -1,13 +1,19 @@
-import { useMemo } from "react";
-import type { ModelStat, ModelTrendPoint } from "../../shared/types";
+import { useCallback, useMemo } from "react";
+import type { ModelStat, ModelTrendPoint, TrendGranularity } from "../../shared/types";
+import { api } from "../api";
+import type { DashboardRequest } from "../data/requests";
 import { TrendBarChart, type TrendDatum } from "./TrendBarChart";
 
 export function ModelTrendChart({
   points,
   models,
+  request,
+  dataUpdatedAt,
 }: {
   points: ModelTrendPoint[];
   models?: ModelStat[];
+  request?: DashboardRequest;
+  dataUpdatedAt?: number;
 }) {
   const data = useMemo<TrendDatum[]>(
     () => points.map((p) => ({ bucket: p.bucket, values: p.models })),
@@ -29,12 +35,24 @@ export function ModelTrendChart({
     return out;
   }, [models]);
 
+  const fetchByGranularity = useCallback(
+    async (req: DashboardRequest, grain: TrendGranularity): Promise<TrendDatum[]> => {
+      const rows = await api.modelTrend(req.range, req.source, grain);
+      return rows.map((p) => ({ bucket: p.bucket, values: p.models }));
+    },
+    [],
+  );
+
   return (
     <TrendBarChart
       title="模型用量趋势"
+      queryKind="modelTrend"
       points={data}
       nameOf={(name) => name}
       sourceOf={models && models.length > 0 ? (id) => sourceByModel.get(id) : undefined}
+      request={request}
+      dataUpdatedAt={dataUpdatedAt}
+      fetchByGranularity={fetchByGranularity}
     />
   );
 }

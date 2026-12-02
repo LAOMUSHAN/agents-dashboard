@@ -227,7 +227,9 @@ const pad = (n: number) => String(n).padStart(2, "0");
 
 /** 趋势图分桶键 → 展示标签 */
 export function fmtBucket(bucket: string): string {
-  // "2026-08-21T14:00:00"(小时)或 "2026-08-21"(天)
+  // "2026-08-21T14:00:00"(小时) / "2026-08-21"(天) / "W2026-08-18"(周) / "2026-08"(月)
+  const w = bucket.match(/^W(\d{4})-(\d{2})-(\d{2})$/);
+  if (w) return `${w[2]}-${w[3]} 周`;
   const m = bucket.match(/^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):00:00)?$/);
   if (!m) return bucket;
   const md = `${m[2]}-${m[3]}`;
