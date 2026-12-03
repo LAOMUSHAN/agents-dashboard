@@ -19,7 +19,7 @@
         "height": 790,
         "minWidth": 960,
         "minHeight": 640,
-        "visible": true,
+        "visible": false,
         "decorations": false,
         "shadow": true,
         "dragDropEnabled": false,

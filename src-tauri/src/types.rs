@@ -195,6 +195,9 @@ pub struct TrendPoint {
     /// 各来源在该桶内的总 Token（input + output），用于按占比融合着色
     #[serde(default)]
     pub by_source: BTreeMap<String, i64>,
+    /// 各 Agent（来源）在该桶内的完整明细：Token、费用、总速度、解码速度
+    #[serde(default)]
+    pub sources: BTreeMap<String, TokenCost>,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -503,6 +506,9 @@ pub struct MonthPoint {
     /// 各来源在该月内的总 Token（input + output）
     #[serde(default)]
     pub by_source: BTreeMap<String, i64>,
+    /// 各 Agent（来源）在该月内的完整明细：Token、费用、总速度、解码速度
+    #[serde(default)]
+    pub sources: BTreeMap<String, TokenCost>,
 }
 
 /// 单个来源对实时总速度的贡献。

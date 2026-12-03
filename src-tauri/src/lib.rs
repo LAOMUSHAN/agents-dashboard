@@ -9,6 +9,7 @@ mod queries;
 mod sources;
 mod types;
 mod unified;
+mod window_state;
 mod zcode_history;
 
 use error::AppError;
@@ -39,6 +40,8 @@ pub struct Inner {
     /// 主窗口是否可见；隐藏到托盘时即使前端还有漏网的刷新，也不做索引扫描/写入
     visible: AtomicBool,
     pricing_path: PathBuf,
+    /// 主窗口位置/尺寸记忆管理器（落盘至 window-placement.json）
+    window_state: Arc<window_state::WindowStateManager>,
 }
 
 #[derive(Clone)]
@@ -765,6 +768,9 @@ fn relaunch_after_crash(app: &tauri::AppHandle, reason: &str) {
         recent.push(now);
         let _ = std::fs::write(path, serde_json::to_string(&recent).unwrap_or_default());
     }
+    if let Some(state) = app.try_state::<AppState>() {
+        state.window_state.flush();
+    }
     if let Ok(exe) = std::env::current_exe() {
         // 新实例自己会等 1.2s(main.rs 的 --relaunch-wait),避开单实例锁的释放窗口
         let _ = std::process::Command::new(&exe).arg("--relaunch-wait").spawn();
@@ -869,18 +875,31 @@ pub fn run() {
             }),
         )
         .on_window_event(|window, event| match event {
-            // 主窗口点关闭 = 隐藏至系统托盘后台运行;退出走托盘菜单
+            // 拖动或缩放主窗口时更新记忆坐标并做防抖落盘
+            tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
+                if window.label() == "main" {
+                    if let Some(state) = window.app_handle().try_state::<AppState>() {
+                        state.window_state.on_moved_or_resized(window);
+                    }
+                }
+            }
+            // 主窗口点关闭 = 先同步保存关闭瞬间的位置，再隐藏至系统托盘后台运行;退出走托盘菜单
             tauri::WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();
+                let state = window.app_handle().state::<AppState>();
+                state.window_state.capture_and_flush(window);
                 // 先停索引再隐藏：即使前端刷新计时器有漏网，也不会扫盘/写库
-                window
-                    .app_handle()
-                    .state::<AppState>()
-                    .visible
-                    .store(false, Ordering::Relaxed);
+                state.visible.store(false, Ordering::Relaxed);
                 let _ = window.hide();
                 // 隐藏到托盘：前端暂停刷新与 DSH 索引，唤回时再补
                 let _ = window.app_handle().emit("window-hidden", ());
+            }
+            tauri::WindowEvent::Destroyed => {
+                if window.label() == "main" {
+                    if let Some(state) = window.app_handle().try_state::<AppState>() {
+                        state.window_state.flush();
+                    }
+                }
             }
             _ => {}
         })
@@ -908,6 +927,7 @@ pub fn run() {
                 zcode_path.clone(),
                 index_path.clone(),
             );
+            let window_state = Arc::new(window_state::WindowStateManager::new(&config_dir));
             app.manage(AppState {
                 inner: Arc::new(Inner {
                     zcode_path,
@@ -918,8 +938,14 @@ pub fn run() {
                     zcode_history: Mutex::new(zcode_history),
                     visible: AtomicBool::new(true),
                     pricing_path,
+                    window_state: Arc::clone(&window_state),
                 }),
             });
+
+            // 恢复上次放置/关闭时的位置与尺寸后再显示窗口，避免默认位置首帧闪跳
+            if let Some(main_win) = app.get_webview_window("main") {
+                window_state.restore_and_show(&main_win.as_ref().window());
+            }
 
             // 菜单栏托盘:主窗口关闭隐藏后的呼回入口与显式退出
             let show_main = MenuItem::with_id(app, "show_main", "打开主窗口", true, None::<&str>)?;
@@ -932,7 +958,15 @@ pub fn run() {
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id().as_ref() {
                     "show_main" => open_main(app),
-                    "quit" => app.exit(0),
+                    "quit" => {
+                        let st = app.state::<AppState>();
+                        if let Some(w) = app.get_webview_window("main") {
+                            st.window_state.capture_and_flush(&w.as_ref().window());
+                        } else {
+                            st.window_state.flush();
+                        }
+                        app.exit(0);
+                    }
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {

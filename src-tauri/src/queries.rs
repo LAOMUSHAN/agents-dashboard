@@ -629,8 +629,6 @@ struct BucketModelRow {
     model_id: String,
     input_tokens: i64,
     output_tokens: i64,
-    cache_read_tokens: i64,
-    cache_create_tokens: i64,
     duration_ms: i64,
     /// 配对剔除后的 Σ(总耗时−TTFT) 与 Σ输出;TTFT 缺失或差值 ≤0 的行不参与
     decode_duration_ms: i64,
@@ -666,8 +664,6 @@ fn bucket_model_rows(
                     mu.model_id AS modelId,
                     SUM(mu.input_tokens) AS inputTokens,
                     SUM(mu.output_tokens) AS outputTokens,
-                    SUM(mu.cache_read_input_tokens) AS cacheReadTokens,
-                    SUM(mu.cache_creation_input_tokens) AS cacheCreateTokens,
                     SUM(mu.duration_ms) AS durationMs,
                     {DECODE_SUMS}
              {FROM_CLAUSE} {where_sql}
@@ -680,49 +676,66 @@ fn bucket_model_rows(
                 model_id: r.get(1)?,
                 input_tokens: r.get::<_, Option<i64>>(2)?.unwrap_or(0),
                 output_tokens: r.get::<_, Option<i64>>(3)?.unwrap_or(0),
-                cache_read_tokens: r.get::<_, Option<i64>>(4)?.unwrap_or(0),
-                cache_create_tokens: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
-                duration_ms: r.get::<_, Option<i64>>(6)?.unwrap_or(0),
-                decode_duration_ms: r.get::<_, i64>(7)?,
-                decode_output_tokens: r.get::<_, i64>(8)?,
+                duration_ms: r.get::<_, Option<i64>>(4)?.unwrap_or(0),
+                decode_duration_ms: r.get::<_, i64>(5)?,
+                decode_output_tokens: r.get::<_, i64>(6)?,
             })
         },
     )?;
     Ok((rows, params))
 }
 
-/// 按「时间桶 × 来源」汇总总 Token（input + output），用于趋势柱状图按占比融合着色
-fn bucket_source_tokens(
+struct BucketSourceRow {
+    bucket: String,
+    source: String,
+    requests: i64,
+    input_tokens: i64,
+    output_tokens: i64,
+    cache_read_tokens: i64,
+    cache_create_tokens: i64,
+    duration_ms: i64,
+    decode_duration_ms: i64,
+    decode_output_tokens: i64,
+}
+
+/// 按「时间桶 × 来源」汇总 token、请求数与速度原始累加量，供 get_trend 与 get_monthly_trend 共用
+fn bucket_source_rows(
     conn: &Connection,
     range: &Range,
     bucket_expr: &str,
-) -> rusqlite::Result<HashMap<String, BTreeMap<String, i64>>> {
+) -> rusqlite::Result<Vec<BucketSourceRow>> {
     let (where_sql, params) = build_where(range);
-    let rows = query_rows(
+    query_rows(
         conn,
         &format!(
             "SELECT {bucket_expr} AS bucket,
                     mu.source AS source,
-                    SUM(COALESCE(mu.input_tokens, 0) + COALESCE(mu.output_tokens, 0)) AS tokens
-             FROM model_usage mu {where_sql}
+                    COUNT(*) AS requests,
+                    SUM(mu.input_tokens) AS inputTokens,
+                    SUM(mu.output_tokens) AS outputTokens,
+                    SUM(mu.cache_read_input_tokens) AS cacheReadTokens,
+                    SUM(mu.cache_creation_input_tokens) AS cacheCreateTokens,
+                    SUM(mu.duration_ms) AS durationMs,
+                    {DECODE_SUMS}
+             {FROM_CLAUSE} {where_sql}
              GROUP BY bucket, mu.source"
         ),
         &params,
         |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<i64>>(2)?.unwrap_or(0),
-            ))
+            Ok(BucketSourceRow {
+                bucket: r.get(0)?,
+                source: r.get(1)?,
+                requests: r.get::<_, i64>(2)?,
+                input_tokens: r.get::<_, Option<i64>>(3)?.unwrap_or(0),
+                output_tokens: r.get::<_, Option<i64>>(4)?.unwrap_or(0),
+                cache_read_tokens: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
+                cache_create_tokens: r.get::<_, Option<i64>>(6)?.unwrap_or(0),
+                duration_ms: r.get::<_, Option<i64>>(7)?.unwrap_or(0),
+                decode_duration_ms: r.get::<_, i64>(8)?,
+                decode_output_tokens: r.get::<_, i64>(9)?,
+            })
         },
-    )?;
-    let mut map: HashMap<String, BTreeMap<String, i64>> = HashMap::new();
-    for (bucket, source, tokens) in rows {
-        if tokens > 0 {
-            *map.entry(bucket).or_default().entry(source).or_insert(0) += tokens;
-        }
-    }
-    Ok(map)
+    )
 }
 
 pub fn get_trend(
@@ -732,14 +745,19 @@ pub fn get_trend(
     granularity: Option<TrendGranularity>,
 ) -> rusqlite::Result<Vec<TrendPoint>> {
     let buckets = resolve_buckets(range, earliest_timestamp(conn)?, granularity);
-    let (rows, _params) = bucket_model_rows(conn, range, "", "", buckets.bucket_expr)?;
-    let source_by_bucket = bucket_source_tokens(conn, range, buckets.bucket_expr)?;
+    let rows = bucket_source_rows(conn, range, buckets.bucket_expr)?;
 
-    // 逐请求计价(含峰谷/长上下文),再按时间桶聚合
+    // 逐请求计价(含峰谷/长上下文),再按「时间桶 × 来源」聚合
     let cfg = pricing::load(pricing_path);
-    let cost_by_bucket = cost_rows(conn, range, &cfg, buckets.bucket_expr, false)?.cost;
+    let cost_by_bs = cost_rows(
+        conn,
+        range,
+        &cfg,
+        &format!("({}) || char(31) || mu.source", buckets.bucket_expr),
+        false,
+    )?;
     let mut by_bucket: BTreeMap<String, TrendPoint> = BTreeMap::new();
-    // 桶内累计 Σoutput/Σduration 与解码配对的 Σoutput/Σdecode,用于算两种加权速度
+    // 桶内累计 Σoutput/Σduration 与解码配对的 Σoutput/Σdecode,用于算两种全量加权速度(供核心指标卡迷你趋势线)
     let mut speed: BTreeMap<String, (i64, i64, i64, i64)> = BTreeMap::new();
     for r in &rows {
         let point = by_bucket.entry(r.bucket.clone()).or_insert_with(|| TrendPoint {
@@ -751,13 +769,34 @@ pub fn get_trend(
             tokens_per_sec: None,
             decode_tokens_per_sec: None,
             cost: 0.0,
-            by_source: source_by_bucket.get(&r.bucket).cloned().unwrap_or_default(),
+            by_source: BTreeMap::new(),
+            sources: BTreeMap::new(),
         });
+        let tokens = r.input_tokens + r.output_tokens;
+        let src_cost = *cost_by_bs
+            .cost
+            .get(&format!("{}{}{}", r.bucket, KEY_SEP, r.source))
+            .unwrap_or(&0.0);
         point.input_tokens += r.input_tokens;
         point.output_tokens += r.output_tokens;
         point.cache_read_tokens += r.cache_read_tokens;
         point.cache_create_tokens += r.cache_create_tokens;
-        point.cost = *cost_by_bucket.get(&r.bucket).unwrap_or(&0.0);
+        point.cost += src_cost;
+        if tokens > 0 {
+            point.by_source.insert(r.source.clone(), tokens);
+        }
+        point.sources.insert(
+            r.source.clone(),
+            TokenCost {
+                tokens,
+                cost: src_cost,
+                tokens_per_sec: weighted_tokens_per_sec(r.output_tokens, Some(r.duration_ms)),
+                decode_tokens_per_sec: weighted_tokens_per_sec(
+                    r.decode_output_tokens,
+                    Some(r.decode_duration_ms),
+                ),
+            },
+        );
         let s = speed.entry(r.bucket.clone()).or_insert((0, 0, 0, 0));
         s.0 += r.output_tokens;
         s.1 += r.duration_ms;
@@ -776,6 +815,7 @@ pub fn get_trend(
             decode_tokens_per_sec: None,
             cost: 0.0,
             by_source: BTreeMap::new(),
+            sources: BTreeMap::new(),
         });
         if let Some(&(o, d, do_, dd)) = speed.get(bucket) {
             point.tokens_per_sec = weighted_tokens_per_sec(o, Some(d));
@@ -1972,15 +2012,20 @@ pub fn get_activity_heatmap(conn: &Connection, range: &Range) -> rusqlite::Resul
     Ok(cells.into_values().collect())
 }
 
-/// 月粒度趋势:月分桶 + 按模型折算费用 + 各来源 Token 拆分,模式同 get_trend(含两种加权速度)
+/// 月粒度趋势:月分桶 + 按来源拆分 Token/费用/速度,模式同 get_trend(含全量与分来源两种加权速度)
 pub fn get_monthly_trend(conn: &Connection, range: &Range, pricing_path: &std::path::Path) -> rusqlite::Result<Vec<MonthPoint>> {
     let month_expr = "strftime('%Y-%m', mu.started_at/1000, 'unixepoch', 'localtime')";
-    let (rows, _params) = bucket_model_rows(conn, range, "", "", month_expr)?;
-    let source_by_month = bucket_source_tokens(conn, range, month_expr)?;
+    let rows = bucket_source_rows(conn, range, month_expr)?;
 
-    // 逐请求计价(含峰谷/长上下文),再按月桶聚合
+    // 逐请求计价(含峰谷/长上下文),再按「月桶 × 来源」聚合
     let cfg = pricing::load(pricing_path);
-    let cost_by_month = cost_rows(conn, range, &cfg, month_expr, false)?;
+    let cost_by_ms = cost_rows(
+        conn,
+        range,
+        &cfg,
+        &format!("({month_expr}) || char(31) || mu.source"),
+        false,
+    )?;
     let mut by_month: BTreeMap<String, MonthPoint> = BTreeMap::new();
     let mut speed: BTreeMap<String, (i64, i64, i64, i64)> = BTreeMap::new();
     for r in &rows {
@@ -1994,14 +2039,35 @@ pub fn get_monthly_trend(conn: &Connection, range: &Range, pricing_path: &std::p
             tokens_per_sec: None,
             decode_tokens_per_sec: None,
             cost: 0.0,
-            by_source: source_by_month.get(&r.bucket).cloned().unwrap_or_default(),
+            by_source: BTreeMap::new(),
+            sources: BTreeMap::new(),
         });
-        point.requests += 1;
+        let tokens = r.input_tokens + r.output_tokens;
+        let src_cost = *cost_by_ms
+            .cost
+            .get(&format!("{}{}{}", r.bucket, KEY_SEP, r.source))
+            .unwrap_or(&0.0);
+        point.requests += r.requests;
         point.input_tokens += r.input_tokens;
         point.output_tokens += r.output_tokens;
         point.cache_read_tokens += r.cache_read_tokens;
         point.cache_create_tokens += r.cache_create_tokens;
-        point.cost = *cost_by_month.cost.get(&r.bucket).unwrap_or(&0.0);
+        point.cost += src_cost;
+        if tokens > 0 {
+            point.by_source.insert(r.source.clone(), tokens);
+        }
+        point.sources.insert(
+            r.source.clone(),
+            TokenCost {
+                tokens,
+                cost: src_cost,
+                tokens_per_sec: weighted_tokens_per_sec(r.output_tokens, Some(r.duration_ms)),
+                decode_tokens_per_sec: weighted_tokens_per_sec(
+                    r.decode_output_tokens,
+                    Some(r.decode_duration_ms),
+                ),
+            },
+        );
         let s = speed.entry(r.bucket.clone()).or_insert((0, 0, 0, 0));
         s.0 += r.output_tokens;
         s.1 += r.duration_ms;
@@ -2688,6 +2754,82 @@ mod tests {
         assert_eq!(mo_providers.len(), 1);
         assert_eq!(mo_providers[0].bucket, "2026-11");
         assert_eq!(mo_providers[0].providers.get("p1").map(|v| v.tokens), Some(14 * 150));
+    }
+
+    /// Agent 趋势分来源拆分：同桶内各 Agent 的 tokens / cost / 总速度 / 解码速度各自独立且总和守恒
+    #[test]
+    fn trend_sources_split_cost_and_speed() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session(id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT);
+             CREATE TABLE model_usage(
+                session_id TEXT, status TEXT, started_at INTEGER, duration_ms INTEGER,
+                time_to_first_token_ms INTEGER, input_tokens INTEGER, output_tokens INTEGER,
+                cache_read_input_tokens INTEGER, cache_creation_input_tokens INTEGER,
+                model_id TEXT, provider_id TEXT, source TEXT
+             );
+             INSERT INTO session VALUES ('s1', NULL, '/proj/a');
+             -- dsh: 2000ms 总耗时, 500ms TTFT => 解码 1500ms; output=300 => 总速 150, 解码 200
+             -- claude: 4000ms 总耗时, TTFT NULL => 总速 50, 解码 None
+             -- antigravity: 1000ms 总耗时, 200ms TTFT => 解码 800ms; output=400 => 总速 400, 解码 500
+             INSERT INTO model_usage VALUES
+                ('s1','completed',1764403200000,2000,500,1000000,300,0,0,'m-dsh','p1','dsh'),
+                ('s1','completed',1764403260000,4000,NULL,2000000,200,0,0,'m-cc','p2','claude'),
+                ('s1','completed',1764403320000,1000,200,500000,400,0,0,'m-ag','p3','antigravity');",
+        )
+        .unwrap();
+
+        let path = std::env::temp_dir().join("agents-dashboard-test-sources-speed-pricing.json");
+        let mut cfg = PricingConfig::default();
+        cfg.models.insert("m-dsh".into(), entry(1.0, 0.0, 0.0)); // 1M input => $1.0
+        cfg.models.insert("m-cc".into(), entry(3.0, 0.0, 0.0));  // 2M input => $6.0
+        cfg.models.insert("m-ag".into(), entry(2.0, 0.0, 0.0));  // 0.5M input => $1.0
+        pricing::save(&path, &cfg).unwrap();
+
+        let range = Range {
+            from: Some(1764403200000),
+            to: Some(1764403600000),
+        };
+        let trend = get_trend(&conn, &range, &path, None).unwrap();
+        assert_eq!(trend.len(), 1);
+        let p = &trend[0];
+
+        // 各 Agent 速度独立计算，不互相污染
+        let dsh = p.sources.get("dsh").expect("dsh source");
+        assert_eq!(dsh.tokens, 1_000_300);
+        assert!((dsh.cost - 1.0).abs() < 1e-9);
+        assert!((dsh.tokens_per_sec.unwrap() - 150.0).abs() < 1e-9);
+        assert!((dsh.decode_tokens_per_sec.unwrap() - 200.0).abs() < 1e-9);
+
+        let cc = p.sources.get("claude").expect("claude source");
+        assert_eq!(cc.tokens, 2_000_200);
+        assert!((cc.cost - 6.0).abs() < 1e-9);
+        assert!((cc.tokens_per_sec.unwrap() - 50.0).abs() < 1e-9);
+        assert!(cc.decode_tokens_per_sec.is_none());
+
+        let ag = p.sources.get("antigravity").expect("ag source");
+        assert_eq!(ag.tokens, 500_400);
+        assert!((ag.cost - 1.0).abs() < 1e-9);
+        assert!((ag.tokens_per_sec.unwrap() - 400.0).abs() < 1e-9);
+        assert!((ag.decode_tokens_per_sec.unwrap() - 500.0).abs() < 1e-9);
+
+        // 总额守恒，且顶层全量速度仍保留给核心指标卡
+        assert!((p.cost - 8.0).abs() < 1e-9);
+        assert!((p.sources.values().map(|s| s.cost).sum::<f64>() - p.cost).abs() < 1e-9);
+        assert_eq!(p.sources.values().map(|s| s.tokens).sum::<i64>(), p.input_tokens + p.output_tokens);
+        assert!((p.tokens_per_sec.unwrap() - (900.0 / 7.0)).abs() < 1e-9);
+        assert!((p.decode_tokens_per_sec.unwrap() - (700.0 / 2.3)).abs() < 1e-9);
+
+        // 月粒度同步填充 sources 与真实 requests
+        let monthly = get_monthly_trend(&conn, &range, &path).unwrap();
+        assert_eq!(monthly.len(), 1);
+        assert_eq!(monthly[0].requests, 3);
+        assert!((monthly[0].cost - 8.0).abs() < 1e-9);
+        assert!((monthly[0].sources["claude"].cost - 6.0).abs() < 1e-9);
+        assert!(monthly[0].sources["claude"].decode_tokens_per_sec.is_none());
+        assert!((monthly[0].sources["dsh"].decode_tokens_per_sec.unwrap() - 200.0).abs() < 1e-9);
+
+        let _ = std::fs::remove_file(&path);
     }
 }
 

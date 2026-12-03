@@ -83,6 +83,14 @@ export interface Summary {
 /** 趋势图分桶粒度；缺省按时间范围跨度自动推导 */
 export type TrendGranularity = "hour" | "day" | "week" | "month";
 
+/** 单个系列（Agent / 模型 / 供应商）在时间桶内的统计明细 */
+export interface TrendSeriesValue {
+  tokens: number;
+  cost: number;
+  tokensPerSec: number | null;
+  decodeTokensPerSec: number | null;
+}
+
 export interface TrendPoint {
   /** 分桶键：小时 "YYYY-MM-DDTHH:00:00"、日 "YYYY-MM-DD"、周 "WYYYY-MM-DD"、月 "YYYY-MM" */
   bucket: string;
@@ -97,20 +105,22 @@ export interface TrendPoint {
   cost: number;
   /** 各来源在该桶内的总 Token（input + output），用于按占比融合着色 */
   bySource?: Record<string, number>;
+  /** 各 Agent（来源）在该桶内的明细：Token、费用、总速度与解码速度 */
+  sources?: Record<string, TrendSeriesValue>;
 }
 
 /** 按模型拆分的趋势点;models 覆盖该桶内出现过的所有模型 */
 export interface ModelTrendPoint {
   bucket: string;
   /** modelId -> 该桶内总 token(input+output+缓存)、费用与生成速度 */
-  models: Record<string, { tokens: number; cost: number; tokensPerSec: number | null; decodeTokensPerSec: number | null }>;
+  models: Record<string, TrendSeriesValue>;
 }
 
 /** 按供应商拆分的趋势点;键为 provider_id,展示名由前端映射 */
 export interface ProviderTrendPoint {
   bucket: string;
   /** providerId -> 该桶内总 token(input+output+缓存)、费用与生成速度 */
-  providers: Record<string, { tokens: number; cost: number; tokensPerSec: number | null; decodeTokensPerSec: number | null }>;
+  providers: Record<string, TrendSeriesValue>;
 }
 
 export interface ModelStat {
@@ -457,5 +467,7 @@ export interface MonthPoint {
   cost: number;
   /** 各来源在该月内的总 Token（input + output） */
   bySource?: Record<string, number>;
+  /** 各 Agent（来源）在该月内的明细：Token、费用、总速度与解码速度 */
+  sources?: Record<string, TrendSeriesValue>;
 }
 

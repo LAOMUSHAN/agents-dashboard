@@ -922,7 +922,8 @@ export function renderFluidBarChart(
   const plotH = Math.max(36, cssH - padT - padB);
   const baseY = padT + plotH;
 
-  const maxV = Math.max(1, ...items.map((it) => it.total));
+  const rawMax = items.reduce((m, it) => (it.total > m ? it.total : m), 0);
+  const maxV = rawMax > 0 ? rawMax : 1;
   let peakIdx = -1;
   let peakVal = 0;
   items.forEach((it, i) => {

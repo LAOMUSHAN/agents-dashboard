@@ -32,7 +32,7 @@ export interface OverviewModuleDef {
 export const OVERVIEW_MODULES: OverviewModuleDef[] = [
   { id: "insight", label: "洞察摘要", icon: Lightbulb },
   { id: "summary", label: "核心指标", icon: Gauge },
-  { id: "trend", label: "用量趋势", icon: ChartNoAxesColumn },
+  { id: "trend", label: "Agent 用量趋势", icon: ChartNoAxesColumn },
   { id: "modelTrend", label: "模型用量趋势", icon: Cpu },
   { id: "providerTrend", label: "供应商用量趋势", icon: Network },
   { id: "context", label: "上下文构成", icon: PieChart },
