@@ -22,6 +22,8 @@ const PRIMARY_BY_SOURCE: Record<SourceFilter, { dark: string; light: string; cos
   antigravity: { dark: "#f26152", light: "#e04a3d", costDark: "#f7b5ac", costLight: "#9c342b" },
   zcode: { dark: "#ecebe6", light: "#2c2d31", costDark: "#c7c5bd", costLight: "#5c5d63" },
   codex: { dark: "#2ec29b", light: "#138a6d", costDark: "#9ee3ce", costLight: "#1b6654" },
+  hermes: { dark: "#a78bfa", light: "#7c5ce0", costDark: "#d8ccfe", costLight: "#543aa8" },
+  mimo: { dark: "#ec6fa9", light: "#c94484", costDark: "#f7bfd8", costLight: "#8c2658" },
 };
 
 const SECONDARY_DARK = [

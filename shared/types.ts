@@ -89,6 +89,11 @@ export interface TrendSeriesValue {
   cost: number;
   tokensPerSec: number | null;
   decodeTokensPerSec: number | null;
+  /** 原始加权速度累计量，供前端日→周/月即时归并（零后端请求） */
+  speedOutputTokens?: number;
+  speedDurationMs?: number;
+  decodeOutputTokens?: number;
+  decodeDurationMs?: number;
 }
 
 export interface TrendPoint {
@@ -107,6 +112,11 @@ export interface TrendPoint {
   bySource?: Record<string, number>;
   /** 各 Agent（来源）在该桶内的明细：Token、费用、总速度与解码速度 */
   sources?: Record<string, TrendSeriesValue>;
+  /** 原始加权速度累计量，供前端日→周/月即时归并 */
+  speedOutputTokens?: number;
+  speedDurationMs?: number;
+  decodeOutputTokens?: number;
+  decodeDurationMs?: number;
 }
 
 /** 按模型拆分的趋势点;models 覆盖该桶内出现过的所有模型 */
@@ -251,6 +261,8 @@ export interface RequestRow {
   title: string | null;
   /** session.task_type;'subagent_child' = 该行来自子代理会话(zcode-Explore 等) */
   taskType?: string | null;
+  /** 该行对应的 API 调用次数（逐请求源为 1；Hermes 按小时摊分桶可 >1） */
+  callCount?: number;
   /** 该行模型价格条目的币种("cny"/"usd";缺省 null 按美元)。费用列据此显示符号,与「模型单价」一致 */
   currency?: string | null;
 }
@@ -273,8 +285,8 @@ export interface RequestLogResponse {
   pageSize: number;
 }
 
-/** 数据源：zcode / Codex / DSH / Claude Code / Antigravity；"all" 是查询范围而不是一个源 */
-export type SourceId = "zcode" | "codex" | "dsh" | "claude" | "antigravity";
+/** 数据源：zcode / Codex / DSH / Claude Code / Antigravity / Hermes / MiMo；"all" 是查询范围而不是一个源 */
+export type SourceId = "zcode" | "codex" | "dsh" | "claude" | "antigravity" | "hermes" | "mimo";
 export type SourceFilter = "all" | SourceId;
 
 /** 各数据源的可用性 / 新鲜度 */

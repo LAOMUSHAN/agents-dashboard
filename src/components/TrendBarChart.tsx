@@ -10,7 +10,7 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import type { TrendGranularity } from "../../shared/types";
+import type { TrendGranularity, TrendSeriesValue } from "../../shared/types";
 import { dashboardKeys, dashboardViewKey } from "../data/dashboard";
 import type { DashboardRequest } from "../data/requests";
 import { fmtCostRaw, fmtShare, fmtSpeed, fmtTokens } from "../format";
@@ -23,6 +23,7 @@ import {
   fmtBucketTooltip,
   inferGranularity,
   resolveGranularityConfig,
+  rollupTrendSeries,
 } from "../lib/trendGranularity";
 import { useResolvedTheme } from "../theme";
 import { ChartMetric, ChartMetricsStrip } from "./ui/chart-metrics";
@@ -34,12 +35,7 @@ import { Segmented } from "./ui/segmented";
 import { cn } from "@/lib/utils";
 
 type Metric = "tokens" | "cost" | "speed" | "decodeSpeed";
-export type TrendValue = {
-  tokens: number;
-  cost: number;
-  tokensPerSec: number | null;
-  decodeTokensPerSec: number | null;
-};
+export type TrendValue = TrendSeriesValue;
 export type TrendDatum = { bucket: string; values: Record<string, TrendValue> };
 
 const TOP_N = 8;
@@ -100,8 +96,18 @@ export function TrendBarChart({
       ? grainOverride
       : granCfg.defaultGranularity;
 
+  // 日 → 周 / 月由前端直接归并，切换瞬时完成且不触发额外后端查询
+  const localRolledPoints = useMemo<TrendDatum[] | null>(() => {
+    if (effectiveGrain !== "week" && effectiveGrain !== "month") return null;
+    if (granCfg.defaultGranularity !== "day") return null;
+    return rollupTrendSeries(points, effectiveGrain);
+  }, [effectiveGrain, granCfg.defaultGranularity, points]);
+
   const needsCustomQuery = Boolean(
-    request && fetchByGranularity && effectiveGrain !== granCfg.defaultGranularity,
+    request &&
+      fetchByGranularity &&
+      effectiveGrain !== granCfg.defaultGranularity &&
+      !localRolledPoints,
   );
 
   const customQuery = useQuery({
@@ -123,7 +129,11 @@ export function TrendBarChart({
     }
   }, [dataUpdatedAt, needsCustomQuery, customQuery.refetch]);
 
-  const activePoints = needsCustomQuery && customQuery.data ? customQuery.data : points;
+  const activePoints = localRolledPoints
+    ? localRolledPoints
+    : needsCustomQuery && customQuery.data
+      ? customQuery.data
+      : points;
   const activeGrain = useMemo<TrendGranularity>(() => {
     if (activePoints.length > 0) return inferGranularity(activePoints[0].bucket);
     return effectiveGrain;

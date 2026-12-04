@@ -1,13 +1,13 @@
 //! 数据源范围与状态。
 //!
-//! 查询层把五个源（zcode / Codex / DSH / Claude Code / Antigravity）投影成一个带 `source` 列的查询面；
+//! 查询层把七个源（zcode / Codex / DSH / Claude Code / Antigravity / Hermes / MiMo）投影成一个带 `source` 列的查询面；
 //! 本模块只定义范围枚举、展示名和路径，不持有任何连接或后台任务。
 
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
-/// 前端传来的数据源范围：全部 / 只看 zcode / 只看 Codex / 只看 DSH / 只看 Claude Code / 只看 Antigravity。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Default)]
+/// 前端传来的数据源范围：全部 / zcode / Codex / DSH / Claude Code / Antigravity / Hermes / MiMo。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum SourceFilter {
     #[default]
@@ -17,6 +17,8 @@ pub enum SourceFilter {
     Dsh,
     Claude,
     Antigravity,
+    Hermes,
+    Mimo,
 }
 
 impl SourceFilter {
@@ -30,6 +32,8 @@ impl SourceFilter {
             SourceFilter::Dsh => id == SourceId::Dsh,
             SourceFilter::Claude => id == SourceId::Claude,
             SourceFilter::Antigravity => id == SourceId::Antigravity,
+            SourceFilter::Hermes => id == SourceId::Hermes,
+            SourceFilter::Mimo => id == SourceId::Mimo,
         }
     }
 }
@@ -41,6 +45,8 @@ pub enum SourceId {
     Dsh,
     Claude,
     Antigravity,
+    Hermes,
+    Mimo,
 }
 
 impl SourceId {
@@ -51,6 +57,8 @@ impl SourceId {
             SourceId::Dsh => "dsh",
             SourceId::Claude => "claude",
             SourceId::Antigravity => "antigravity",
+            SourceId::Hermes => "hermes",
+            SourceId::Mimo => "mimo",
         }
     }
 
@@ -61,6 +69,8 @@ impl SourceId {
             SourceId::Dsh => "DSH",
             SourceId::Claude => "Claude",
             SourceId::Antigravity => "Antigravity",
+            SourceId::Hermes => "Hermes",
+            SourceId::Mimo => "MiMo",
         }
     }
 }
@@ -99,4 +109,12 @@ pub fn antigravity_roots() -> Vec<PathBuf> {
 
 pub fn codex_home() -> PathBuf {
     crate::codex::default_codex_home()
+}
+
+pub fn hermes_source_dbs(config_dir: &Path) -> Vec<PathBuf> {
+    crate::hermes::default_source_dbs(config_dir)
+}
+
+pub fn mimo_db_path() -> PathBuf {
+    crate::mimo::default_db_path()
 }

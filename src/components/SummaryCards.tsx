@@ -198,6 +198,7 @@ export function SummaryCards({
   const partialCacheWrite = capabilities.includes("cacheCreateTokens");
   const partialDecode = capabilities.includes("decodeSpeed");
   const agTiming = capabilities.includes("antigravityTiming");
+  const hermesSessionLevel = capabilities.includes("hermesSessionLevel");
   const partialNote = sourcePartialNote(source);
 
   const series = {
@@ -286,7 +287,10 @@ export function SummaryCards({
           label: "总速度",
           value: fmtSpeed(summary.tokensPerSec),
           unit: "tok/s",
-          hint: "输出 ÷ LLM 耗时",
+          hint:
+            hermesSessionLevel && source === "hermes"
+              ? "输出 ÷ LLM 耗时 · 仅统计实时落库会话"
+              : "输出 ÷ LLM 耗时",
           series: series.speed,
           mode: "pct",
           avg: true,

@@ -124,6 +124,8 @@ export default function App() {
   const [source, setSource] = useState<SourceFilter>(getInitialSource);
   // 隐藏到托盘时暂停刷新与索引；唤回时补一次
   const [visible, setVisible] = useState(true);
+  // 等待 ui-prefs.json 首帧回填完成再发首次查询（读本地小文件 <1ms），避免与 localStorage 不一致时触发双次全量查询
+  const [prefsReady, setPrefsReady] = useState(false);
   const [themeMode, setThemeModeState] = useState<ThemeMode>(getThemeMode);
   const [tab, setTab] = useState<Tab>(getInitialTab);
   const [navCollapsedPref, setNavCollapsedPref] = useState<boolean | undefined>(undefined);
@@ -149,8 +151,8 @@ export default function App() {
   );
   const debouncedRequest = useDebouncedValue(request, 120);
   const dashboard = useDashboardQuery(debouncedRequest, {
-    enabled: visible,
-    refetchInterval: visible ? refreshSec * 1000 : false,
+    enabled: visible && prefsReady,
+    refetchInterval: visible && prefsReady ? refreshSec * 1000 : false,
   });
   // 快照 = 请求描述 + 数据；切换范围时这里仍是上一个快照，直到新数据到达。
   const snapshot = dashboard.data;
@@ -275,7 +277,8 @@ export default function App() {
         }
         setOverviewLayout(normalizeOverviewLayout(prefs.overviewModules));
       })
-      .catch(() => undefined);
+      .catch(() => undefined)
+      .finally(() => setPrefsReady(true));
   }, [hydrateRange]);
 
   // 托盘隐藏/唤回：隐藏时停掉刷新与 DSH 索引，唤回立即补一次。

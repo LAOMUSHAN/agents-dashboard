@@ -13,7 +13,14 @@ const sourceListeners = new Set<() => void>();
 
 function readStoredSource(): SourceFilter {
   const v = localStorage.getItem(SOURCE_KEY);
-  return v === "all" || v === "zcode" || v === "codex" || v === "dsh" || v === "claude" || v === "antigravity"
+  return v === "all" ||
+    v === "zcode" ||
+    v === "codex" ||
+    v === "dsh" ||
+    v === "claude" ||
+    v === "antigravity" ||
+    v === "hermes" ||
+    v === "mimo"
     ? v
     : "all";
 }

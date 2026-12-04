@@ -101,6 +101,16 @@
   --src-codex-soft: rgba(19, 138, 109, 0.12);
   --src-codex-border: rgba(19, 138, 109, 0.36);
 
+  --src-hermes: #7c5ce0;
+  --src-hermes-text: #6242c4;
+  --src-hermes-soft: rgba(124, 92, 224, 0.12);
+  --src-hermes-border: rgba(124, 92, 224, 0.36);
+
+  --src-mimo: #c94484;
+  --src-mimo-text: #a8306a;
+  --src-mimo-soft: rgba(201, 68, 132, 0.12);
+  --src-mimo-border: rgba(201, 68, 132, 0.36);
+
   /* 旧名兼容别名（指向固定身份层） */
   --cds-dsh: var(--src-dsh);
   --cds-dsh-text: var(--src-dsh-text);
@@ -283,6 +293,28 @@
   --accent-glow: rgba(19, 138, 109, 0.24);
 }
 
+:root[data-source="hermes"] {
+  --accent-brand: #7c5ce0;
+  --accent-hover: #6747cc;
+  --accent-text: #6242c4;
+  --accent-light: #f4f1fe;
+  --accent-soft: rgba(124, 92, 224, 0.12);
+  --accent-border: rgba(124, 92, 224, 0.36);
+  --accent-contrast: #ffffff;
+  --accent-glow: rgba(124, 92, 224, 0.24);
+}
+
+:root[data-source="mimo"] {
+  --accent-brand: #c94484;
+  --accent-hover: #b13370;
+  --accent-text: #a8306a;
+  --accent-light: #fdf1f7;
+  --accent-soft: rgba(201, 68, 132, 0.12);
+  --accent-border: rgba(201, 68, 132, 0.36);
+  --accent-contrast: #ffffff;
+  --accent-glow: rgba(201, 68, 132, 0.24);
+}
+
 /* ==========================================================================
    深色模式：CDS 等距灰阶，表面逐级 +2 HEX
    ========================================================================== */
@@ -320,6 +352,16 @@
   --src-codex-text: #4ad6b0;
   --src-codex-soft: rgba(46, 194, 155, 0.17);
   --src-codex-border: rgba(46, 194, 155, 0.44);
+
+  --src-hermes: #a78bfa;
+  --src-hermes-text: #be9eff;
+  --src-hermes-soft: rgba(167, 139, 250, 0.17);
+  --src-hermes-border: rgba(167, 139, 250, 0.44);
+
+  --src-mimo: #ec6fa9;
+  --src-mimo-text: #f78cc0;
+  --src-mimo-soft: rgba(236, 111, 169, 0.17);
+  --src-mimo-border: rgba(236, 111, 169, 0.44);
 
   /* 深色默认「全部」= 柔和暖钛灰，与 zcode 高亮珍珠白清晰区分 */
   --accent-brand: #9e9b93;
@@ -434,6 +476,28 @@
   --accent-border: rgba(46, 194, 155, 0.44);
   --accent-contrast: #0b1a16;
   --accent-glow: rgba(46, 194, 155, 0.34);
+}
+
+.dark[data-source="hermes"] {
+  --accent-brand: #a78bfa;
+  --accent-hover: #b8a1fc;
+  --accent-text: #be9eff;
+  --accent-light: rgba(167, 139, 250, 0.16);
+  --accent-soft: rgba(167, 139, 250, 0.17);
+  --accent-border: rgba(167, 139, 250, 0.44);
+  --accent-contrast: #161026;
+  --accent-glow: rgba(167, 139, 250, 0.34);
+}
+
+.dark[data-source="mimo"] {
+  --accent-brand: #ec6fa9;
+  --accent-hover: #f486b9;
+  --accent-text: #f78cc0;
+  --accent-light: rgba(236, 111, 169, 0.16);
+  --accent-soft: rgba(236, 111, 169, 0.17);
+  --accent-border: rgba(236, 111, 169, 0.44);
+  --accent-contrast: #210d17;
+  --accent-glow: rgba(236, 111, 169, 0.34);
 }
 
 /* 高分屏发丝细线补偿 */

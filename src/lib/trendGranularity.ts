@@ -1,4 +1,4 @@
-import type { TrendGranularity } from "../../shared/types";
+import type { TrendGranularity, TrendPoint, TrendSeriesValue } from "../../shared/types";
 import type { ViewRequest } from "../data/requests";
 import { DAY_MS, startOfDay } from "./day";
 
@@ -287,4 +287,135 @@ export function describeAxisBucket(bucket: string): AxisBucketMeta {
     };
   }
   return { tick: bucket };
+}
+
+function dayBucketToCoarser(dayBucket: string, target: "week" | "month"): string | null {
+  const m = dayBucket.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return null;
+  if (target === "month") return `${m[1]}-${m[2]}`;
+  const d = new Date(+m[1], +m[2] - 1, +m[3]);
+  const offset = (d.getDay() + 6) % 7; // 周一 = 0 .. 周日 = 6
+  d.setDate(d.getDate() - offset);
+  return `W${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+}
+
+function weightedSpeed(outputTokens: number, durationMs: number): number | null {
+  return durationMs > 0 ? outputTokens / (durationMs / 1000) : null;
+}
+
+function mergeSeriesValue(acc: TrendSeriesValue, add: TrendSeriesValue): void {
+  acc.tokens += add.tokens;
+  acc.cost += add.cost;
+  const spOut = (acc.speedOutputTokens ?? 0) + (add.speedOutputTokens ?? 0);
+  const spDur = (acc.speedDurationMs ?? 0) + (add.speedDurationMs ?? 0);
+  const decOut = (acc.decodeOutputTokens ?? 0) + (add.decodeOutputTokens ?? 0);
+  const decDur = (acc.decodeDurationMs ?? 0) + (add.decodeDurationMs ?? 0);
+  acc.speedOutputTokens = spOut;
+  acc.speedDurationMs = spDur;
+  acc.decodeOutputTokens = decOut;
+  acc.decodeDurationMs = decDur;
+  acc.tokensPerSec = weightedSpeed(spOut, spDur);
+  acc.decodeTokensPerSec = weightedSpeed(decOut, decDur);
+}
+
+/**
+ * 将按日分桶的 Agent 趋势在前端直接归并成按周或按月，零后端查询、零延迟。
+ * 若输入不是日桶、为空或触及后端 500 桶截断上限，则返回 null 交给后端查询兜底。
+ */
+export function rollupTrendPoints(
+  daily: readonly TrendPoint[],
+  target: "week" | "month",
+): TrendPoint[] | null {
+  if (daily.length === 0 || daily.length >= 500) return null;
+  if (inferGranularity(daily[0].bucket) !== "day") return null;
+
+  const map = new Map<string, TrendPoint>();
+  for (const p of daily) {
+    const key = dayBucketToCoarser(p.bucket, target);
+    if (!key) return null;
+    let cur = map.get(key);
+    if (!cur) {
+      cur = {
+        bucket: key,
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheCreateTokens: 0,
+        tokensPerSec: null,
+        decodeTokensPerSec: null,
+        cost: 0,
+        bySource: {},
+        sources: {},
+        speedOutputTokens: 0,
+        speedDurationMs: 0,
+        decodeOutputTokens: 0,
+        decodeDurationMs: 0,
+      };
+      map.set(key, cur);
+    }
+    cur.inputTokens += p.inputTokens;
+    cur.outputTokens += p.outputTokens;
+    cur.cacheReadTokens += p.cacheReadTokens;
+    cur.cacheCreateTokens += p.cacheCreateTokens;
+    cur.cost += p.cost;
+
+    const spOut = (cur.speedOutputTokens ?? 0) + (p.speedOutputTokens ?? 0);
+    const spDur = (cur.speedDurationMs ?? 0) + (p.speedDurationMs ?? 0);
+    const decOut = (cur.decodeOutputTokens ?? 0) + (p.decodeOutputTokens ?? 0);
+    const decDur = (cur.decodeDurationMs ?? 0) + (p.decodeDurationMs ?? 0);
+    cur.speedOutputTokens = spOut;
+    cur.speedDurationMs = spDur;
+    cur.decodeOutputTokens = decOut;
+    cur.decodeDurationMs = decDur;
+    cur.tokensPerSec = weightedSpeed(spOut, spDur);
+    cur.decodeTokensPerSec = weightedSpeed(decOut, decDur);
+
+    if (p.bySource) {
+      for (const [s, v] of Object.entries(p.bySource)) {
+        if (v > 0) cur.bySource![s] = (cur.bySource![s] ?? 0) + v;
+      }
+    }
+    if (p.sources) {
+      for (const [s, v] of Object.entries(p.sources)) {
+        let sc = cur.sources![s];
+        if (!sc) {
+          sc = { tokens: 0, cost: 0, tokensPerSec: null, decodeTokensPerSec: null };
+          cur.sources![s] = sc;
+        }
+        mergeSeriesValue(sc, v);
+      }
+    }
+  }
+  return [...map.values()];
+}
+
+/**
+ * 将按日分桶的模型 / 供应商趋势在前端直接归并成按周或按月，零后端查询、零延迟。
+ */
+export function rollupTrendSeries(
+  daily: readonly { bucket: string; values: Record<string, TrendSeriesValue> }[],
+  target: "week" | "month",
+): Array<{ bucket: string; values: Record<string, TrendSeriesValue> }> | null {
+  if (daily.length === 0 || daily.length >= 500) return null;
+  if (inferGranularity(daily[0].bucket) !== "day") return null;
+
+  const map = new Map<string, { bucket: string; values: Record<string, TrendSeriesValue> }>();
+  for (const p of daily) {
+    const key = dayBucketToCoarser(p.bucket, target);
+    if (!key) return null;
+    let cur = map.get(key);
+    if (!cur) {
+      cur = { bucket: key, values: {} };
+      map.set(key, cur);
+    }
+    for (const [name, v] of Object.entries(p.values)) {
+      let sv = cur.values[name];
+      if (!sv) {
+        sv = { tokens: 0, cost: 0, tokensPerSec: null, decodeTokensPerSec: null };
+        cur.values[name] = sv;
+      }
+      mergeSeriesValue(sv, v);
+    }
+  }
+  return [...map.values()];
 }

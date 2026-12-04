@@ -267,13 +267,14 @@ function DurationBreakdownCard({ data }: { data: DurationCardData }) {
 }
 
 function groupStats(requests: RequestRow[]) {
+  const calls = requests.reduce((s, r) => s + Math.max(1, r.callCount ?? 1), 0);
   const input = requests.reduce((s, r) => s + r.inputTokens, 0);
   const output = requests.reduce((s, r) => s + r.outputTokens, 0);
   const cacheRead = requests.reduce((s, r) => s + r.cacheReadTokens, 0);
   const cacheCreate = requests.reduce((s, r) => s + r.cacheCreateTokens, 0);
   const costUsd = requests.reduce((s, r) => (isCnyCurrency(r.currency) ? s : s + r.cost), 0);
   const costCny = requests.reduce((s, r) => (isCnyCurrency(r.currency) ? s + r.cost * moneyRate() : s), 0);
-  const errors = requests.reduce((s, r) => s + (r.status === "error" ? 1 : 0), 0);
+  const errors = requests.reduce((s, r) => s + (r.status === "error" ? Math.max(1, r.callCount ?? 1) : 0), 0);
   const maxDuration = Math.max(...requests.map((r) => r.durationMs ?? 0), 1);
   const totalDuration = requests.reduce((s, r) => s + (r.durationMs ?? 0), 0);
 
@@ -284,8 +285,10 @@ function groupStats(requests: RequestRow[]) {
   let ttftSum = 0;
   let ttftCount = 0;
   for (const r of requests) {
-    outputAll += r.outputTokens;
-    if (r.durationMs != null) durationAll += r.durationMs;
+    if (r.durationMs != null && r.durationMs > 0) {
+      outputAll += r.outputTokens;
+      durationAll += r.durationMs;
+    }
     const decodeMs =
       r.durationMs != null && r.timeToFirstTokenMs != null ? r.durationMs - r.timeToFirstTokenMs : null;
     if (decodeMs != null && decodeMs > 0 && decodeMs >= r.outputTokens) {
@@ -299,6 +302,7 @@ function groupStats(requests: RequestRow[]) {
   }
 
   return {
+    calls,
     input,
     output,
     cacheRead,
@@ -569,7 +573,7 @@ export function RequestLog({ range, source }: { range: Range; source: SourceFilt
                           {g.title ?? "(无标题会话)"}
                         </span>
                         <span className="shrink-0 rounded-full bg-accent px-1.5 py-px text-[10px] text-muted-foreground tabular-nums">
-                          {fmtNumber(g.requests.length)}
+                          {fmtNumber(s.calls)}
                         </span>
                         {s.errors > 0 && (
                           <span className="inline-flex shrink-0 items-center gap-1 text-[10px] text-danger tabular-nums">
@@ -633,7 +637,7 @@ export function RequestLog({ range, source }: { range: Range; source: SourceFilt
                               totalMs: s.totalDuration,
                               ttftSumMs: s.ttftSum,
                               ttftCount: s.ttftCount,
-                              requests: g.requests.length,
+                              requests: s.calls,
                             }}
                           />
                         }
@@ -691,6 +695,14 @@ export function RequestLog({ range, source }: { range: Range; source: SourceFilt
                               <span className="shrink-0 font-mono text-[10px] text-muted-foreground/80 tabular-nums">
                                 #{String(i + 1).padStart(2, "0")}
                               </span>
+                              {(r.callCount ?? 1) > 1 && (
+                                <span
+                                  className="shrink-0 rounded-full bg-src-hermes-soft px-1.5 py-px font-mono text-[9.5px] text-src-hermes-text tabular-nums"
+                                  title={`该小时桶包含 ${fmtNumber(r.callCount ?? 1)} 次会话汇总调用`}
+                                >
+                                  ×{fmtNumber(r.callCount ?? 1)}
+                                </span>
+                              )}
                               {agentName && (
                                 <span
                                   className="min-w-0 truncate rounded bg-accent/60 px-1.5 py-px font-mono text-[10px] text-muted-foreground"

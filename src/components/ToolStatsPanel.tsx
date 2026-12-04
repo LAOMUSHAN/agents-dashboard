@@ -55,12 +55,19 @@ export function ToolStatsPanel({
                 </td>
                 <td className={TD_NUM}>{fmtNumber(t.calls)}</td>
                 <td className={cn(TD_NUM, "text-muted-foreground")}>
-                  {partialCancelled && (t.source === "dsh" || t.source === "codex") ? (
+                  {partialCancelled && (t.source === "dsh" || t.source === "codex" || t.source === "hermes" || t.source === "mimo") ? (
                     <Hint
                       className="w-[220px]"
                       content={
                         <HintText>
-                          {t.source === "codex" ? "Codex" : "DSH"} 日志不记录工具取消状态
+                          {t.source === "codex"
+                            ? "Codex"
+                            : t.source === "hermes"
+                              ? "Hermes"
+                              : t.source === "mimo"
+                                ? "MiMo"
+                                : "DSH"}{" "}
+                          日志不记录工具取消状态
                         </HintText>
                       }
                     >

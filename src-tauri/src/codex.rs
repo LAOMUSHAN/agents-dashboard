@@ -204,7 +204,10 @@ pub struct CodexIndexer {
     codex_home: PathBuf,
     db_path: PathBuf,
     last_check: Option<Instant>,
-    last_state_stamp: Option<(u64, i64)>,
+    last_state_stamp: Option<String>,
+    schema_ready: bool,
+    last_stats: Option<IndexStats>,
+    data_version: u64,
 }
 
 impl CodexIndexer {
@@ -214,7 +217,14 @@ impl CodexIndexer {
             db_path,
             last_check: None,
             last_state_stamp: None,
+            schema_ready: false,
+            last_stats: None,
+            data_version: 1,
         }
+    }
+
+    pub fn data_version(&self) -> u64 {
+        self.data_version
     }
 
     /// 供查询前调用：2 秒内已同步且非强制全量时直接返回当前统计；
@@ -239,13 +249,19 @@ impl CodexIndexer {
         if !full {
             if let Some(t) = self.last_check {
                 if t.elapsed() < Duration::from_secs(2) {
+                    if let Some(cached) = &self.last_stats {
+                        return Ok(cached.clone());
+                    }
                     return self.stats();
                 }
             }
         }
 
         let mut conn = open_index_db(&self.db_path)?;
-        ensure_tables(&conn)?;
+        if !self.schema_ready || full {
+            ensure_tables(&conn)?;
+            self.schema_ready = true;
+        }
 
         let current_ver: Option<String> = conn
             .query_row(
@@ -259,6 +275,17 @@ impl CodexIndexer {
         if full_rebuild {
             clear_tables(&conn)?;
             self.last_state_stamp = None;
+        } else if self.last_state_stamp.is_none() {
+            // 从持久化 meta 恢复上次 state_5.sqlite 指纹，冷启动无需无故重扫 state 库
+            self.last_state_stamp = conn
+                .query_row(
+                    "SELECT value FROM codex_meta WHERE key = 'state_stamp'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .ok()
+                .flatten();
         }
 
         let stored = load_stored_files(&conn)?;
@@ -280,13 +307,20 @@ impl CodexIndexer {
             })
             .collect();
 
-        let state_meta = load_state_metadata(&self.codex_home);
-        let state_changed = state_meta.state_stamp != self.last_state_stamp;
+        let cur_state_stamp = compute_state_stamp(&self.codex_home);
+        let state_changed = cur_state_stamp != self.last_state_stamp;
 
         if dirty.is_empty() && removed.is_empty() && !full_rebuild && !state_changed {
             self.last_check = Some(Instant::now());
-            return query_stats(&conn, true, 0, false);
+            if let Some(cached) = &self.last_stats {
+                return Ok(cached.clone());
+            }
+            let st = query_stats(&conn, true, 0, false)?;
+            self.last_stats = Some(st.clone());
+            return Ok(st);
         }
+
+        let state_meta = load_state_metadata(&self.codex_home);
 
         // LPT 调度：大文件排前面，避免 600MB 巨型文件落到最后一个线程形成长尾
         dirty.sort_by(|a, b| b.size.cmp(&a.size));
@@ -518,17 +552,37 @@ impl CodexIndexer {
                 [now.to_string()],
             )
             .map_err(db_err)?;
+            if let Some(ref st_stamp) = cur_state_stamp {
+                tx.execute(
+                    "INSERT INTO codex_meta(key, value) VALUES('state_stamp', ?1)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    [st_stamp.as_str()],
+                )
+                .map_err(db_err)?;
+            } else {
+                tx.execute("DELETE FROM codex_meta WHERE key = 'state_stamp'", [])
+                    .map_err(db_err)?;
+            }
 
             tx.commit()
                 .map_err(|e| AppError::Unavailable(format!("提交 Codex 索引事务失败: {e}")))?;
         }
 
         self.last_check = Some(Instant::now());
-        self.last_state_stamp = state_meta.state_stamp;
-        query_stats(&conn, true, parsed_count, full_rebuild)
+        self.last_state_stamp = cur_state_stamp;
+        self.data_version += 1;
+        let st = query_stats(&conn, true, parsed_count, full_rebuild)?;
+        let mut cached = st.clone();
+        cached.parsed_files = 0;
+        cached.full_rebuild = false;
+        self.last_stats = Some(cached);
+        Ok(st)
     }
 
     pub fn stats(&self) -> Result<IndexStats, AppError> {
+        if let Some(cached) = &self.last_stats {
+            return Ok(cached.clone());
+        }
         let has_data_root = self.codex_home.join("sessions").exists()
             || self.codex_home.join("archived_sessions").exists();
         if !has_data_root {
@@ -754,6 +808,32 @@ fn walk_rollouts(dir: &Path, seen: &mut HashSet<String>, out: &mut Vec<RolloutFi
 fn canonical_key(path: &Path) -> String {
     let p = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     p.to_string_lossy().replace('\\', "/")
+}
+
+/// 仅用文件元数据计算 state_5.sqlite (+ wal) 的指纹，避免无变更时打开 SQLite。
+fn compute_state_stamp(codex_home: &Path) -> Option<String> {
+    let state_path = codex_home.join("state_5.sqlite");
+    let m = fs::metadata(&state_path).ok()?;
+    let mtime = m
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let wal_path = PathBuf::from(format!("{}-wal", state_path.display()));
+    let (wlen, wmtime) = fs::metadata(&wal_path)
+        .ok()
+        .map(|wm| {
+            let mt = wm
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            (wm.len(), mt)
+        })
+        .unwrap_or((0, 0));
+    Some(format!("{}:{mtime}|{wlen}:{wmtime}", m.len()))
 }
 
 /// 只读加载 `state_5.sqlite` 以及 `backups_state/provider-sync` 最早快照，

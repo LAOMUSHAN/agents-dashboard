@@ -125,6 +125,16 @@
   --color-src-codex-soft: var(--src-codex-soft);
   --color-src-codex-border: var(--src-codex-border);
 
+  --color-src-hermes: var(--src-hermes);
+  --color-src-hermes-text: var(--src-hermes-text);
+  --color-src-hermes-soft: var(--src-hermes-soft);
+  --color-src-hermes-border: var(--src-hermes-border);
+
+  --color-src-mimo: var(--src-mimo);
+  --color-src-mimo-text: var(--src-mimo-text);
+  --color-src-mimo-soft: var(--src-mimo-soft);
+  --color-src-mimo-border: var(--src-mimo-border);
+
   /* 兼容旧工具类名 */
   --color-dsh: var(--src-dsh);
   --color-dsh-text: var(--src-dsh-text);
@@ -184,6 +194,8 @@
     from 210deg,
     var(--src-claude),
     var(--src-antigravity),
+    var(--src-mimo),
+    var(--src-hermes),
     var(--src-dsh),
     var(--src-codex),
     var(--src-zcode),

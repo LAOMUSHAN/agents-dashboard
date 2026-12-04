@@ -61,6 +61,10 @@ pub struct ZcodeHistoryIndexer {
     min_interval: Duration,
     last_run: Option<Instant>,
     last_error: Option<String>,
+    schema_ready: bool,
+    last_stamp: Option<String>,
+    last_stats: Option<IndexStats>,
+    data_version: u64,
 }
 
 /// 一条历史用量行（列契约见 unified.rs 的 MODEL_COLUMNS）。
@@ -95,7 +99,15 @@ impl ZcodeHistoryIndexer {
             min_interval: Duration::from_secs(2),
             last_run: None,
             last_error: None,
+            schema_ready: false,
+            last_stamp: None,
+            last_stats: None,
+            data_version: 1,
         }
+    }
+
+    pub fn data_version(&self) -> u64 {
+        self.data_version
     }
 
     /// 只在调用时工作：按 rowid 分批读 ZCode 库，写入索引库。没有后台线程。
@@ -104,84 +116,157 @@ impl ZcodeHistoryIndexer {
         if !full {
             if let Some(t) = self.last_run {
                 if t.elapsed() < self.min_interval {
+                    if let Some(cached) = &self.last_stats {
+                        return Ok(cached.clone());
+                    }
                     return self.stats();
                 }
             }
         }
-        let mut conn = self.open()?;
-        self.init_schema(&mut conn, full)?;
-        self.last_run = Some(Instant::now());
         if !self.zcode_path.exists() {
+            let mut conn = self.open()?;
+            self.init_schema(&mut conn, full)?;
+            self.last_run = Some(Instant::now());
             let mut stats = self.stats_with(&conn)?;
             stats.available = false;
+            self.last_stats = Some(stats.clone());
+            self.last_stamp = None;
             return Ok(stats);
         }
 
-        // 实时 model_usage 的起点：只索引早于它的部分，避免与实时行重复。
-        let live_start = self.live_usage_start()?.unwrap_or(i64::MAX);
-        let msg_wm: i64 = self.meta_i64(&conn, "msg_rowid")?;
-        let tool_wm: i64 = self.meta_i64(&conn, "tool_rowid")?;
+        // 文件未变化且历史批次已收口时直接走内存快路径，零 SQLite 打开
+        let stamp = zcode_file_stamp(&self.zcode_path);
+        if !full {
+            if let Some(cached) = &self.last_stats {
+                if cached.complete && self.last_stamp.as_deref() == Some(stamp.as_str()) {
+                    self.last_run = Some(Instant::now());
+                    return Ok(cached.clone());
+                }
+            }
+        }
+
+        let mut conn = self.open()?;
+        self.init_schema(&mut conn, full)?;
+        self.last_run = Some(Instant::now());
+
+        let orig_msg_wm: i64 = self.meta_i64(&conn, "msg_rowid")?;
+        let orig_tool_wm: i64 = self.meta_i64(&conn, "tool_rowid")?;
+        let orig_msg_done: bool = self.meta_i64(&conn, "msg_done")? != 0;
+        let orig_tool_done: bool = self.meta_i64(&conn, "tool_done")? != 0;
 
         let zcode = open_zcode_ro(&self.zcode_path)?;
-        // 每轮都从水位往后取一批：rowid 主键让空批次几乎零成本，源库追加的新行
-        // （rowid 更大）下一轮会被自然接住，不需要永久的 done 标记。
-        let (rows, new_msg_wm, msg_settled) =
-            read_message_batch(&zcode, msg_wm, live_start, BATCH_ROWS)?;
-        let (tools, new_tool_wm, tool_settled) =
-            read_tool_batch(&zcode, tool_wm, live_start, PART_WINDOW_ROWS)?;
+        // 实时 model_usage 的起点：只索引早于它的部分，避免与实时行重复。
+        let live_start: i64 = zcode
+            .query_row("SELECT MIN(started_at) FROM model_usage", [], |r| {
+                r.get::<_, Option<i64>>(0)
+            })
+            .optional()?
+            .flatten()
+            .unwrap_or(i64::MAX);
 
-        let tx = conn.transaction()?;
-        {
-            let mut stmt = tx.prepare(
-                "INSERT OR REPLACE INTO zcode_history_model_usage
-                 (id,session_id,model_id,provider_id,agent,status,started_at,duration_ms,
-                  time_to_first_token_ms,input_tokens,output_tokens,reasoning_tokens,
-                  cache_read_input_tokens,cache_creation_input_tokens,
-                  retry_count,cancelled_by_user,context_exceeded,
-                  error_type,error_code,error_message)
-                 VALUES(?1,?2,?3,?4,?5,'completed',?6,?7,NULL,?8,?9,?10,?11,?12,0,0,0,NULL,NULL,NULL)",
-            )?;
-            for r in &rows {
-                stmt.execute(params![
-                    r.id, r.session_id, r.model_id, r.provider_id, r.agent, r.started_at,
-                    r.duration_ms, r.input, r.output, r.reasoning, r.cache_read, r.cache_write
-                ])?;
+        let max_msg_rowid: i64 = zcode
+            .query_row("SELECT COALESCE(MAX(rowid), 0) FROM message", [], |r| r.get(0))
+            .unwrap_or(0);
+        let max_part_rowid: i64 = zcode
+            .query_row("SELECT COALESCE(MAX(rowid), 0) FROM part", [], |r| r.get(0))
+            .unwrap_or(0);
+
+        // 修复旧版水位无限递增的历史漂移：水位不应超过当前最大 rowid
+        let msg_wm = if orig_msg_done && orig_msg_wm > max_msg_rowid {
+            max_msg_rowid
+        } else {
+            orig_msg_wm
+        };
+        let tool_wm = if orig_tool_done && orig_tool_wm > max_part_rowid {
+            max_part_rowid
+        } else {
+            orig_tool_wm
+        };
+
+        let (rows, new_msg_wm, msg_settled) = if msg_wm >= max_msg_rowid && orig_msg_done {
+            (Vec::new(), msg_wm, true)
+        } else {
+            read_message_batch(&zcode, msg_wm, live_start, BATCH_ROWS, max_msg_rowid)?
+        };
+        let (tools, new_tool_wm, tool_settled) = if tool_wm >= max_part_rowid && orig_tool_done {
+            (Vec::new(), tool_wm, true)
+        } else {
+            read_tool_batch(&zcode, tool_wm, live_start, PART_WINDOW_ROWS, max_part_rowid)?
+        };
+
+        let meta_changed = new_msg_wm != orig_msg_wm
+            || new_tool_wm != orig_tool_wm
+            || msg_settled != orig_msg_done
+            || tool_settled != orig_tool_done;
+        let rows_changed = !rows.is_empty() || !tools.is_empty() || full;
+
+        if rows_changed || meta_changed {
+            let tx = conn.transaction()?;
+            if !rows.is_empty() {
+                let mut stmt = tx.prepare(
+                    "INSERT OR REPLACE INTO zcode_history_model_usage
+                     (id,session_id,model_id,provider_id,agent,status,started_at,duration_ms,
+                      time_to_first_token_ms,input_tokens,output_tokens,reasoning_tokens,
+                      cache_read_input_tokens,cache_creation_input_tokens,
+                      retry_count,cancelled_by_user,context_exceeded,
+                      error_type,error_code,error_message)
+                     VALUES(?1,?2,?3,?4,?5,'completed',?6,?7,NULL,?8,?9,?10,?11,?12,0,0,0,NULL,NULL,NULL)",
+                )?;
+                for r in &rows {
+                    stmt.execute(params![
+                        r.id, r.session_id, r.model_id, r.provider_id, r.agent, r.started_at,
+                        r.duration_ms, r.input, r.output, r.reasoning, r.cache_read, r.cache_write
+                    ])?;
+                }
+            }
+            if !tools.is_empty() {
+                let mut stmt = tx.prepare(
+                    "INSERT OR REPLACE INTO zcode_history_tool_usage
+                     (id,tool_name,status,started_at,duration_ms)
+                     VALUES(?1,?2,?3,?4,?5)",
+                )?;
+                for t in &tools {
+                    stmt.execute(params![
+                        t.id, t.tool_name, t.status, t.started_at, t.duration_ms
+                    ])?;
+                }
+            }
+            for (k, v) in [
+                ("msg_rowid", new_msg_wm),
+                ("tool_rowid", new_tool_wm),
+                ("msg_done", i64::from(msg_settled)),
+                ("tool_done", i64::from(tool_settled)),
+                ("last_indexed_at", now_ms()),
+            ] {
+                tx.execute(
+                    "INSERT INTO zcode_history_meta(key,value) VALUES(?1,?2)
+                     ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    params![k, v.to_string()],
+                )?;
+            }
+            tx.commit()?;
+            if rows_changed {
+                self.data_version += 1;
             }
         }
-        {
-            let mut stmt = tx.prepare(
-                "INSERT OR REPLACE INTO zcode_history_tool_usage
-                 (id,tool_name,status,started_at,duration_ms)
-                 VALUES(?1,?2,?3,?4,?5)",
-            )?;
-            for t in &tools {
-                stmt.execute(params![
-                    t.id, t.tool_name, t.status, t.started_at, t.duration_ms
-                ])?;
-            }
-        }
-        for (k, v) in [
-            ("msg_rowid", new_msg_wm),
-            ("tool_rowid", new_tool_wm),
-            // complete = 本轮两个批次都没取满（暂时到末尾）；下一轮仍会继续扫新行。
-            ("msg_done", i64::from(msg_settled)),
-            ("tool_done", i64::from(tool_settled)),
-            ("last_indexed_at", now_ms()),
-        ] {
-            tx.execute(
-                "INSERT INTO zcode_history_meta(key,value) VALUES(?1,?2)
-                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                params![k, v.to_string()],
-            )?;
-        }
-        tx.commit()?;
         self.last_error = None;
-        self.stats_with(&conn)
+        self.last_stamp = Some(stamp);
+        if !rows_changed && !meta_changed {
+            if let Some(cached) = &self.last_stats {
+                return Ok(cached.clone());
+            }
+        }
+        let stats = self.stats_with(&conn)?;
+        self.last_stats = Some(stats.clone());
+        Ok(stats)
     }
 
     pub fn stats(&self) -> Result<IndexStats, AppError> {
-        let mut conn = self.open()?;
-        self.init_schema(&mut conn, false)?;
+        if let Some(cached) = &self.last_stats {
+            return Ok(cached.clone());
+        }
+        let conn = self.open()?;
+        ensure_tables(&conn)?;
         let mut stats = self.stats_with(&conn)?;
         if !self.zcode_path.exists() {
             stats.available = false;
@@ -255,7 +340,10 @@ impl ZcodeHistoryIndexer {
         Ok(conn)
     }
 
-    fn init_schema(&self, conn: &mut Connection, full: bool) -> Result<(), AppError> {
+    fn init_schema(&mut self, conn: &mut Connection, full: bool) -> Result<(), AppError> {
+        if self.schema_ready && !full {
+            return Ok(());
+        }
         ensure_meta(conn)?;
         ensure_tables(conn)?; // 必须先建表，下面的 DELETE / DROP 才能执行
         let version: Option<String> = conn
@@ -271,26 +359,33 @@ impl ZcodeHistoryIndexer {
                  DELETE FROM zcode_history_meta WHERE key IN
                    ('msg_rowid','tool_rowid','msg_done','tool_done','last_indexed_at');",
             )?;
+            conn.execute(
+                "INSERT INTO zcode_history_meta(key,value) VALUES('schema_version',?1)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![SCHEMA_VERSION],
+            )?;
         }
-        conn.execute(
-            "INSERT INTO zcode_history_meta(key,value) VALUES('schema_version',?1)
-             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            params![SCHEMA_VERSION],
-        )?;
+        self.schema_ready = true;
         Ok(())
     }
+}
 
-    /// ZCode 实时表最早的 started_at；历史索引只补它之前的部分。
-    fn live_usage_start(&self) -> Result<Option<i64>, AppError> {
-        let conn = open_zcode_ro(&self.zcode_path)?;
-        let min = conn
-            .query_row("SELECT MIN(started_at) FROM model_usage", [], |r| {
-                r.get::<_, Option<i64>>(0)
-            })
-            .optional()?
-            .flatten();
-        Ok(min)
+fn zcode_file_stamp(path: &Path) -> String {
+    let mut parts = Vec::new();
+    for p in [path.to_path_buf(), PathBuf::from(format!("{}-wal", path.display()))] {
+        if let Ok(m) = fs::metadata(&p) {
+            let mt = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            parts.push(format!("{}:{mt}", m.len()));
+        } else {
+            parts.push("0:0".to_string());
+        }
     }
+    parts.join("|")
 }
 
 /// 按 rowid 分批读 message 的 assistant 用量行。
@@ -301,8 +396,9 @@ fn read_message_batch(
     after_rowid: i64,
     before: i64,
     limit: i64,
+    max_rowid: i64,
 ) -> Result<(Vec<ModelRow>, i64, bool), AppError> {
-    let window_end = after_rowid.saturating_add(limit);
+    let window_end = after_rowid.saturating_add(limit).min(max_rowid);
     let mut stmt = conn
         .prepare(
             "SELECT rowid, id, session_id, time_created,
@@ -365,8 +461,9 @@ fn read_tool_batch(
     after_rowid: i64,
     before: i64,
     limit: i64,
+    max_rowid: i64,
 ) -> Result<(Vec<ToolRow>, i64, bool), AppError> {
-    let window_end = after_rowid.saturating_add(limit);
+    let window_end = after_rowid.saturating_add(limit).min(max_rowid);
     let mut stmt = conn
         .prepare(
             "SELECT rowid, id, time_created,

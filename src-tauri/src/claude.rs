@@ -165,6 +165,9 @@ pub struct ClaudeIndexer {
     min_interval: Duration,
     last_run: Option<Instant>,
     last_error: Option<String>,
+    schema_ready: bool,
+    last_stats: Option<IndexStats>,
+    data_version: u64,
 }
 
 impl ClaudeIndexer {
@@ -176,7 +179,14 @@ impl ClaudeIndexer {
             min_interval: Duration::from_secs(2),
             last_run: None,
             last_error: None,
+            schema_ready: false,
+            last_stats: None,
+            data_version: 1,
         }
+    }
+
+    pub fn data_version(&self) -> u64 {
+        self.data_version
     }
 
     #[allow(dead_code)]
@@ -189,6 +199,9 @@ impl ClaudeIndexer {
         if !full {
             if let Some(t) = self.last_run {
                 if t.elapsed() < self.min_interval {
+                    if let Some(cached) = &self.last_stats {
+                        return Ok(cached.clone());
+                    }
                     return self.stats();
                 }
             }
@@ -199,6 +212,7 @@ impl ClaudeIndexer {
         if !self.root.exists() {
             let mut stats = self.stats_with(&conn)?;
             stats.available = false;
+            self.last_stats = Some(stats.clone());
             return Ok(stats);
         }
 
@@ -238,6 +252,7 @@ impl ClaudeIndexer {
             .filter(|(k, _)| !present.contains(k))
             .map(|(k, v)| (k, v.session_id))
             .collect();
+        let had_gone = !gone.is_empty();
         for (path, session_id) in gone {
             if let Some(sid) = session_id {
                 delete_session_rows(&conn, &sid)?;
@@ -245,21 +260,42 @@ impl ClaudeIndexer {
             conn.execute("DELETE FROM claude_files WHERE path=?1", params![path])?;
         }
 
-        conn.execute(
-            "INSERT INTO claude_meta(key,value) VALUES('last_indexed_at',?1)
-             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            params![now_ms().to_string()],
-        )?;
+        let mutated = parsed_files > 0 || had_gone || effective_full;
+        if mutated {
+            conn.execute(
+                "INSERT INTO claude_meta(key,value) VALUES('last_indexed_at',?1)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![now_ms().to_string()],
+            )?;
+            self.data_version += 1;
+        }
         self.last_error = if errors.is_empty() { None } else { Some(errors.join("；")) };
+        if !mutated && errors.is_empty() {
+            if let Some(cached) = &self.last_stats {
+                let mut s = cached.clone();
+                s.parsed_files = 0;
+                s.full_rebuild = false;
+                s.last_error = None;
+                return Ok(s);
+            }
+        }
         let mut stats = self.stats_with(&conn)?;
         stats.parsed_files = parsed_files;
         stats.full_rebuild = effective_full;
+        let mut cached = stats.clone();
+        cached.parsed_files = 0;
+        cached.full_rebuild = false;
+        self.last_stats = Some(cached);
         Ok(stats)
     }
 
     pub fn stats(&self) -> Result<IndexStats, AppError> {
-        let mut conn = self.open()?;
-        self.init_schema(&mut conn)?;
+        if let Some(cached) = &self.last_stats {
+            return Ok(cached.clone());
+        }
+        let conn = self.open()?;
+        ensure_meta(&conn)?;
+        ensure_tables(&conn)?;
         let mut stats = self.stats_with(&conn)?;
         if !self.root.exists() {
             stats.available = false;
@@ -305,7 +341,10 @@ impl ClaudeIndexer {
         Ok(conn)
     }
 
-    fn init_schema(&self, conn: &mut Connection) -> Result<(), AppError> {
+    fn init_schema(&mut self, conn: &mut Connection) -> Result<(), AppError> {
+        if self.schema_ready {
+            return Ok(());
+        }
         ensure_meta(conn)?;
         let version: Option<String> = conn
             .query_row("SELECT value FROM claude_meta WHERE key='schema_version'", [], |r| r.get(0))
@@ -318,13 +357,16 @@ impl ClaudeIndexer {
                  DROP TABLE IF EXISTS claude_tool_usage;
                  DROP TABLE IF EXISTS claude_api_request;",
             )?;
+            ensure_tables(conn)?;
+            conn.execute(
+                "INSERT INTO claude_meta(key,value) VALUES('schema_version',?1)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![SCHEMA_VERSION],
+            )?;
+        } else {
+            ensure_tables(conn)?;
         }
-        ensure_tables(conn)?;
-        conn.execute(
-            "INSERT INTO claude_meta(key,value) VALUES('schema_version',?1)
-             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            params![SCHEMA_VERSION],
-        )?;
+        self.schema_ready = true;
         Ok(())
     }
 
@@ -1098,6 +1140,7 @@ pub fn ensure_tables(conn: &Connection) -> Result<(), AppError> {
          );
          CREATE INDEX IF NOT EXISTS idx_claude_tool_session ON claude_tool_usage(session_id);
          CREATE INDEX IF NOT EXISTS idx_claude_tool_call ON claude_tool_usage(tool_call_id);
+         CREATE INDEX IF NOT EXISTS idx_claude_tool_started ON claude_tool_usage(started_at);
          CREATE TABLE IF NOT EXISTS claude_api_request (
             id TEXT PRIMARY KEY,
             session_id TEXT NOT NULL,

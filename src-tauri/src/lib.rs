@@ -1,9 +1,12 @@
+mod analytics;
 mod antigravity;
 mod claude;
 mod codex;
 mod db;
 mod dsh;
 mod error;
+mod hermes;
+mod mimo;
 mod pricing;
 mod providers;
 mod queries;
@@ -12,6 +15,7 @@ mod types;
 mod unified;
 mod window_state;
 mod zcode_history;
+mod zcode_live;
 
 use error::AppError;
 use serde::Serialize;
@@ -38,8 +42,16 @@ pub struct Inner {
     antigravity: Mutex<antigravity::AntigravityIndexer>,
     /// Codex 索引器；和 DSH 共用同一个可重建的索引库
     codex: Mutex<codex::CodexIndexer>,
+    /// Hermes 索引器（含本机实时库与静态历史归档）；共用同一个可重建的索引库
+    hermes: Mutex<hermes::HermesIndexer>,
+    /// MiMo 索引器（MiMo Code CLI / Xiaomi MiMo 桌面端）；共用同一个可重建的索引库
+    mimo: Mutex<mimo::MimoIndexer>,
     /// ZCode 早期用量索引器；读同一个 zcode 库，共用同一个可重建的索引库
     zcode_history: Mutex<zcode_history::ZcodeHistoryIndexer>,
+    /// ZCode 实时库增量镜像器；将 zc.session/model_usage/tool_usage 同步至紧凑索引库
+    zcode_live: Mutex<zcode_live::ZcodeLiveIndexer>,
+    /// 按源分区的常驻内存分析引擎；只在源数据版本号变化时局部重载对应分区
+    analytics: Mutex<analytics::AnalyticsEngine>,
     /// 主窗口是否可见；隐藏到托盘时即使前端还有漏网的刷新，也不做索引扫描/写入
     visible: AtomicBool,
     pricing_path: PathBuf,
@@ -67,6 +79,8 @@ impl AppState {
         self.ensure_claude(false);
         self.ensure_antigravity(false);
         self.ensure_codex(false);
+        self.ensure_hermes(false);
+        self.ensure_mimo(false);
         self.ensure_zcode_history(false);
         self.query_conn(SourceFilter::All).map_err(|e| e.to_string())
     }
@@ -133,21 +147,152 @@ impl Inner {
         }
     }
 
+    /// Hermes 索引器：同样只在查询时工作，隐藏到托盘时不读盘。
+    fn ensure_hermes(&self, full: bool) -> hermes::IndexStats {
+        let mut indexer = self.hermes.lock().expect("hermes index mutex poisoned");
+        if !self.visible.load(Ordering::Relaxed) {
+            return indexer
+                .stats()
+                .unwrap_or_else(|e| hermes::IndexStats::error(e.to_string()));
+        }
+        match indexer.ensure_fresh(full) {
+            Ok(stats) => stats,
+            Err(e) => hermes::IndexStats::error(e.to_string()),
+        }
+    }
+
+    /// MiMo 索引器：同样只在查询时工作，隐藏到托盘时不读盘。
+    fn ensure_mimo(&self, full: bool) -> mimo::IndexStats {
+        let mut indexer = self.mimo.lock().expect("mimo index mutex poisoned");
+        if !self.visible.load(Ordering::Relaxed) {
+            return indexer
+                .stats()
+                .unwrap_or_else(|e| mimo::IndexStats::error(e.to_string()));
+        }
+        match indexer.ensure_fresh(full) {
+            Ok(stats) => stats,
+            Err(e) => mimo::IndexStats::error(e.to_string()),
+        }
+    }
+
     /// ZCode 早期用量索引器：同样只在查询时工作，隐藏到托盘时不读源库。
-    fn ensure_zcode_history(&self, full: bool) -> zcode_history::IndexStats {
+    fn ensure_zcode_history(&self, full: bool) -> (zcode_history::IndexStats, u64) {
         let mut indexer = self
             .zcode_history
             .lock()
             .expect("zcode history index mutex poisoned");
         if !self.visible.load(Ordering::Relaxed) {
-            return indexer
+            let st = indexer
                 .stats()
                 .unwrap_or_else(|e| zcode_history::IndexStats::error(e.to_string()));
+            return (st, indexer.data_version());
         }
-        match indexer.ensure_fresh(full) {
+        let st = match indexer.ensure_fresh(full) {
             Ok(stats) => stats,
             Err(e) => zcode_history::IndexStats::error(e.to_string()),
+        };
+        (st, indexer.data_version())
+    }
+
+    /// ZCode 实时库增量镜像器：源库未变化时零打开；冷启动避免扫 5GB 主库。
+    fn ensure_zcode_live(&self, full: bool) -> (bool, u64) {
+        let mut indexer = self
+            .zcode_live
+            .lock()
+            .expect("zcode live index mutex poisoned");
+        if !self.visible.load(Ordering::Relaxed) {
+            return (indexer.available(), indexer.data_version());
         }
+        let avail = indexer.ensure_fresh(full).unwrap_or_else(|_| indexer.available());
+        (avail, indexer.data_version())
+    }
+
+    /// 并行执行全部 8 个索引器的增量检查，返回各分区最新版本号与源状态。
+    fn sync_all_sources(&self, full: bool) -> ([u64; analytics::PART_COUNT], Vec<SourceStatus>) {
+        let (
+            (zc_avail, zc_ver),
+            (_zh_stats, zh_ver),
+            (dsh_stats, dsh_ver),
+            (claude_stats, claude_ver),
+            (ag_stats, ag_ver),
+            (codex_stats, codex_ver),
+            (hermes_stats, hermes_ver),
+            (mimo_stats, mimo_ver),
+        ) = std::thread::scope(|s| {
+            let h_zl = s.spawn(|| self.ensure_zcode_live(full));
+            let h_zh = s.spawn(|| self.ensure_zcode_history(full));
+            let h_dsh = s.spawn(|| {
+                let st = self.ensure_dsh(full);
+                let v = self.dsh.lock().map(|g| g.data_version()).unwrap_or(1);
+                (st, v)
+            });
+            let h_cc = s.spawn(|| {
+                let st = self.ensure_claude(full);
+                let v = self.claude.lock().map(|g| g.data_version()).unwrap_or(1);
+                (st, v)
+            });
+            let h_ag = s.spawn(|| {
+                let st = self.ensure_antigravity(full);
+                let v = self.antigravity.lock().map(|g| g.data_version()).unwrap_or(1);
+                (st, v)
+            });
+            let h_cx = s.spawn(|| {
+                let st = self.ensure_codex(full);
+                let v = self.codex.lock().map(|g| g.data_version()).unwrap_or(1);
+                (st, v)
+            });
+            let h_hm = s.spawn(|| {
+                let st = self.ensure_hermes(full);
+                let v = self.hermes.lock().map(|g| g.data_version()).unwrap_or(1);
+                (st, v)
+            });
+            let h_mm = s.spawn(|| {
+                let st = self.ensure_mimo(full);
+                let v = self.mimo.lock().map(|g| g.data_version()).unwrap_or(1);
+                (st, v)
+            });
+            (
+                h_zl.join().unwrap_or((self.zcode_path.exists(), 1)),
+                h_zh.join()
+                    .unwrap_or_else(|_| (zcode_history::IndexStats::error("thread panic".into()), 1)),
+                h_dsh
+                    .join()
+                    .unwrap_or_else(|_| (dsh::IndexStats::error("thread panic".into()), 1)),
+                h_cc.join()
+                    .unwrap_or_else(|_| (claude::IndexStats::error("thread panic".into()), 1)),
+                h_ag.join()
+                    .unwrap_or_else(|_| (antigravity::IndexStats::error("thread panic".into()), 1)),
+                h_cx.join()
+                    .unwrap_or_else(|_| (codex::IndexStats::error("thread panic".into()), 1)),
+                h_hm.join()
+                    .unwrap_or_else(|_| (hermes::IndexStats::error("thread panic".into()), 1)),
+                h_mm.join()
+                    .unwrap_or_else(|_| (mimo::IndexStats::error("thread panic".into()), 1)),
+            )
+        });
+
+        let mut versions = [1u64; analytics::PART_COUNT];
+        versions[analytics::PartId::ZcodeLive as usize] = zc_ver;
+        versions[analytics::PartId::ZcodeHistory as usize] = zh_ver;
+        versions[analytics::PartId::Codex as usize] = codex_ver;
+        versions[analytics::PartId::Dsh as usize] = dsh_ver;
+        versions[analytics::PartId::Claude as usize] = claude_ver;
+        versions[analytics::PartId::Antigravity as usize] = ag_ver;
+        versions[analytics::PartId::Hermes as usize] = hermes_ver;
+        versions[analytics::PartId::Mimo as usize] = mimo_ver;
+
+        let mut statuses = self.source_statuses(
+            &codex_stats,
+            &dsh_stats,
+            &claude_stats,
+            &ag_stats,
+            &hermes_stats,
+            &mimo_stats,
+        );
+        if let Some(first) = statuses.first_mut() {
+            first.available = zc_avail;
+        }
+        (versions, statuses)
     }
 
     fn query_conn(&self, filter: SourceFilter) -> Result<rusqlite::Connection, AppError> {
@@ -160,6 +305,8 @@ impl Inner {
         dsh_stats: &dsh::IndexStats,
         claude_stats: &claude::IndexStats,
         ag_stats: &antigravity::IndexStats,
+        hermes_stats: &hermes::IndexStats,
+        mimo_stats: &mimo::IndexStats,
     ) -> Vec<SourceStatus> {
         vec![
             SourceStatus {
@@ -197,10 +344,24 @@ impl Inner {
                 indexed_at: ag_stats.indexed_at,
                 error: ag_stats.last_error.clone(),
             },
+            SourceStatus {
+                id: sources::SourceId::Hermes.as_str(),
+                label: sources::SourceId::Hermes.label(),
+                available: hermes_stats.available,
+                indexed_at: hermes_stats.indexed_at,
+                error: hermes_stats.last_error.clone(),
+            },
+            SourceStatus {
+                id: sources::SourceId::Mimo.as_str(),
+                label: sources::SourceId::Mimo.label(),
+                available: mimo_stats.available,
+                indexed_at: mimo_stats.indexed_at,
+                error: mimo_stats.last_error.clone(),
+            },
         ]
     }
 
-    /// 供应商展示名：五个源的 provider id 都加 source 前缀，
+    /// 供应商展示名：七个源的 provider id 都加 source 前缀，
     /// 避免同一个中转在聚合视图里被误合并。
     fn provider_names(&self) -> HashMap<String, String> {
         let mut names = HashMap::new();
@@ -219,11 +380,22 @@ impl Inner {
         names.insert("ag:google-evergreen".to_string(), "Google Evergreen".to_string());
         names.insert("ag:internal".to_string(), "Antigravity Internal".to_string());
         names.insert("ag:antigravity".to_string(), "Antigravity".to_string());
+        names.insert("hm:xiaomi".to_string(), "Xiaomi MiMo".to_string());
+        names.insert("hm:xiaomi-coding".to_string(), "Xiaomi Coding".to_string());
+        names.insert("hm:deepseek".to_string(), "DeepSeek".to_string());
+        names.insert("hm:zai".to_string(), "Z.AI".to_string());
+        names.insert("hm:commandcode".to_string(), "CommandCode".to_string());
+        names.insert("hm:custom".to_string(), "Custom Relay".to_string());
+        names.insert("hm:moa".to_string(), "MoA".to_string());
+        names.insert("hm:unknown".to_string(), "Hermes (未记录)".to_string());
+        names.insert("mm:xiaomi".to_string(), "Xiaomi MiMo".to_string());
+        names.insert("mm:mimo".to_string(), "Xiaomi MiMo".to_string());
+        names.insert("mm:dsprobe".to_string(), "DeepSeek Probe".to_string());
         names
     }
 
     /// 一次查询返回仪表盘需要的全部数据；同步实现，由命令层放到阻塞线程池执行。
-    /// 14 条查询各自独立只读连接并行跑；连接由统一查询层创建（视图已按 source 过滤）。
+    /// 先并行做 8 个源的轻量增量检查，再仅对版本号发生变化的分区重载内存，最后单遍聚合产出全部面板。
     /// `rate_window_sec` 是实时速度的采样窗口（秒），缺省时该字段为 None。
     fn query_dashboard(
         &self,
@@ -231,119 +403,66 @@ impl Inner {
         filter: SourceFilter,
         rate_window_sec: Option<i64>,
     ) -> Result<types::DashboardPayload, AppError> {
-        let dsh_stats = self.ensure_dsh(false);
-        let claude_stats = self.ensure_claude(false);
-        let ag_stats = self.ensure_antigravity(false);
-        let codex_stats = self.ensure_codex(false);
-        self.ensure_zcode_history(false);
-        let p = &self.pricing_path;
+        let (versions, sources) = self.sync_all_sources(false);
         let names = self.provider_names();
         let rate_window = rate_window_sec.map(|s| s.clamp(1, 86_400));
         // 窗口终点与面板查询同一时刻，避免速度指标比面板早/晚一个刷新周期
         let rate_now = queries::now_ms();
-        let mut conns = Vec::with_capacity(15);
-        for _ in 0..14 {
-            conns.push(self.query_conn(filter)?);
-        }
-        // 侧栏要横向比较各来源，这一条必须走未筛选的连接
-        conns.push(self.query_conn(SourceFilter::All)?);
-        // 每条查询独占一个连接：Connection 不是 Sync，必须 move 进各自线程
-        let [c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14] =
-            <[rusqlite::Connection; 15]>::try_from(conns).expect("连接数固定为 15");
-
-        let (summary, trend, model_trend, provider_trend, models, projects, providers, tools, agents, errors, latency, activity, monthly_trend, token_rate, source_totals) =
-            std::thread::scope(|s| -> Result<_, AppError> {
-                let summary = s.spawn(move || queries::get_summary(&c0, range, p));
-                let trend = s.spawn(move || queries::get_trend(&c1, range, p, None));
-                let model_trend = s.spawn(move || queries::get_trend_by_model(&c2, range, p, None));
-                let provider_trend = s.spawn(move || queries::get_trend_by_provider(&c3, range, p, None));
-                let models = s.spawn(move || queries::get_model_stats(&c4, range, p));
-                let projects = s.spawn(move || queries::get_project_stats(&c5, range, p));
-                let providers = s.spawn(move || queries::get_provider_stats(&c6, range, p, &names));
-                let tools = s.spawn(move || queries::get_tool_stats(&c7, range));
-                let agents = s.spawn(move || queries::get_agent_stats(&c8, range));
-                let errors = s.spawn(move || queries::get_error_stats(&c9, range));
-                let latency = s.spawn(move || queries::get_latency_stats(&c10, range));
-                let activity = s.spawn(move || queries::get_activity_heatmap(&c11, range));
-                let monthly_trend = s.spawn(move || queries::get_monthly_trend(&c12, range, p));
-                let token_rate = s.spawn(move || match rate_window {
-                    Some(w) => queries::get_token_rate(&c13, w, rate_now).map(Some),
-                    None => Ok(None),
-                });
-                let source_totals = s.spawn(move || queries::get_source_totals(&c14, range));
-
-                Ok((
-                    join_query("summary", summary.join())?,
-                    join_query("trend", trend.join())?,
-                    join_query("model_trend", model_trend.join())?,
-                    join_query("provider_trend", provider_trend.join())?,
-                    join_query("models", models.join())?,
-                    join_query("projects", projects.join())?,
-                    join_query("providers", providers.join())?,
-                    join_query("tools", tools.join())?,
-                    join_query("agents", agents.join())?,
-                    join_query("errors", errors.join())?,
-                    join_query("latency", latency.join())?,
-                    join_query("activity", activity.join())?,
-                    join_query("monthly_trend", monthly_trend.join())?,
-                    join_query("token_rate", token_rate.join())?,
-                    join_query("source_totals", source_totals.join())?,
-                ))
-            })?;
-
-        Ok(types::DashboardPayload {
-            summary,
-            trend,
-            model_trend,
-            provider_trend,
-            models,
-            projects,
-            providers,
-            tools,
-            agents,
-            errors,
-            latency,
-            activity,
-            monthly_trend,
-            token_rate,
-            source_totals,
-            sources: self.source_statuses(&codex_stats, &dsh_stats, &claude_stats, &ag_stats),
-            capabilities: {
-                let mut caps = Vec::new();
-                let mut push_cap = |name: &str| {
-                    if !caps.iter().any(|c| c == name) {
-                        caps.push(name.to_string());
-                    }
-                };
-                if filter.includes(sources::SourceId::Dsh) {
-                    // DSH 日志没有 reasoning tokens / cache write 常为 0 / tool cancelled 不可辨
-                    push_cap("reasoningTokens");
-                    push_cap("cacheCreateTokens");
-                    push_cap("toolCancelled");
-                    push_cap("decodeSpeed");
+        let capabilities = {
+            let mut caps = Vec::new();
+            let mut push_cap = |name: &str| {
+                if !caps.iter().any(|c| c == name) {
+                    caps.push(name.to_string());
                 }
-                if filter.includes(sources::SourceId::Codex) {
-                    // Codex 缓存写多为 0，工具取消不可辨；解码速度与首 token 由方案 A2 正文段速率反推提供
-                    push_cap("cacheCreateTokens");
-                    push_cap("toolCancelled");
-                }
-                if filter.includes(sources::SourceId::Antigravity) {
-                    // Antigravity 的 viewable_at 位于部分模型思考结束之后，首 token / 解码速度口径与其他源不同
-                    push_cap("antigravityTiming");
-                }
-                caps
-            },
-        })
+            };
+            if filter.includes(sources::SourceId::Dsh) {
+                // DSH 日志没有 reasoning tokens / cache write 常为 0 / tool cancelled 不可辨
+                push_cap("reasoningTokens");
+                push_cap("cacheCreateTokens");
+                push_cap("toolCancelled");
+                push_cap("decodeSpeed");
+            }
+            if filter.includes(sources::SourceId::Codex) {
+                // Codex 缓存写多为 0，工具取消不可辨；解码速度与首 token 由方案 A2 正文段速率反推提供
+                push_cap("cacheCreateTokens");
+                push_cap("toolCancelled");
+            }
+            if filter.includes(sources::SourceId::Antigravity) {
+                // Antigravity 的 viewable_at 位于部分模型思考结束之后，首 token / 解码速度口径与其他源不同
+                push_cap("antigravityTiming");
+            }
+            if filter.includes(sources::SourceId::Hermes) {
+                // Hermes 为会话/小时桶级归档：无首 token 与解码速度、缓存写为 0、工具取消不可辨
+                push_cap("cacheCreateTokens");
+                push_cap("toolCancelled");
+                push_cap("decodeSpeed");
+                push_cap("hermesSessionLevel");
+            }
+            if filter.includes(sources::SourceId::Mimo) {
+                // MiMo 缓存写为 0、工具取消不可辨；TTFT 与解码速度已从 part 时间戳还原
+                push_cap("cacheCreateTokens");
+                push_cap("toolCancelled");
+            }
+            caps
+        };
+
+        let mut engine = self
+            .analytics
+            .lock()
+            .expect("analytics engine mutex poisoned");
+        engine.sync_partitions(&self.index_path, versions)?;
+        Ok(engine.query_dashboard(
+            versions,
+            range,
+            filter,
+            &self.pricing_path,
+            &names,
+            rate_window,
+            rate_now,
+            sources,
+            capabilities,
+        ))
     }
-}
-
-/// 等待并行查询线程：线程 panic 与查询错误都收敛成 AppError。
-fn join_query<T>(
-    name: &str,
-    r: std::thread::Result<rusqlite::Result<T>>,
-) -> Result<T, AppError> {
-    r.map_err(|_| AppError::Task(format!("{name} 查询线程异常退出")))
-        .and_then(|v| v.map_err(AppError::from))
 }
 
 /// 一次刷新只走一个命令：14 个查询在同一个阻塞任务里跑完，避免 14 次 IPC 往返。
@@ -380,13 +499,13 @@ async fn get_trend(
     let inner = state.inner.clone();
     let filter = source.unwrap_or_default();
     tauri::async_runtime::spawn_blocking(move || {
-        inner.ensure_dsh(false);
-        inner.ensure_claude(false);
-        inner.ensure_antigravity(false);
-        inner.ensure_codex(false);
-        inner.ensure_zcode_history(false);
-        let conn = inner.query_conn(filter)?;
-        queries::get_trend(&conn, &range, &inner.pricing_path, granularity).map_err(AppError::from)
+        let (versions, _) = inner.sync_all_sources(false);
+        let mut engine = inner
+            .analytics
+            .lock()
+            .expect("analytics engine mutex poisoned");
+        engine.sync_partitions(&inner.index_path, versions)?;
+        Ok(engine.query_trend(&range, filter, &inner.pricing_path, granularity))
     })
     .await
     .map_err(|e| AppError::Task(e.to_string()))?
@@ -402,14 +521,13 @@ async fn get_trend_by_model(
     let inner = state.inner.clone();
     let filter = source.unwrap_or_default();
     tauri::async_runtime::spawn_blocking(move || {
-        inner.ensure_dsh(false);
-        inner.ensure_claude(false);
-        inner.ensure_antigravity(false);
-        inner.ensure_codex(false);
-        inner.ensure_zcode_history(false);
-        let conn = inner.query_conn(filter)?;
-        queries::get_trend_by_model(&conn, &range, &inner.pricing_path, granularity)
-            .map_err(AppError::from)
+        let (versions, _) = inner.sync_all_sources(false);
+        let mut engine = inner
+            .analytics
+            .lock()
+            .expect("analytics engine mutex poisoned");
+        engine.sync_partitions(&inner.index_path, versions)?;
+        Ok(engine.query_trend_by_model(&range, filter, &inner.pricing_path, granularity))
     })
     .await
     .map_err(|e| AppError::Task(e.to_string()))?
@@ -425,14 +543,13 @@ async fn get_trend_by_provider(
     let inner = state.inner.clone();
     let filter = source.unwrap_or_default();
     tauri::async_runtime::spawn_blocking(move || {
-        inner.ensure_dsh(false);
-        inner.ensure_claude(false);
-        inner.ensure_antigravity(false);
-        inner.ensure_codex(false);
-        inner.ensure_zcode_history(false);
-        let conn = inner.query_conn(filter)?;
-        queries::get_trend_by_provider(&conn, &range, &inner.pricing_path, granularity)
-            .map_err(AppError::from)
+        let (versions, _) = inner.sync_all_sources(false);
+        let mut engine = inner
+            .analytics
+            .lock()
+            .expect("analytics engine mutex poisoned");
+        engine.sync_partitions(&inner.index_path, versions)?;
+        Ok(engine.query_trend_by_provider(&range, filter, &inner.pricing_path, granularity))
     })
     .await
     .map_err(|e| AppError::Task(e.to_string()))?
@@ -449,6 +566,8 @@ async fn get_models(
         inner.ensure_claude(false);
         inner.ensure_antigravity(false);
         inner.ensure_codex(false);
+        inner.ensure_hermes(false);
+        inner.ensure_mimo(false);
         inner.ensure_zcode_history(false);
         let conn = inner.query_conn(SourceFilter::All)?;
         queries::get_model_stats(&conn, &range, &inner.pricing_path).map_err(AppError::from)
@@ -496,11 +615,7 @@ async fn get_requests(
     // 分页单位是根会话:每页返回 N 个会话分组
     let page_size = page_size.clamp(5, 50);
     tauri::async_runtime::spawn_blocking(move || {
-        inner.ensure_dsh(false);
-        inner.ensure_claude(false);
-        inner.ensure_antigravity(false);
-        inner.ensure_codex(false);
-        inner.ensure_zcode_history(false);
+        let _ = inner.sync_all_sources(false);
         let conn = inner.query_conn(filter)?;
         queries::get_request_log(&conn, &range, page, page_size, &inner.pricing_path)
             .map_err(AppError::from)
@@ -634,15 +749,15 @@ async fn estimate_cost(
 ) -> Result<f64, AppError> {
     let inner = state.inner.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        inner.ensure_dsh(false);
-        inner.ensure_claude(false);
-        inner.ensure_antigravity(false);
-        inner.ensure_codex(false);
-        inner.ensure_zcode_history(false);
-        let conn = inner.query_conn(SourceFilter::All)?;
+        let (versions, _) = inner.sync_all_sources(false);
+        let mut engine = inner
+            .analytics
+            .lock()
+            .expect("analytics engine mutex poisoned");
+        engine.sync_partitions(&inner.index_path, versions)?;
         let mut cfg = (*pricing::load(&inner.pricing_path)).clone();
         cfg.models.insert(model_id.clone(), entry);
-        queries::cost_in_range(&conn, &range, &cfg, &model_id).map_err(AppError::from)
+        Ok(engine.estimate_cost(&range, &cfg, &model_id))
     })
     .await
     .map_err(|e| AppError::Task(e.to_string()))?
@@ -659,11 +774,7 @@ struct Meta {
 
 #[tauri::command]
 fn get_meta(state: tauri::State<AppState>) -> Meta {
-    let stats = state.ensure_dsh(false);
-    let claude_stats = state.ensure_claude(false);
-    let ag_stats = state.ensure_antigravity(false);
-    let codex_stats = state.ensure_codex(false);
-    state.ensure_zcode_history(false);
+    let (_, sources) = state.sync_all_sources(false);
     let (dsh_root, index_path) = state
         .dsh
         .lock()
@@ -678,7 +789,7 @@ fn get_meta(state: tauri::State<AppState>) -> Meta {
         zcode_path: state.zcode_path.display().to_string(),
         dsh_root,
         index_path,
-        sources: state.source_statuses(&codex_stats, &stats, &claude_stats, &ag_stats),
+        sources,
     }
 }
 
@@ -954,6 +1065,7 @@ pub fn run() {
             pricing::ensure_claude_seeded(&pricing_path);
             pricing::ensure_antigravity_seeded(&pricing_path);
             pricing::ensure_codex_seeded(&pricing_path);
+            pricing::ensure_hermes_mimo_seeded(&pricing_path);
 
             // 不在这里建索引：App 启动阶段不做扫描；第一次查询时才补增量。
             let zcode_path = sources::zcode_db_path();
@@ -968,7 +1080,16 @@ pub fn run() {
                 index_path.clone(),
             );
             let codex = codex::CodexIndexer::new(sources::codex_home(), index_path.clone());
+            let hermes = hermes::HermesIndexer::new(
+                sources::hermes_source_dbs(&config_dir),
+                index_path.clone(),
+            );
+            let mimo = mimo::MimoIndexer::new(sources::mimo_db_path(), index_path.clone());
             let zcode_history = zcode_history::ZcodeHistoryIndexer::new(
+                zcode_path.clone(),
+                index_path.clone(),
+            );
+            let zcode_live = zcode_live::ZcodeLiveIndexer::new(
                 zcode_path.clone(),
                 index_path.clone(),
             );
@@ -981,7 +1102,11 @@ pub fn run() {
                     claude: Mutex::new(claude),
                     antigravity: Mutex::new(antigravity),
                     codex: Mutex::new(codex),
+                    hermes: Mutex::new(hermes),
+                    mimo: Mutex::new(mimo),
                     zcode_history: Mutex::new(zcode_history),
+                    zcode_live: Mutex::new(zcode_live),
+                    analytics: Mutex::new(analytics::AnalyticsEngine::new()),
                     visible: AtomicBool::new(true),
                     pricing_path,
                     window_state: Arc::clone(&window_state),

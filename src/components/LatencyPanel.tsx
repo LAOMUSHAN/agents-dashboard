@@ -16,14 +16,14 @@ export function LatencyPanel({
 }) {
   const hasAgTiming =
     capabilities.includes("antigravityTiming") || stats.some((m) => m.source === "antigravity");
+  const hasHermes = capabilities.includes("hermesSessionLevel");
+  const subParts = ["端到端耗时 · 首 token 延迟"];
+  if (hasAgTiming) subParts.push("Antigravity 首 token 含思考段");
+  if (hasHermes) subParts.push("Hermes 为会话级归档，不计入单次延迟分位");
   return (
     <Panel
       title="模型延迟"
-      sub={
-        hasAgTiming
-          ? "端到端耗时 · 首 token 延迟（Antigravity 首 token 含思考段，解码速度口径有差异）"
-          : "端到端耗时 · 首 token 延迟"
-      }
+      sub={subParts.join(" · ")}
     >
       {stats.length === 0 ? (
         <div className="px-2 py-10 text-center text-[13px] text-muted-foreground">

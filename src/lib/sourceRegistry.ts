@@ -1,7 +1,7 @@
 import type { SourceFilter, SourceId } from "../../shared/types";
 import type { ResolvedTheme } from "../theme";
 
-export type SourceBadgeTone = "claude" | "dsh" | "ag" | "zcode" | "codex";
+export type SourceBadgeTone = "claude" | "dsh" | "ag" | "zcode" | "codex" | "hermes" | "mimo";
 
 export interface SourceMeta {
   id: SourceId;
@@ -21,8 +21,16 @@ export interface SourceMeta {
   partialNote: string;
 }
 
-/** 固定展示与堆叠顺序：zcode → Codex → DSH → Claude → Antigravity（黑白 → 翡翠青 → 钴蓝 → 琥珀橙 → 珊瑚红） */
-export const SOURCE_ORDER: readonly SourceId[] = ["zcode", "codex", "dsh", "claude", "antigravity"] as const;
+/** 固定展示与堆叠顺序：zcode → Codex → DSH → Claude → Antigravity → Hermes → MiMo */
+export const SOURCE_ORDER: readonly SourceId[] = [
+  "zcode",
+  "codex",
+  "dsh",
+  "claude",
+  "antigravity",
+  "hermes",
+  "mimo",
+] as const;
 
 export const SOURCE_REGISTRY: Record<SourceId, SourceMeta> = {
   zcode: {
@@ -94,6 +102,34 @@ export const SOURCE_REGISTRY: Record<SourceId, SourceMeta> = {
     borderVar: "var(--src-antigravity-border)",
     hex: { dark: "#f26152", light: "#e04a3d" },
     partialNote: "（Antigravity 口径有差异）",
+  },
+  hermes: {
+    id: "hermes",
+    label: "Hermes",
+    shortLabel: "HM",
+    description: "来自 Hermes Agent 会话库与历史归档（按小时桶守恒拆分）",
+    indexed: true,
+    tone: "hermes",
+    colorVar: "var(--src-hermes)",
+    textVar: "var(--src-hermes-text)",
+    softVar: "var(--src-hermes-soft)",
+    borderVar: "var(--src-hermes-border)",
+    hex: { dark: "#a78bfa", light: "#7c5ce0" },
+    partialNote: "（Hermes 为会话级归档）",
+  },
+  mimo: {
+    id: "mimo",
+    label: "MiMo",
+    shortLabel: "MM",
+    description: "来自 MiMo Code / Xiaomi MiMo 桌面端会话库",
+    indexed: true,
+    tone: "mimo",
+    colorVar: "var(--src-mimo)",
+    textVar: "var(--src-mimo-text)",
+    softVar: "var(--src-mimo-soft)",
+    borderVar: "var(--src-mimo-border)",
+    hex: { dark: "#ec6fa9", light: "#c94484" },
+    partialNote: "（MiMo 未提供）",
   },
 };
 

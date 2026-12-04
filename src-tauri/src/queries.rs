@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 use crate::pricing;
 use crate::types::*;
 use rusqlite::{params, params_from_iter, Connection};
@@ -74,7 +76,8 @@ pub fn cost_in_range(
     let (where_sql, params) = build_where(range);
     let mut stmt = conn.prepare(&format!(
         "SELECT mu.started_at, mu.input_tokens, mu.output_tokens,
-                mu.cache_read_input_tokens, mu.cache_creation_input_tokens
+                mu.cache_read_input_tokens, mu.cache_creation_input_tokens,
+                mu.call_count
          {FROM_CLAUSE} {where_sql} AND mu.model_id = ?"
     ))?;
     let mut binds: Vec<rusqlite::types::Value> = params
@@ -89,12 +92,13 @@ pub fn cost_in_range(
             r.get::<_, Option<i64>>(2)?.unwrap_or(0),
             r.get::<_, Option<i64>>(3)?.unwrap_or(0),
             r.get::<_, Option<i64>>(4)?.unwrap_or(0),
+            r.get::<_, Option<i64>>(5)?.unwrap_or(1),
         ))
     })?;
     let mut total = 0.0;
     for row in rows {
-        let (ts, i, o, cr, cw) = row?;
-        total += cfg.cost_row(model_id, ts, i, o, cr, cw).0;
+        let (ts, i, o, cr, cw, calls) = row?;
+        total += cfg.row_cost_for_calls(model_id, ts, i, o, cr, cw, calls).cost;
     }
     Ok(total)
 }
@@ -137,7 +141,8 @@ fn cost_rows(
         &format!(
             "SELECT {key_expr} AS k, mu.model_id, mu.started_at,
                     mu.input_tokens, mu.output_tokens,
-                    mu.cache_read_input_tokens, mu.cache_creation_input_tokens
+                    mu.cache_read_input_tokens, mu.cache_creation_input_tokens,
+                    mu.call_count
              {from_clause} {where_sql}"
         ),
         &params,
@@ -150,6 +155,7 @@ fn cost_rows(
                 r.get::<_, Option<i64>>(4)?.unwrap_or(0),
                 r.get::<_, Option<i64>>(5)?.unwrap_or(0),
                 r.get::<_, Option<i64>>(6)?.unwrap_or(0),
+                r.get::<_, Option<i64>>(7)?.unwrap_or(1),
             ))
         },
     )?;
@@ -161,11 +167,11 @@ fn cost_rows(
     let mut savings_cny_priced_usd = 0.0;
     // 同一分钟内的请求共用一次时区换算：7 万行通常只落在几百个分钟上
     let mut minute_cache: HashMap<i64, i64> = HashMap::new();
-    for (k, model, ts, i, o, cr, cw) in rows {
+    for (k, model, ts, i, o, cr, cw, calls) in rows {
         let minute = *minute_cache
             .entry(ts / 60_000)
             .or_insert_with(|| pricing::local_minute(ts));
-        let row = cfg.row_cost_at_minute(&model, minute, i, o, cr, cw);
+        let row = cfg.row_cost_at_minute_for_calls(&model, minute, i, o, cr, cw, calls);
         if !row.priced {
             unpriced.insert(model);
         }
@@ -215,22 +221,15 @@ pub fn get_summary(conn: &Connection, range: &Range, pricing_path: &std::path::P
     let mut row = query_rows(
         conn,
         &format!(
-            "SELECT COUNT(*) AS requests,
+            "SELECT COALESCE(SUM(mu.call_count), 0) AS requests,
                     COUNT(DISTINCT {SESSION_KEY}) AS sessions,
                     SUM(mu.input_tokens) AS inputTokens,
                     SUM(mu.output_tokens) AS outputTokens,
                     SUM(mu.reasoning_tokens) AS reasoningTokens,
                     SUM(mu.cache_read_input_tokens) AS cacheReadTokens,
                     SUM(mu.cache_creation_input_tokens) AS cacheCreateTokens,
-                    SUM(mu.duration_ms) AS llmDurationMs,
-                    SUM(CASE WHEN mu.time_to_first_token_ms IS NOT NULL AND mu.duration_ms IS NOT NULL
-                             AND mu.duration_ms > mu.time_to_first_token_ms
-                             AND mu.duration_ms - mu.time_to_first_token_ms >= mu.output_tokens
-                        THEN mu.duration_ms - mu.time_to_first_token_ms ELSE 0 END) AS decodeDurationMs,
-                    SUM(CASE WHEN mu.time_to_first_token_ms IS NOT NULL AND mu.duration_ms IS NOT NULL
-                             AND mu.duration_ms > mu.time_to_first_token_ms
-                             AND mu.duration_ms - mu.time_to_first_token_ms >= mu.output_tokens
-                        THEN mu.output_tokens ELSE 0 END) AS decodeOutputTokens
+                    {SPEED_SUMS},
+                    {DECODE_SUMS}
              {FROM_CLAUSE} {where_sql}"
         ),
         &params,
@@ -243,14 +242,15 @@ pub fn get_summary(conn: &Connection, range: &Range, pricing_path: &std::path::P
                 r.get::<_, Option<i64>>(4)?.unwrap_or(0),
                 r.get::<_, Option<i64>>(5)?.unwrap_or(0),
                 r.get::<_, Option<i64>>(6)?.unwrap_or(0),
-                r.get::<_, Option<i64>>(7)?,
                 // 无 GROUP BY 的聚合在空范围内 SUM 返回 NULL,必须按 Option 读
+                r.get::<_, Option<i64>>(7)?.unwrap_or(0),
                 r.get::<_, Option<i64>>(8)?.unwrap_or(0),
                 r.get::<_, Option<i64>>(9)?.unwrap_or(0),
+                r.get::<_, Option<i64>>(10)?.unwrap_or(0),
             ))
         },
     )?;
-    let (requests, sessions, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_create_tokens, llm_duration_ms, decode_duration_ms, decode_output_tokens) =
+    let (requests, sessions, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_create_tokens, speed_duration_ms, speed_output_tokens, decode_duration_ms, decode_output_tokens) =
         row.pop().expect("COUNT 聚合必有且仅有一行");
 
     // 逐请求计价(含峰谷/长上下文),再按模型聚合
@@ -271,7 +271,7 @@ pub fn get_summary(conn: &Connection, range: &Range, pricing_path: &std::path::P
         reasoning_tokens,
         cache_read_tokens,
         cache_create_tokens,
-        tokens_per_sec: weighted_tokens_per_sec(output_tokens, llm_duration_ms),
+        tokens_per_sec: weighted_tokens_per_sec(speed_output_tokens, Some(speed_duration_ms)),
         decode_tokens_per_sec: weighted_tokens_per_sec(decode_output_tokens, Some(decode_duration_ms)),
         cost,
         cost_usd,
@@ -318,6 +318,7 @@ pub fn get_token_rate(
                 mu.source
            FROM model_usage mu
           WHERE mu.status = 'completed'
+            AND mu.call_count = 1
             AND mu.started_at < ?1
             AND mu.started_at >= ?2
             AND mu.started_at + COALESCE(mu.duration_ms, 0) > ?3",
@@ -489,7 +490,7 @@ pub fn get_token_rate(
     })
 }
 
-/// 来源固定展示顺序：zcode → Codex → DSH → Claude → Antigravity → 其他（按名称）
+/// 来源固定展示顺序：zcode → Codex → DSH → Claude → Antigravity → Hermes → MiMo → 其他（按名称）
 fn source_rank(source: &str) -> u8 {
     match source {
         "zcode" => 0,
@@ -497,7 +498,9 @@ fn source_rank(source: &str) -> u8 {
         "dsh" => 2,
         "claude" => 3,
         "antigravity" => 4,
-        _ => 5,
+        "hermes" => 5,
+        "mimo" => 6,
+        _ => 7,
     }
 }
 
@@ -630,11 +633,19 @@ struct BucketModelRow {
     model_id: String,
     input_tokens: i64,
     output_tokens: i64,
-    duration_ms: i64,
+    speed_duration_ms: i64,
+    speed_output_tokens: i64,
     /// 配对剔除后的 Σ(总耗时−TTFT) 与 Σ输出;TTFT 缺失或差值 ≤0 的行不参与
     decode_duration_ms: i64,
     decode_output_tokens: i64,
 }
+
+/// SQL 片段:配对剔除后累计总速度耗时与输出，避免无耗时行（如 Hermes 批量归档）的输出拉偏总速度。
+const SPEED_SUMS: &str = "
+                    SUM(CASE WHEN mu.duration_ms IS NOT NULL AND mu.duration_ms > 0
+                        THEN mu.duration_ms ELSE 0 END) AS speedDurationMs,
+                    SUM(CASE WHEN mu.duration_ms IS NOT NULL AND mu.duration_ms > 0
+                        THEN mu.output_tokens ELSE 0 END) AS speedOutputTokens";
 
 /// SQL 片段:配对剔除后累计解码时长与解码输出(deepseek harness 口径)。
 /// 门禁:decode = duration − TTFT 必须 > 0,且 ≥ 输出tokens(隐含速度 ≤ 1000 tok/s),
@@ -665,7 +676,7 @@ fn bucket_model_rows(
                     mu.model_id AS modelId,
                     SUM(mu.input_tokens) AS inputTokens,
                     SUM(mu.output_tokens) AS outputTokens,
-                    SUM(mu.duration_ms) AS durationMs,
+                    {SPEED_SUMS},
                     {DECODE_SUMS}
              {FROM_CLAUSE} {where_sql}
              GROUP BY bucket, {extra_group}mu.model_id"
@@ -677,9 +688,10 @@ fn bucket_model_rows(
                 model_id: r.get(1)?,
                 input_tokens: r.get::<_, Option<i64>>(2)?.unwrap_or(0),
                 output_tokens: r.get::<_, Option<i64>>(3)?.unwrap_or(0),
-                duration_ms: r.get::<_, Option<i64>>(4)?.unwrap_or(0),
-                decode_duration_ms: r.get::<_, i64>(5)?,
-                decode_output_tokens: r.get::<_, i64>(6)?,
+                speed_duration_ms: r.get::<_, Option<i64>>(4)?.unwrap_or(0),
+                speed_output_tokens: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
+                decode_duration_ms: r.get::<_, i64>(6)?,
+                decode_output_tokens: r.get::<_, i64>(7)?,
             })
         },
     )?;
@@ -694,7 +706,8 @@ struct BucketSourceRow {
     output_tokens: i64,
     cache_read_tokens: i64,
     cache_create_tokens: i64,
-    duration_ms: i64,
+    speed_duration_ms: i64,
+    speed_output_tokens: i64,
     decode_duration_ms: i64,
     decode_output_tokens: i64,
 }
@@ -711,12 +724,12 @@ fn bucket_source_rows(
         &format!(
             "SELECT {bucket_expr} AS bucket,
                     mu.source AS source,
-                    COUNT(*) AS requests,
+                    COALESCE(SUM(mu.call_count), 0) AS requests,
                     SUM(mu.input_tokens) AS inputTokens,
                     SUM(mu.output_tokens) AS outputTokens,
                     SUM(mu.cache_read_input_tokens) AS cacheReadTokens,
                     SUM(mu.cache_creation_input_tokens) AS cacheCreateTokens,
-                    SUM(mu.duration_ms) AS durationMs,
+                    {SPEED_SUMS},
                     {DECODE_SUMS}
              {FROM_CLAUSE} {where_sql}
              GROUP BY bucket, mu.source"
@@ -731,9 +744,10 @@ fn bucket_source_rows(
                 output_tokens: r.get::<_, Option<i64>>(4)?.unwrap_or(0),
                 cache_read_tokens: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
                 cache_create_tokens: r.get::<_, Option<i64>>(6)?.unwrap_or(0),
-                duration_ms: r.get::<_, Option<i64>>(7)?.unwrap_or(0),
-                decode_duration_ms: r.get::<_, i64>(8)?,
-                decode_output_tokens: r.get::<_, i64>(9)?,
+                speed_duration_ms: r.get::<_, Option<i64>>(7)?.unwrap_or(0),
+                speed_output_tokens: r.get::<_, Option<i64>>(8)?.unwrap_or(0),
+                decode_duration_ms: r.get::<_, i64>(9)?,
+                decode_output_tokens: r.get::<_, i64>(10)?,
             })
         },
     )
@@ -745,7 +759,8 @@ pub fn get_trend(
     pricing_path: &std::path::Path,
     granularity: Option<TrendGranularity>,
 ) -> rusqlite::Result<Vec<TrendPoint>> {
-    let buckets = resolve_buckets(range, earliest_timestamp(conn)?, granularity);
+    let earliest = if range.from.is_some() { None } else { earliest_timestamp(conn)? };
+    let buckets = resolve_buckets(range, earliest, granularity);
     let rows = bucket_source_rows(conn, range, buckets.bucket_expr)?;
 
     // 逐请求计价(含峰谷/长上下文),再按「时间桶 × 来源」聚合
@@ -772,6 +787,10 @@ pub fn get_trend(
             cost: 0.0,
             by_source: BTreeMap::new(),
             sources: BTreeMap::new(),
+            speed_output_tokens: 0,
+            speed_duration_ms: 0,
+            decode_output_tokens: 0,
+            decode_duration_ms: 0,
         });
         let tokens = r.input_tokens + r.output_tokens;
         let src_cost = *cost_by_bs
@@ -791,16 +810,20 @@ pub fn get_trend(
             TokenCost {
                 tokens,
                 cost: src_cost,
-                tokens_per_sec: weighted_tokens_per_sec(r.output_tokens, Some(r.duration_ms)),
+                tokens_per_sec: weighted_tokens_per_sec(r.speed_output_tokens, Some(r.speed_duration_ms)),
                 decode_tokens_per_sec: weighted_tokens_per_sec(
                     r.decode_output_tokens,
                     Some(r.decode_duration_ms),
                 ),
+                speed_output_tokens: r.speed_output_tokens,
+                speed_duration_ms: r.speed_duration_ms,
+                decode_output_tokens: r.decode_output_tokens,
+                decode_duration_ms: r.decode_duration_ms,
             },
         );
         let s = speed.entry(r.bucket.clone()).or_insert((0, 0, 0, 0));
-        s.0 += r.output_tokens;
-        s.1 += r.duration_ms;
+        s.0 += r.speed_output_tokens;
+        s.1 += r.speed_duration_ms;
         s.2 += r.decode_output_tokens;
         s.3 += r.decode_duration_ms;
     }
@@ -817,10 +840,18 @@ pub fn get_trend(
             cost: 0.0,
             by_source: BTreeMap::new(),
             sources: BTreeMap::new(),
+            speed_output_tokens: 0,
+            speed_duration_ms: 0,
+            decode_output_tokens: 0,
+            decode_duration_ms: 0,
         });
         if let Some(&(o, d, do_, dd)) = speed.get(bucket) {
             point.tokens_per_sec = weighted_tokens_per_sec(o, Some(d));
             point.decode_tokens_per_sec = weighted_tokens_per_sec(do_, Some(dd));
+            point.speed_output_tokens = o;
+            point.speed_duration_ms = d;
+            point.decode_output_tokens = do_;
+            point.decode_duration_ms = dd;
         }
         point
     });
@@ -831,6 +862,10 @@ pub fn get_trend(
                 if let Some(&(o, d, do_, dd)) = speed.get(&bucket) {
                     point.tokens_per_sec = weighted_tokens_per_sec(o, Some(d));
                     point.decode_tokens_per_sec = weighted_tokens_per_sec(do_, Some(dd));
+                    point.speed_output_tokens = o;
+                    point.speed_duration_ms = d;
+                    point.decode_output_tokens = do_;
+                    point.decode_duration_ms = dd;
                 }
                 point
             })
@@ -846,7 +881,8 @@ pub fn get_trend_by_model(
     pricing_path: &std::path::Path,
     granularity: Option<TrendGranularity>,
 ) -> rusqlite::Result<Vec<ModelTrendPoint>> {
-    let buckets = resolve_buckets(range, earliest_timestamp(conn)?, granularity);
+    let earliest = if range.from.is_some() { None } else { earliest_timestamp(conn)? };
+    let buckets = resolve_buckets(range, earliest, granularity);
     let (rows, _params) = bucket_model_rows(conn, range, "", "", buckets.bucket_expr)?;
 
     let cfg = pricing::load(pricing_path);
@@ -872,11 +908,15 @@ pub fn get_trend_by_model(
             TokenCost {
                 tokens,
                 cost,
-                tokens_per_sec: weighted_tokens_per_sec(r.output_tokens, Some(r.duration_ms)),
+                tokens_per_sec: weighted_tokens_per_sec(r.speed_output_tokens, Some(r.speed_duration_ms)),
                 decode_tokens_per_sec: weighted_tokens_per_sec(
                     r.decode_output_tokens,
                     Some(r.decode_duration_ms),
                 ),
+                speed_output_tokens: r.speed_output_tokens,
+                speed_duration_ms: r.speed_duration_ms,
+                decode_output_tokens: r.decode_output_tokens,
+                decode_duration_ms: r.decode_duration_ms,
             },
         );
     }
@@ -902,7 +942,8 @@ pub fn get_trend_by_provider(
     pricing_path: &std::path::Path,
     granularity: Option<TrendGranularity>,
 ) -> rusqlite::Result<Vec<ProviderTrendPoint>> {
-    let buckets = resolve_buckets(range, earliest_timestamp(conn)?, granularity);
+    let earliest = if range.from.is_some() { None } else { earliest_timestamp(conn)? };
+    let buckets = resolve_buckets(range, earliest, granularity);
 
     // provider 粒度的分桶查询(到模型一级,便于折算费用)
     let (where_sql, params) = build_where(range);
@@ -916,7 +957,8 @@ pub fn get_trend_by_provider(
         output_tokens: i64,
         cache_read_tokens: i64,
         cache_create_tokens: i64,
-        duration_ms: i64,
+        speed_duration_ms: i64,
+        speed_output_tokens: i64,
         decode_duration_ms: i64,
         decode_output_tokens: i64,
     }
@@ -930,11 +972,11 @@ pub fn get_trend_by_provider(
                     SUM(mu.output_tokens) AS outputTokens,
                     SUM(mu.cache_read_input_tokens) AS cacheReadTokens,
                     SUM(mu.cache_creation_input_tokens) AS cacheCreateTokens,
-                    SUM(mu.duration_ms) AS durationMs,
+                    {},
                     {}
              {} {}
              GROUP BY bucket, mu.provider_id, mu.model_id",
-            buckets.bucket_expr, DECODE_SUMS, FROM_CLAUSE, where_sql
+            buckets.bucket_expr, SPEED_SUMS, DECODE_SUMS, FROM_CLAUSE, where_sql
         ),
         &params,
         |r| {
@@ -946,9 +988,10 @@ pub fn get_trend_by_provider(
                 output_tokens: r.get::<_, Option<i64>>(4)?.unwrap_or(0),
                 cache_read_tokens: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
                 cache_create_tokens: r.get::<_, Option<i64>>(6)?.unwrap_or(0),
-                duration_ms: r.get::<_, Option<i64>>(7)?.unwrap_or(0),
-                decode_duration_ms: r.get::<_, i64>(8)?,
-                decode_output_tokens: r.get::<_, i64>(9)?,
+                speed_duration_ms: r.get::<_, Option<i64>>(7)?.unwrap_or(0),
+                speed_output_tokens: r.get::<_, Option<i64>>(8)?.unwrap_or(0),
+                decode_duration_ms: r.get::<_, i64>(9)?,
+                decode_output_tokens: r.get::<_, i64>(10)?,
             })
         },
     )?;
@@ -975,14 +1018,15 @@ pub fn get_trend_by_provider(
             .unwrap_or(&0.0);
         let acc = providers.entry(r.provider_id.clone()).or_default();
         acc.tokens += tokens;
-        acc.cost += cost;
+        // cost_by_bp 已按 (bucket, provider_id) 聚合，直接赋值而非按模型循环累加
+        acc.cost = cost;
         let s = speed
             .entry(r.bucket.clone())
             .or_default()
             .entry(r.provider_id.clone())
             .or_insert((0, 0, 0, 0));
-        s.0 += r.output_tokens;
-        s.1 += r.duration_ms;
+        s.0 += r.speed_output_tokens;
+        s.1 += r.speed_duration_ms;
         s.2 += r.decode_output_tokens;
         s.3 += r.decode_duration_ms;
     }
@@ -994,6 +1038,10 @@ pub fn get_trend_by_provider(
                 if let Some(&(o, d, do_, dd)) = sp.get(pid) {
                     tc.tokens_per_sec = weighted_tokens_per_sec(o, Some(d));
                     tc.decode_tokens_per_sec = weighted_tokens_per_sec(do_, Some(dd));
+                    tc.speed_output_tokens = o;
+                    tc.speed_duration_ms = d;
+                    tc.decode_output_tokens = do_;
+                    tc.decode_duration_ms = dd;
                 }
             }
         }
@@ -1008,6 +1056,10 @@ pub fn get_trend_by_provider(
                         if let Some(&(o, d, do_, dd)) = sp.get(pid) {
                             tc.tokens_per_sec = weighted_tokens_per_sec(o, Some(d));
                             tc.decode_tokens_per_sec = weighted_tokens_per_sec(do_, Some(dd));
+                            tc.speed_output_tokens = o;
+                            tc.speed_duration_ms = d;
+                            tc.decode_output_tokens = do_;
+                            tc.decode_duration_ms = dd;
                         }
                     }
                 }
@@ -1026,13 +1078,13 @@ pub fn get_model_stats(conn: &Connection, range: &Range, pricing_path: &std::pat
         &format!(
             "SELECT mu.source AS source,
                     mu.model_id AS modelId,
-                    COUNT(*) AS requests,
+                    COALESCE(SUM(mu.call_count), 0) AS requests,
                     COUNT(DISTINCT {SESSION_KEY}) AS sessions,
                     SUM(mu.input_tokens) AS inputTokens,
                     SUM(mu.output_tokens) AS outputTokens,
                     SUM(mu.cache_read_input_tokens) AS cacheReadTokens,
                     SUM(mu.cache_creation_input_tokens) AS cacheCreateTokens,
-                    SUM(mu.duration_ms) AS durationMs,
+                    {SPEED_SUMS},
                     {DECODE_SUMS},
                     AVG(mu.time_to_first_token_ms) AS avgTtftMs
              {FROM_CLAUSE} {where_sql}
@@ -1042,7 +1094,8 @@ pub fn get_model_stats(conn: &Connection, range: &Range, pricing_path: &std::pat
         &params,
         |r| {
             let output_tokens = r.get::<_, Option<i64>>(5)?.unwrap_or(0);
-            let duration_ms = r.get::<_, Option<i64>>(8)?.unwrap_or(0);
+            let speed_duration_ms = r.get::<_, Option<i64>>(8)?.unwrap_or(0);
+            let speed_output_tokens = r.get::<_, Option<i64>>(9)?.unwrap_or(0);
             Ok(ModelStat {
                 source: r.get(0)?,
                 model_id: r.get(1)?,
@@ -1052,12 +1105,12 @@ pub fn get_model_stats(conn: &Connection, range: &Range, pricing_path: &std::pat
                 output_tokens,
                 cache_read_tokens: r.get::<_, Option<i64>>(6)?.unwrap_or(0),
                 cache_create_tokens: r.get::<_, Option<i64>>(7)?.unwrap_or(0),
-                tokens_per_sec: weighted_tokens_per_sec(output_tokens, Some(duration_ms)),
+                tokens_per_sec: weighted_tokens_per_sec(speed_output_tokens, Some(speed_duration_ms)),
                 decode_tokens_per_sec: weighted_tokens_per_sec(
-                    r.get::<_, i64>(10)?,
-                    Some(r.get::<_, i64>(9)?),
+                    r.get::<_, i64>(11)?,
+                    Some(r.get::<_, i64>(10)?),
                 ),
-                avg_ttft_ms: r.get::<_, Option<f64>>(11)?.map(|v| v.round() as i64),
+                avg_ttft_ms: r.get::<_, Option<f64>>(12)?.map(|v| v.round() as i64),
                 cost: 0.0,
                 currency: None,
                 priced: false,
@@ -1116,7 +1169,7 @@ pub fn get_source_totals(conn: &Connection, range: &Range) -> rusqlite::Result<V
             "SELECT mu.source AS source,
                     SUM(mu.input_tokens) AS inputTokens,
                     SUM(mu.output_tokens) AS outputTokens,
-                    COUNT(*) AS requests
+                    COALESCE(SUM(mu.call_count), 0) AS requests
              {FROM_CLAUSE} {where_sql}
              GROUP BY mu.source
              ORDER BY requests DESC"
@@ -1141,13 +1194,13 @@ pub fn get_agent_stats(conn: &Connection, range: &Range) -> rusqlite::Result<Vec
         &format!(
             "SELECT mu.source AS source,
                     mu.agent AS agent,
-                    COUNT(*) AS requests,
+                    COALESCE(SUM(mu.call_count), 0) AS requests,
                     COUNT(DISTINCT {SESSION_KEY}) AS sessions,
                     SUM(mu.input_tokens) AS inputTokens,
                     SUM(mu.output_tokens) AS outputTokens,
                     SUM(mu.cache_read_input_tokens) AS cacheReadTokens,
                     SUM(mu.cache_creation_input_tokens) AS cacheCreateTokens,
-                    SUM(mu.duration_ms) AS durationMs,
+                    {SPEED_SUMS},
                     {DECODE_SUMS},
                     AVG(mu.time_to_first_token_ms) AS avgTtftMs
              {FROM_CLAUSE} {where_sql}
@@ -1157,7 +1210,8 @@ pub fn get_agent_stats(conn: &Connection, range: &Range) -> rusqlite::Result<Vec
         &params,
         |r| {
             let output_tokens = r.get::<_, Option<i64>>(5)?.unwrap_or(0);
-            let duration_ms = r.get::<_, Option<i64>>(8)?.unwrap_or(0);
+            let speed_duration_ms = r.get::<_, Option<i64>>(8)?.unwrap_or(0);
+            let speed_output_tokens = r.get::<_, Option<i64>>(9)?.unwrap_or(0);
             Ok(AgentStat {
                 source: r.get(0)?,
                 agent: r.get(1)?,
@@ -1167,12 +1221,12 @@ pub fn get_agent_stats(conn: &Connection, range: &Range) -> rusqlite::Result<Vec
                 output_tokens,
                 cache_read_tokens: r.get::<_, Option<i64>>(6)?.unwrap_or(0),
                 cache_create_tokens: r.get::<_, Option<i64>>(7)?.unwrap_or(0),
-                tokens_per_sec: weighted_tokens_per_sec(output_tokens, Some(duration_ms)),
+                tokens_per_sec: weighted_tokens_per_sec(speed_output_tokens, Some(speed_duration_ms)),
                 decode_tokens_per_sec: weighted_tokens_per_sec(
-                    r.get::<_, i64>(10)?,
-                    Some(r.get::<_, i64>(9)?),
+                    r.get::<_, i64>(11)?,
+                    Some(r.get::<_, i64>(10)?),
                 ),
-                avg_ttft_ms: r.get::<_, Option<f64>>(11)?.map(|v| v.round() as i64),
+                avg_ttft_ms: r.get::<_, Option<f64>>(12)?.map(|v| v.round() as i64),
                 errors: 0,
             })
         },
@@ -1223,14 +1277,14 @@ pub fn get_project_stats(conn: &Connection, range: &Range, pricing_path: &std::p
         conn,
         &format!(
             "SELECT {PROJECT_DIR} AS directory,
-                    COUNT(*) AS requests,
+                    COALESCE(SUM(mu.call_count), 0) AS requests,
                     COUNT(DISTINCT {SESSION_KEY}) AS sessions,
                     SUM(mu.input_tokens) AS inputTokens,
                     SUM(mu.output_tokens) AS outputTokens,
                     SUM(mu.cache_read_input_tokens) AS cacheReadTokens,
                     SUM(mu.cache_creation_input_tokens) AS cacheCreateTokens,
                     SUM(mu.input_tokens + mu.output_tokens) AS totalTokens,
-                    SUM(mu.duration_ms) AS durationMs,
+                    {SPEED_SUMS},
                     {DECODE_SUMS},
                     AVG(mu.time_to_first_token_ms) AS avgTtftMs
              {FROM_CLAUSE} {where_sql}
@@ -1249,9 +1303,10 @@ pub fn get_project_stats(conn: &Connection, range: &Range, pricing_path: &std::p
                 r.get::<_, Option<i64>>(6)?.unwrap_or(0),
                 r.get::<_, Option<i64>>(7)?.unwrap_or(0),
                 r.get::<_, Option<i64>>(8)?.unwrap_or(0),
-                r.get::<_, i64>(9)?,
+                r.get::<_, Option<i64>>(9)?.unwrap_or(0),
                 r.get::<_, i64>(10)?,
-                r.get::<_, Option<f64>>(11)?.map(|v| v.round() as i64),
+                r.get::<_, i64>(11)?,
+                r.get::<_, Option<f64>>(12)?.map(|v| v.round() as i64),
             ))
         },
     )?;
@@ -1309,7 +1364,7 @@ pub fn get_project_stats(conn: &Connection, range: &Range, pricing_path: &std::p
 
     Ok(rows
         .into_iter()
-        .map(|(directory, requests, sessions, input_tokens, output_tokens, cache_read_tokens, cache_create_tokens, total_tokens, duration_ms, decode_duration_ms, decode_output_tokens, avg_ttft_ms)| {
+        .map(|(directory, requests, sessions, input_tokens, output_tokens, cache_read_tokens, cache_create_tokens, total_tokens, speed_duration_ms, speed_output_tokens, decode_duration_ms, decode_output_tokens, avg_ttft_ms)| {
             let (cost_usd, cost_cny) = agg.split(&directory, rate);
             let by_source = source_by_dir.remove(&directory).unwrap_or_default();
             let mut s = ProjectStat {
@@ -1331,7 +1386,7 @@ pub fn get_project_stats(conn: &Connection, range: &Range, pricing_path: &std::p
                 errors: 0,
                 by_source,
             };
-            s.tokens_per_sec = weighted_tokens_per_sec(s.output_tokens, Some(duration_ms));
+            s.tokens_per_sec = weighted_tokens_per_sec(speed_output_tokens, Some(speed_duration_ms));
             s.decode_tokens_per_sec = weighted_tokens_per_sec(decode_output_tokens, Some(decode_duration_ms));
             s.errors = errors_by_dir.get(&s.directory).copied().unwrap_or(0);
             s
@@ -1354,7 +1409,8 @@ pub fn get_provider_stats(
         output_tokens: i64,
         cache_read_tokens: i64,
         cache_create_tokens: i64,
-        duration_ms: i64,
+        speed_duration_ms: i64,
+        speed_output_tokens: i64,
         avg_ttft_ms: Option<i64>,
     }
     let rows = query_rows(
@@ -1362,13 +1418,13 @@ pub fn get_provider_stats(
         &format!(
             "SELECT mu.source AS source,
                     mu.provider_id AS providerId,
-                    COUNT(*) AS requests,
+                    COALESCE(SUM(mu.call_count), 0) AS requests,
                     COUNT(DISTINCT {SESSION_KEY}) AS sessions,
                     SUM(mu.input_tokens) AS inputTokens,
                     SUM(mu.output_tokens) AS outputTokens,
                     SUM(mu.cache_read_input_tokens) AS cacheReadTokens,
                     SUM(mu.cache_creation_input_tokens) AS cacheCreateTokens,
-                    SUM(mu.duration_ms) AS durationMs,
+                    {SPEED_SUMS},
                     {DECODE_SUMS},
                     AVG(mu.time_to_first_token_ms) AS avgTtftMs
              {FROM_CLAUSE} {where_sql}
@@ -1386,10 +1442,11 @@ pub fn get_provider_stats(
                     output_tokens: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
                     cache_read_tokens: r.get::<_, Option<i64>>(6)?.unwrap_or(0),
                     cache_create_tokens: r.get::<_, Option<i64>>(7)?.unwrap_or(0),
-                    duration_ms: r.get::<_, Option<i64>>(8)?.unwrap_or(0),
-                    avg_ttft_ms: r.get::<_, Option<f64>>(11)?.map(|v| v.round() as i64),
+                    speed_duration_ms: r.get::<_, Option<i64>>(8)?.unwrap_or(0),
+                    speed_output_tokens: r.get::<_, Option<i64>>(9)?.unwrap_or(0),
+                    avg_ttft_ms: r.get::<_, Option<f64>>(12)?.map(|v| v.round() as i64),
                 },
-                (r.get::<_, i64>(9)?, r.get::<_, i64>(10)?),
+                (r.get::<_, i64>(10)?, r.get::<_, i64>(11)?),
             ))
         },
     )?;
@@ -1404,7 +1461,8 @@ pub fn get_provider_stats(
         output_tokens: i64,
         cache_read_tokens: i64,
         cache_create_tokens: i64,
-        duration_ms: i64,
+        speed_duration_ms: i64,
+        speed_output_tokens: i64,
         decode_duration_ms: i64,
         decode_output_tokens: i64,
         avg_ttft_ms: Option<i64>,
@@ -1414,13 +1472,13 @@ pub fn get_provider_stats(
         &format!(
             "SELECT mu.provider_id AS providerId,
                     mu.model_id AS modelId,
-                    COUNT(*) AS requests,
+                    COALESCE(SUM(mu.call_count), 0) AS requests,
                     COUNT(DISTINCT {SESSION_KEY}) AS sessions,
                     SUM(mu.input_tokens) AS inputTokens,
                     SUM(mu.output_tokens) AS outputTokens,
                     SUM(mu.cache_read_input_tokens) AS cacheReadTokens,
                     SUM(mu.cache_creation_input_tokens) AS cacheCreateTokens,
-                    SUM(mu.duration_ms) AS durationMs,
+                    {SPEED_SUMS},
                     {DECODE_SUMS},
                     AVG(mu.time_to_first_token_ms) AS avgTtftMs
              {FROM_CLAUSE} {where_sql}
@@ -1437,10 +1495,11 @@ pub fn get_provider_stats(
                 output_tokens: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
                 cache_read_tokens: r.get::<_, Option<i64>>(6)?.unwrap_or(0),
                 cache_create_tokens: r.get::<_, Option<i64>>(7)?.unwrap_or(0),
-                duration_ms: r.get::<_, Option<i64>>(8)?.unwrap_or(0),
-                decode_duration_ms: r.get::<_, i64>(9)?,
-                decode_output_tokens: r.get::<_, i64>(10)?,
-                avg_ttft_ms: r.get::<_, Option<f64>>(11)?.map(|v| v.round() as i64),
+                speed_duration_ms: r.get::<_, Option<i64>>(8)?.unwrap_or(0),
+                speed_output_tokens: r.get::<_, Option<i64>>(9)?.unwrap_or(0),
+                decode_duration_ms: r.get::<_, i64>(10)?,
+                decode_output_tokens: r.get::<_, i64>(11)?,
+                avg_ttft_ms: r.get::<_, Option<f64>>(12)?.map(|v| v.round() as i64),
             })
         },
     )?;
@@ -1493,7 +1552,7 @@ pub fn get_provider_stats(
             cache_read_tokens: r.cache_read_tokens,
             cache_create_tokens: r.cache_create_tokens,
             total_tokens: r.input_tokens + r.output_tokens,
-            tokens_per_sec: weighted_tokens_per_sec(r.output_tokens, Some(r.duration_ms)),
+            tokens_per_sec: weighted_tokens_per_sec(r.speed_output_tokens, Some(r.speed_duration_ms)),
             decode_tokens_per_sec: weighted_tokens_per_sec(
                 r.decode_output_tokens,
                 Some(r.decode_duration_ms),
@@ -1532,7 +1591,7 @@ pub fn get_provider_stats(
                 source,
                 name: names.get(&provider_id).cloned().unwrap_or_else(|| provider_id.clone()),
                 total_tokens,
-                tokens_per_sec: weighted_tokens_per_sec(a.output_tokens, Some(a.duration_ms)),
+                tokens_per_sec: weighted_tokens_per_sec(a.speed_output_tokens, Some(a.speed_duration_ms)),
                 decode_tokens_per_sec: weighted_tokens_per_sec(decode_output_tokens, Some(decode_duration_ms)),
                 avg_ttft_ms: a.avg_ttft_ms,
                 cost,
@@ -1631,7 +1690,7 @@ pub fn get_request_log(
                 mu.duration_ms, mu.time_to_first_token_ms,
                 mu.input_tokens, mu.output_tokens,
                 mu.cache_read_input_tokens, mu.cache_creation_input_tokens,
-                {PROJECT_DIR}, s.title, s.task_type, {SESSION_KEY}
+                {PROJECT_DIR}, s.title, s.task_type, {SESSION_KEY}, mu.call_count
          {FROM_CLAUSE} {scoped_where}
          ORDER BY mu.started_at ASC"
     ))?;
@@ -1653,6 +1712,7 @@ pub fn get_request_log(
             r.get::<_, Option<String>>(13)?,
             r.get::<_, Option<String>>(14)?,
             r.get::<_, String>(15)?,
+            r.get::<_, Option<i64>>(16)?.unwrap_or(1),
         ))
     })?;
 
@@ -1697,16 +1757,18 @@ pub fn get_request_log(
             title,
             task_type,
             root_id,
+            call_count,
         ) = row?;
         // 单请求只可能按一个币种计价(币种由模型的价格条目决定),这里直接取该条目的币种
         let currency = cfg.models.get(&model_id).and_then(|e| e.currency.clone());
-        let row_cost = cfg.row_cost(
+        let row_cost = cfg.row_cost_for_calls(
             &model_id,
             started_at,
             input_tokens,
             output_tokens,
             cache_read_tokens,
             cache_create_tokens,
+            call_count,
         );
         let request_row = RequestRow {
             source,
@@ -1731,6 +1793,7 @@ pub fn get_request_log(
             title,
             task_type,
             currency,
+            call_count,
         };
         if let Some(&gi) = group_index.get(&root_id) {
             groups[gi].requests.push(request_row);
@@ -1801,7 +1864,7 @@ pub fn get_error_stats(conn: &Connection, range: &Range) -> rusqlite::Result<Err
         conn,
         &format!(
             "SELECT mu.status AS status,
-                    COUNT(*) AS n,
+                    COALESCE(SUM(mu.call_count), 0) AS n,
                     SUM(mu.cancelled_by_user) AS byUser,
                     SUM(mu.retry_count > 0) AS retried,
                     SUM(mu.context_exceeded) AS ctxExceeded
@@ -1840,7 +1903,7 @@ pub fn get_error_stats(conn: &Connection, range: &Range) -> rusqlite::Result<Err
         &format!(
             "SELECT COALESCE(mu.error_type, '') AS errorType,
                     COALESCE(mu.error_code, '') AS errorCode,
-                    COUNT(*) AS count,
+                    COALESCE(SUM(mu.call_count), 0) AS count,
                     MAX(mu.error_message) AS sampleMessage
              FROM model_usage mu
              WHERE {}
@@ -1876,6 +1939,8 @@ fn percentile(sorted: &[i64], p: f64) -> Option<i64> {
 pub fn get_latency_stats(conn: &Connection, range: &Range) -> rusqlite::Result<Vec<LatencyStat>> {
     let (mut conds, params) = range_conds("mu.started_at", range);
     conds.push("mu.status = 'completed'".into());
+    // 只对单次请求行（call_count = 1）算单次延迟分位数，避免 Hermes 多请求汇总耗时污染 P50/P95
+    conds.push("mu.call_count = 1".into());
     let rows = query_rows(
         conn,
         &format!(
@@ -2062,16 +2127,20 @@ pub fn get_monthly_trend(conn: &Connection, range: &Range, pricing_path: &std::p
             TokenCost {
                 tokens,
                 cost: src_cost,
-                tokens_per_sec: weighted_tokens_per_sec(r.output_tokens, Some(r.duration_ms)),
+                tokens_per_sec: weighted_tokens_per_sec(r.speed_output_tokens, Some(r.speed_duration_ms)),
                 decode_tokens_per_sec: weighted_tokens_per_sec(
                     r.decode_output_tokens,
                     Some(r.decode_duration_ms),
                 ),
+                speed_output_tokens: r.speed_output_tokens,
+                speed_duration_ms: r.speed_duration_ms,
+                decode_output_tokens: r.decode_output_tokens,
+                decode_duration_ms: r.decode_duration_ms,
             },
         );
         let s = speed.entry(r.bucket.clone()).or_insert((0, 0, 0, 0));
-        s.0 += r.output_tokens;
-        s.1 += r.duration_ms;
+        s.0 += r.speed_output_tokens;
+        s.1 += r.speed_duration_ms;
         s.2 += r.decode_output_tokens;
         s.3 += r.decode_duration_ms;
     }
@@ -2112,9 +2181,13 @@ mod tests {
             "CREATE TABLE model_usage(
                 session_id TEXT, status TEXT, started_at INTEGER, duration_ms INTEGER,
                 time_to_first_token_ms INTEGER, input_tokens INTEGER, output_tokens INTEGER,
-                cache_read_input_tokens INTEGER, source TEXT
+                cache_read_input_tokens INTEGER, source TEXT,
+                call_count INTEGER NOT NULL DEFAULT 1
             );
-            INSERT INTO model_usage VALUES
+            INSERT INTO model_usage(
+                session_id, status, started_at, duration_ms, time_to_first_token_ms,
+                input_tokens, output_tokens, cache_read_input_tokens, source
+            ) VALUES
                 -- 完成于 11000：落在窗口 (5000,15000] 内
                 ('s1','completed',1000,10000,2000,1000,500,300,'zcode'),
                 -- 无耗时：完成时刻 = 开始时刻 12000
@@ -2183,7 +2256,8 @@ mod tests {
             "CREATE TABLE model_usage(
                 session_id TEXT, status TEXT, started_at INTEGER, duration_ms INTEGER,
                 time_to_first_token_ms INTEGER, input_tokens INTEGER, output_tokens INTEGER,
-                cache_read_input_tokens INTEGER, source TEXT
+                cache_read_input_tokens INTEGER, source TEXT,
+                call_count INTEGER NOT NULL DEFAULT 1
             );",
         )
         .unwrap();
@@ -2641,10 +2715,15 @@ mod tests {
                 session_id TEXT, status TEXT, started_at INTEGER, duration_ms INTEGER,
                 time_to_first_token_ms INTEGER, input_tokens INTEGER, output_tokens INTEGER,
                 cache_read_input_tokens INTEGER, cache_creation_input_tokens INTEGER,
-                model_id TEXT, provider_id TEXT, source TEXT
+                model_id TEXT, provider_id TEXT, source TEXT,
+                call_count INTEGER NOT NULL DEFAULT 1
              );
              INSERT INTO session VALUES ('s1', NULL, '/proj/a');
-             INSERT INTO model_usage VALUES
+             INSERT INTO model_usage(
+                session_id, status, started_at, duration_ms, time_to_first_token_ms,
+                input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens,
+                model_id, provider_id, source
+             ) VALUES
                 ('s1','completed',1764403200000,2000,500,300,200,0,0,'claude-opus','cc:anthropic','claude'),
                 ('s1','completed',1764403260000,1500,400,400,100,0,0,'gemini-3-pro','ag:google','antigravity'),
                 ('s1','completed',1764403320000,1000,300,200,50,0,0,'deepseek','dsh:ds','dsh');",
@@ -2697,7 +2776,8 @@ mod tests {
                 session_id TEXT, status TEXT, started_at INTEGER, duration_ms INTEGER,
                 time_to_first_token_ms INTEGER, input_tokens INTEGER, output_tokens INTEGER,
                 cache_read_input_tokens INTEGER, cache_creation_input_tokens INTEGER,
-                model_id TEXT, provider_id TEXT, source TEXT
+                model_id TEXT, provider_id TEXT, source TEXT,
+                call_count INTEGER NOT NULL DEFAULT 1
              );
              INSERT INTO session VALUES ('s1', NULL, '/proj/a');",
         )
@@ -2708,7 +2788,7 @@ mod tests {
         for d in 0..14i64 {
             let ts = base_day.timestamp_millis() + d * 86_400_000 + 12 * 3_600_000;
             conn.execute(
-                "INSERT INTO model_usage VALUES ('s1','completed',?,1000,200,100,50,0,0,'m1','p1','claude')",
+                "INSERT INTO model_usage(session_id,status,started_at,duration_ms,time_to_first_token_ms,input_tokens,output_tokens,cache_read_input_tokens,cache_creation_input_tokens,model_id,provider_id,source) VALUES ('s1','completed',?,1000,200,100,50,0,0,'m1','p1','claude')",
                 params![ts],
             )
             .unwrap();
@@ -2767,13 +2847,18 @@ mod tests {
                 session_id TEXT, status TEXT, started_at INTEGER, duration_ms INTEGER,
                 time_to_first_token_ms INTEGER, input_tokens INTEGER, output_tokens INTEGER,
                 cache_read_input_tokens INTEGER, cache_creation_input_tokens INTEGER,
-                model_id TEXT, provider_id TEXT, source TEXT
+                model_id TEXT, provider_id TEXT, source TEXT,
+                call_count INTEGER NOT NULL DEFAULT 1
              );
              INSERT INTO session VALUES ('s1', NULL, '/proj/a');
              -- dsh: 2000ms 总耗时, 500ms TTFT => 解码 1500ms; output=300 => 总速 150, 解码 200
              -- claude: 4000ms 总耗时, TTFT NULL => 总速 50, 解码 None
              -- antigravity: 1000ms 总耗时, 200ms TTFT => 解码 800ms; output=400 => 总速 400, 解码 500
-             INSERT INTO model_usage VALUES
+             INSERT INTO model_usage(
+                session_id, status, started_at, duration_ms, time_to_first_token_ms,
+                input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens,
+                model_id, provider_id, source
+             ) VALUES
                 ('s1','completed',1764403200000,2000,500,1000000,300,0,0,'m-dsh','p1','dsh'),
                 ('s1','completed',1764403260000,4000,NULL,2000000,200,0,0,'m-cc','p2','claude'),
                 ('s1','completed',1764403320000,1000,200,500000,400,0,0,'m-ag','p3','antigravity');",
@@ -2829,6 +2914,61 @@ mod tests {
         assert!((monthly[0].sources["claude"].cost - 6.0).abs() < 1e-9);
         assert!(monthly[0].sources["claude"].decode_tokens_per_sec.is_none());
         assert!((monthly[0].sources["dsh"].decode_tokens_per_sec.unwrap() - 200.0).abs() < 1e-9);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Hermes 汇总行口径保护：SUM(call_count)、无耗时行不拉偏全局总速度、长上下文按单次均输入判定
+    #[test]
+    fn hermes_call_count_and_speed_pairing_and_long_context() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session(id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT);
+             CREATE TABLE model_usage(
+                session_id TEXT, status TEXT, started_at INTEGER, duration_ms INTEGER,
+                time_to_first_token_ms INTEGER, input_tokens INTEGER, output_tokens INTEGER,
+                reasoning_tokens INTEGER, cache_read_input_tokens INTEGER,
+                cache_creation_input_tokens INTEGER, model_id TEXT, provider_id TEXT,
+                source TEXT, call_count INTEGER NOT NULL DEFAULT 1
+             );
+             INSERT INTO session VALUES ('s1', NULL, '/proj/a');
+             -- 普通单请求行：2000ms / 200 output => 100 tok/s
+             INSERT INTO model_usage VALUES
+                ('s1','completed',1764403200000,2000,500,100000,200,0,0,0,'m-lc','p1','mimo',1),
+             -- Hermes 汇总行：40 次调用、累计 4,000,000 input（均每次 100,000 < 256,000 不触发 2x）、
+             -- 10,000 output、duration_ms = NULL（不得拉偏全局总速度）
+                ('s1','completed',1764403260000,NULL,NULL,4000000,10000,0,0,0,'m-lc','p2','hermes',40);",
+        )
+        .unwrap();
+
+        let path = std::env::temp_dir().join("agents-dashboard-test-hermes-guard.json");
+        let mut cfg = PricingConfig::default();
+        let mut e = entry(1.0, 0.0, 0.0);
+        e.long_context = Some(crate::types::LongContextPrice {
+            threshold_tokens: 256_000,
+            multiplier: 2.0,
+        });
+        cfg.models.insert("m-lc".into(), e);
+        pricing::save(&path, &cfg).unwrap();
+
+        let range = Range { from: Some(1764403200000), to: Some(1764403600000) };
+        let summary = get_summary(&conn, &range, &path).unwrap();
+        assert_eq!(summary.requests, 41, "请求数应按 call_count 累加为 1 + 40 = 41");
+        assert!(
+            (summary.tokens_per_sec.unwrap() - 100.0).abs() < 1e-9,
+            "无耗时 Hermes 行的 10000 output 不应拉偏全局总速度，实际 {:?}",
+            summary.tokens_per_sec
+        );
+        // 费用应按 1x（(0.1M + 4.0M) * $1 = $4.1），而非被误触发 2x 成 $8.1
+        assert!(
+            (summary.cost - 4.1).abs() < 1e-9,
+            "汇总行单次均输入 100k < 256k 不应触发长上下文加价，实际 {}",
+            summary.cost
+        );
+
+        let lat = get_latency_stats(&conn, &range).unwrap();
+        assert_eq!(lat.len(), 1);
+        assert_eq!(lat[0].source, "mimo");
 
         let _ = std::fs::remove_file(&path);
     }

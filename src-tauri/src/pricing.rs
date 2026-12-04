@@ -15,7 +15,7 @@ pub fn local_minute(started_at_ms: i64) -> i64 {
 }
 
 /// 该分钟数是否落在峰时段:windows 是 kind 指定的那一类时段,另一类即当日补集。
-fn is_peak_minute(peak: &PeakPricing, min: i64) -> bool {
+pub(crate) fn is_peak_minute(peak: &PeakPricing, min: i64) -> bool {
     let listed = peak
         .windows
         .iter()
@@ -61,7 +61,109 @@ pub fn default_pricing() -> PricingMap {
     for (id, entry) in codex_default_pricing() {
         m.entry(id.to_string()).or_insert(entry);
     }
+    for (id, entry) in hermes_mimo_default_pricing() {
+        m.entry(id.to_string()).or_insert(entry);
+    }
     m
+}
+
+/// Hermes 与 MiMo 常见模型官方参考单价：
+/// - 小米 MiMo 国内按量计费（元/百万 token，取自 mimo.mi.com/docs/zh-CN/price/pay-as-you-go，缓存写限时免费）：
+///   Pro 档 ¥3/¥6/¥0.025；Flash/V2.5 档 ¥1/¥2/¥0.02；V2.5 UltraSpeed 3x = ¥9/¥18/¥0.075；V2 Pro 历史价 ¥7/¥21/¥1.4（>256K 2x）
+/// - DeepSeek V4 官方国内按量计费（元/百万 token，取自 api-docs.deepseek.com/zh-cn/quick_start/pricing，含高峰 2x）：
+///   V4 Flash 空闲 ¥1/¥4/¥0.02；V4 Pro 空闲 ¥4.5/¥13.5/¥0.15；高峰 09:00-12:00 / 14:00-18:00
+/// - GLM-5.1 / Grok-4.6 官方标准 API 价（美元/百万 token）
+pub fn hermes_mimo_default_pricing() -> Vec<(&'static str, PriceEntry)> {
+    use crate::types::{LongContextPrice, PeakWindow};
+    let cny = |input: f64, output: f64, cache_read: f64| PriceEntry {
+        input,
+        output,
+        cache_read,
+        cache_write: 0.0,
+        currency: Some("cny".to_string()),
+        peak: None,
+        long_context: None,
+    };
+    let usd = |input: f64, output: f64, cache_read: f64| PriceEntry {
+        input,
+        output,
+        cache_read,
+        cache_write: 0.0,
+        currency: None,
+        peak: None,
+        long_context: None,
+    };
+    let ds_peak = || {
+        Some(PeakPricing {
+            multiplier: 2.0,
+            kind: "peak".to_string(),
+            windows: vec![
+                PeakWindow { start_min: 540, end_min: 720 },
+                PeakWindow { start_min: 840, end_min: 1080 },
+            ],
+        })
+    };
+    let mut mimo_v2_pro = cny(7.0, 21.0, 1.4);
+    mimo_v2_pro.long_context = Some(LongContextPrice {
+        threshold_tokens: 256_000,
+        multiplier: 2.0,
+    });
+    let mut ds_v4_flash = cny(1.0, 4.0, 0.02);
+    ds_v4_flash.peak = ds_peak();
+    let mut ds_v4_pro = cny(4.5, 13.5, 0.15);
+    ds_v4_pro.peak = ds_peak();
+    let mut grok_46 = usd(2.0, 6.0, 0.5);
+    grok_46.long_context = Some(LongContextPrice {
+        threshold_tokens: 200_000,
+        multiplier: 2.0,
+    });
+
+    vec![
+        ("mimo-v2.5-pro", cny(3.0, 6.0, 0.025)),
+        ("mimo-v2.5", cny(1.0, 2.0, 0.02)),
+        ("mimo-v2.5-pro-ultraspeed", cny(9.0, 18.0, 0.075)),
+        ("mimo-v2-pro", mimo_v2_pro),
+        ("mimo-v2.6-pro", cny(3.0, 6.0, 0.025)),
+        ("mimo-v2.6-flash", cny(1.0, 2.0, 0.02)),
+        ("xiaomi/mimo-v2.6-flash", cny(1.0, 2.0, 0.02)),
+        ("mimo-pro", cny(3.0, 6.0, 0.025)),
+        ("mimo-x-pro-preview", cny(3.0, 6.0, 0.025)),
+        ("mimo-auto", cny(3.0, 6.0, 0.025)),
+        ("mimo-flash", cny(1.0, 2.0, 0.02)),
+        ("mimo-x-flash-preview", cny(1.0, 2.0, 0.02)),
+        ("deepseek-v4-flash", ds_v4_flash),
+        ("deepseek-v4-pro", ds_v4_pro),
+        ("glm-5.1", usd(1.4, 4.4, 0.26)),
+        ("grok-4.6", grok_46),
+    ]
+}
+
+/// 已有 pricing.json 的一次性 Hermes / MiMo 官方模型单价种子迁移：
+/// 只补缺失或全 0 占位条目，不动用户改过的价。
+pub fn ensure_hermes_mimo_seeded(path: &Path) {
+    const SEED: &str = "hermes-mimo-v1";
+    let mut cfg = load_uncached(path);
+    if cfg.seeded_sources.iter().any(|s| s == SEED) {
+        return;
+    }
+    for (id, price) in hermes_mimo_default_pricing() {
+        match cfg.models.get_mut(id) {
+            Some(existing)
+                if existing.input == 0.0
+                    && existing.output == 0.0
+                    && existing.cache_read == 0.0
+                    && existing.cache_write == 0.0 =>
+            {
+                *existing = price;
+            }
+            Some(_) => {}
+            None => {
+                cfg.models.insert(id.to_string(), price);
+            }
+        }
+    }
+    cfg.seeded_sources.push(SEED.to_string());
+    let _ = save(path, &cfg);
 }
 
 /// OpenAI / Codex 官方模型参考单价（美元/百万 token，取自 OpenAI API Standard 短上下文官方价）。
@@ -343,7 +445,7 @@ fn cache() -> &'static Mutex<HashMap<PathBuf, CacheEntry>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn file_stamp(path: &Path) -> Option<(SystemTime, u64)> {
+pub fn file_stamp(path: &Path) -> Option<(SystemTime, u64)> {
     let meta = std::fs::metadata(path).ok()?;
     Some((meta.modified().ok()?, meta.len()))
 }
@@ -435,6 +537,7 @@ impl PricingConfig {
     /// 关键口径:zcode 的 input_tokens 是**含缓存命中**的总 prompt(OpenAI usage 口径,
     /// raw_usage_json 里 totalTokens = inputTokens + outputTokens,cacheReadTokens 是 inputTokens 的子集),
     /// 因此输入价只能作用于未命中部分 (input − cache_read),否则命中部分会被计两次。
+    #[allow(dead_code)]
     pub fn cost_row(
         &self,
         model_id: &str,
@@ -452,6 +555,7 @@ impl PricingConfig {
     /// 缓存节省 = 缓存读 tokens × (实际输入价 − 实际缓存读价):命中部分若不按缓存读价
     /// 而是按输入价计费本应多花的钱。价格表里的数字币种不同、峰谷/长上下文加价不同
     /// 都会改变这四项单价,因此必须与实际计费走同一个 price_for。
+    #[allow(dead_code)]
     pub fn row_cost(
         &self,
         model_id: &str,
@@ -471,7 +575,31 @@ impl PricingConfig {
         )
     }
 
+    /// 与 row_cost 相同，但支持多请求汇总行（如 Hermes 会话/小时桶行）：
+    /// 按单次平均输入 `input_tokens / call_count` 判定长上下文加价阈值，防止汇总行被误判为超长上下文。
+    pub fn row_cost_for_calls(
+        &self,
+        model_id: &str,
+        started_at_ms: i64,
+        input_tokens: i64,
+        output_tokens: i64,
+        cache_read_tokens: i64,
+        cache_create_tokens: i64,
+        call_count: i64,
+    ) -> RowCost {
+        self.row_cost_at_minute_for_calls(
+            model_id,
+            local_minute(started_at_ms),
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_create_tokens,
+            call_count,
+        )
+    }
+
     /// 与 row_cost 相同,但峰谷判定直接吃分钟数；批量计价时调用方按分钟缓存换算结果。
+    #[allow(dead_code)]
     pub fn row_cost_at_minute(
         &self,
         model_id: &str,
@@ -480,6 +608,28 @@ impl PricingConfig {
         output_tokens: i64,
         cache_read_tokens: i64,
         cache_create_tokens: i64,
+    ) -> RowCost {
+        self.row_cost_at_minute_for_calls(
+            model_id,
+            minute,
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_create_tokens,
+            1,
+        )
+    }
+
+    /// 批量计价入口，支持按 `call_count` 折算单次平均输入后再做长上下文加价判定。
+    pub fn row_cost_at_minute_for_calls(
+        &self,
+        model_id: &str,
+        minute: i64,
+        input_tokens: i64,
+        output_tokens: i64,
+        cache_read_tokens: i64,
+        cache_create_tokens: i64,
+        call_count: i64,
     ) -> RowCost {
         let Some(entry) = self.models.get(model_id) else {
             return RowCost { cost: 0.0, saving: 0.0, priced: false, is_cny: false };
@@ -494,7 +644,9 @@ impl PricingConfig {
                 is_cny: is_cny_currency(entry.currency.as_deref()),
             };
         }
-        let (p_in, p_out, p_read, p_write) = self.price_for_minute(entry, minute, input_tokens);
+        let calls = call_count.max(1);
+        let per_call_input = input_tokens / calls;
+        let (p_in, p_out, p_read, p_write) = self.price_for_minute(entry, minute, per_call_input);
         let miss = (input_tokens - cache_read_tokens).max(0) as f64;
         let read = cache_read_tokens.max(0) as f64;
         let cost = (miss * p_in

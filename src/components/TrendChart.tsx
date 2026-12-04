@@ -24,6 +24,7 @@ import {
   fmtBucketTooltip,
   inferGranularity,
   resolveGranularityConfig,
+  rollupTrendPoints,
 } from "../lib/trendGranularity";
 import { useResolvedTheme } from "../theme";
 import { ChartMetric, ChartMetricsStrip } from "./ui/chart-metrics";
@@ -104,7 +105,16 @@ export function TrendChart({
       ? grainOverride
       : granCfg.defaultGranularity;
 
-  const needsCustomQuery = Boolean(request && effectiveGrain !== granCfg.defaultGranularity);
+  // 日 → 周 / 月由前端直接归并，切换瞬时完成且不触发额外后端查询
+  const localRolledPoints = useMemo<TrendPoint[] | null>(() => {
+    if (effectiveGrain !== "week" && effectiveGrain !== "month") return null;
+    if (granCfg.defaultGranularity !== "day") return null;
+    return rollupTrendPoints(points, effectiveGrain);
+  }, [effectiveGrain, granCfg.defaultGranularity, points]);
+
+  const needsCustomQuery = Boolean(
+    request && effectiveGrain !== granCfg.defaultGranularity && !localRolledPoints,
+  );
 
   const customQuery = useQuery({
     queryKey: request
@@ -126,12 +136,13 @@ export function TrendChart({
   }, [dataUpdatedAt, needsCustomQuery, customQuery.refetch]);
 
   const rawPoints = useMemo<Array<TrendPoint | MonthPoint>>(() => {
+    if (localRolledPoints) return localRolledPoints;
     if (!needsCustomQuery) return points;
     if (customQuery.data) return customQuery.data;
     // 月粒度加载首帧直接借用主快照里的 monthly 兜底，避免闪烁
     if (effectiveGrain === "month" && monthly && monthly.length > 0) return monthly;
     return points;
-  }, [needsCustomQuery, customQuery.data, effectiveGrain, monthly, points]);
+  }, [localRolledPoints, needsCustomQuery, customQuery.data, effectiveGrain, monthly, points]);
 
   const activeGrain = useMemo<TrendGranularity>(() => {
     if (rawPoints.length > 0) return inferGranularity(rawPoints[0].bucket);

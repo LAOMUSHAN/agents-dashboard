@@ -193,6 +193,9 @@ pub struct AntigravityIndexer {
     min_interval: Duration,
     last_run: Option<Instant>,
     last_error: Option<String>,
+    schema_ready: bool,
+    last_stats: Option<IndexStats>,
+    data_version: u64,
 }
 
 impl AntigravityIndexer {
@@ -204,7 +207,14 @@ impl AntigravityIndexer {
             min_interval: Duration::from_secs(2),
             last_run: None,
             last_error: None,
+            schema_ready: false,
+            last_stats: None,
+            data_version: 1,
         }
+    }
+
+    pub fn data_version(&self) -> u64 {
+        self.data_version
     }
 
     /// 供主进程测试或按需查看：是否存在任一可用根目录。
@@ -219,6 +229,9 @@ impl AntigravityIndexer {
         if !full {
             if let Some(t) = self.last_run {
                 if t.elapsed() < self.min_interval {
+                    if let Some(cached) = &self.last_stats {
+                        return Ok(cached.clone());
+                    }
                     return self.stats();
                 }
             }
@@ -230,10 +243,12 @@ impl AntigravityIndexer {
         if !self.has_any_root() {
             let mut stats = self.stats_with(&conn)?;
             stats.available = false;
+            self.last_stats = Some(stats.clone());
             return Ok(stats);
         }
 
-        let (summaries, summaries_stamp) = self.load_all_summaries();
+        // 先只查文件元数据指纹；只有摘要库真的变了或有脏会话文件时才打开 17MB 摘要库
+        let summaries_stamp = self.compute_summaries_stamp();
         let prev_stamp: Option<String> = conn
             .query_row(
                 "SELECT value FROM antigravity_meta WHERE key='summaries_stamp'",
@@ -246,6 +261,23 @@ impl AntigravityIndexer {
         let files = self.scan();
         let mut stored = self.load_files(&conn)?;
         let effective_full = full || stored.is_empty();
+        let has_dirty = effective_full
+            || files.iter().any(|f| {
+                !stored
+                    .get(&f.canonical)
+                    .map(|s| {
+                        s.size == f.size
+                            && s.mtime == f.mtime
+                            && s.wal_size == f.wal_size
+                            && s.wal_mtime == f.wal_mtime
+                    })
+                    .unwrap_or(false)
+            });
+        let summaries = if summaries_changed || has_dirty {
+            self.load_all_summaries().0
+        } else {
+            HashMap::new()
+        };
         let started = Instant::now();
         let mut parsed_files = 0i64;
         let mut errors: Vec<String> = Vec::new();
@@ -300,6 +332,7 @@ impl AntigravityIndexer {
             .filter(|(k, _)| !present.contains(k.as_str()))
             .map(|(k, v)| (k, v.session_id))
             .collect();
+        let had_gone = !gone.is_empty();
         for (path, sid) in gone {
             if let Some(sid) = sid {
                 let still_ref: bool = conn
@@ -321,31 +354,52 @@ impl AntigravityIndexer {
             refresh_sessions_from_summaries(&mut conn, &summaries)?;
         }
 
-        conn.execute(
-            "INSERT INTO antigravity_meta(key,value) VALUES('summaries_stamp',?1)
-             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            params![summaries_stamp],
-        )?;
-        conn.execute(
-            "INSERT INTO antigravity_meta(key,value) VALUES('last_indexed_at',?1)
-             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            params![now_ms().to_string()],
-        )?;
+        let mutated = parsed_files > 0 || had_gone || summaries_changed || effective_full;
+        if mutated {
+            conn.execute(
+                "INSERT INTO antigravity_meta(key,value) VALUES('summaries_stamp',?1)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![summaries_stamp],
+            )?;
+            conn.execute(
+                "INSERT INTO antigravity_meta(key,value) VALUES('last_indexed_at',?1)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![now_ms().to_string()],
+            )?;
+            self.data_version += 1;
+        }
 
         self.last_error = if errors.is_empty() {
             None
         } else {
             Some(errors.join("；"))
         };
+        if !mutated && errors.is_empty() {
+            if let Some(cached) = &self.last_stats {
+                let mut s = cached.clone();
+                s.parsed_files = 0;
+                s.full_rebuild = false;
+                s.last_error = None;
+                return Ok(s);
+            }
+        }
         let mut stats = self.stats_with(&conn)?;
         stats.parsed_files = parsed_files;
         stats.full_rebuild = effective_full;
+        let mut cached = stats.clone();
+        cached.parsed_files = 0;
+        cached.full_rebuild = false;
+        self.last_stats = Some(cached);
         Ok(stats)
     }
 
     pub fn stats(&self) -> Result<IndexStats, AppError> {
-        let mut conn = self.open()?;
-        self.init_schema(&mut conn)?;
+        if let Some(cached) = &self.last_stats {
+            return Ok(cached.clone());
+        }
+        let conn = self.open()?;
+        ensure_meta(&conn)?;
+        ensure_tables(&conn)?;
         let mut stats = self.stats_with(&conn)?;
         if !self.has_any_root() {
             stats.available = false;
@@ -405,7 +459,10 @@ impl AntigravityIndexer {
         Ok(conn)
     }
 
-    fn init_schema(&self, conn: &mut Connection) -> Result<(), AppError> {
+    fn init_schema(&mut self, conn: &mut Connection) -> Result<(), AppError> {
+        if self.schema_ready {
+            return Ok(());
+        }
         ensure_meta(conn)?;
         let version: Option<String> = conn
             .query_row(
@@ -421,14 +478,37 @@ impl AntigravityIndexer {
                  DROP TABLE IF EXISTS antigravity_model_usage;
                  DROP TABLE IF EXISTS antigravity_tool_usage;",
             )?;
+            ensure_tables(conn)?;
+            conn.execute(
+                "INSERT INTO antigravity_meta(key,value) VALUES('schema_version',?1)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![SCHEMA_VERSION],
+            )?;
+        } else {
+            ensure_tables(conn)?;
         }
-        ensure_tables(conn)?;
-        conn.execute(
-            "INSERT INTO antigravity_meta(key,value) VALUES('schema_version',?1)
-             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            params![SCHEMA_VERSION],
-        )?;
+        self.schema_ready = true;
         Ok(())
+    }
+
+    fn compute_summaries_stamp(&self) -> String {
+        let mut stamps = Vec::new();
+        for root in &self.roots {
+            let db_path = root.join("conversation_summaries.db");
+            let Ok(meta) = fs::metadata(&db_path) else {
+                continue;
+            };
+            let (ws, wm) = wal_stamp(&db_path);
+            stamps.push(format!(
+                "{}:{}:{}:{}:{}",
+                db_path.display(),
+                meta.len(),
+                mtime_ms(&meta),
+                ws,
+                wm
+            ));
+        }
+        stamps.join("|")
     }
 
     fn load_all_summaries(&self) -> (HashMap<String, SummaryInfo>, String) {
@@ -674,7 +754,8 @@ pub fn ensure_tables(conn: &Connection) -> Result<(), AppError> {
             completed_at INTEGER,
             duration_ms INTEGER
          );
-         CREATE INDEX IF NOT EXISTS idx_ag_tool_session ON antigravity_tool_usage(session_id);",
+         CREATE INDEX IF NOT EXISTS idx_ag_tool_session ON antigravity_tool_usage(session_id);
+         CREATE INDEX IF NOT EXISTS idx_ag_tool_started ON antigravity_tool_usage(started_at);",
     )?;
     Ok(())
 }

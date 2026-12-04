@@ -133,14 +133,14 @@ pub fn decode_ms_of(duration_ms: Option<i64>, ttft_ms: Option<i64>, output_token
 }
 
 /// 时间范围(epoch ms,闭区间),来自前端筛选
-#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Deserialize)]
 pub struct Range {
     pub from: Option<i64>,
     pub to: Option<i64>,
 }
 
 /// 趋势图分桶粒度；缺省按时间范围跨度自动推导（≤24h 按小时，否则按天）
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TrendGranularity {
     Hour,
@@ -149,7 +149,11 @@ pub enum TrendGranularity {
     Month,
 }
 
-#[derive(Debug, Serialize)]
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
+}
+
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Summary {
     pub requests: i64,
@@ -198,6 +202,15 @@ pub struct TrendPoint {
     /// 各 Agent（来源）在该桶内的完整明细：Token、费用、总速度、解码速度
     #[serde(default)]
     pub sources: BTreeMap<String, TokenCost>,
+    /// 原始加权速度累计量，供前端日→周/月即时归并（零后端请求）
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub speed_output_tokens: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub speed_duration_ms: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub decode_output_tokens: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub decode_duration_ms: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -209,10 +222,19 @@ pub struct TokenCost {
     pub tokens_per_sec: Option<f64>,
     /// 该模型/供应商解码速度(tok/s),口径同上;无配对数据时为 None
     pub decode_tokens_per_sec: Option<f64>,
+    /// 原始加权速度累计量，供前端日→周/月即时归并
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub speed_output_tokens: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub speed_duration_ms: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub decode_output_tokens: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub decode_duration_ms: i64,
 }
 
 /// 按模型拆分的趋势点;models 覆盖该桶内出现过的所有模型
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelTrendPoint {
     pub bucket: String,
@@ -220,14 +242,14 @@ pub struct ModelTrendPoint {
 }
 
 /// 按供应商拆分的趋势点;键为 provider_id,展示名由前端映射
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderTrendPoint {
     pub bucket: String,
     pub providers: BTreeMap<String, TokenCost>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelStat {
     /// "zcode" / "dsh"；全部范围下同一模型可能两行（速率/分位数不能混算）
@@ -255,7 +277,7 @@ pub struct ModelStat {
 }
 
 /// 按代理(agent 列)汇总的统计;agent 为 None 表示该行未记录代理
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentStat {
     pub source: String,
@@ -276,7 +298,7 @@ pub struct AgentStat {
     pub errors: i64,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectStat {
     pub directory: String,
@@ -334,7 +356,7 @@ pub struct ProviderModelStat {
 }
 
 /// 按供应商(provider_id)汇总的统计;name 来自 zcode 配置文件,未收录时等于 provider_id
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderStat {
     pub source: String,
@@ -393,6 +415,8 @@ pub struct RequestRow {
     /// 该行模型价格条目的币种("cny"/"usd";缺省 None 按美元)。
     /// 费用列据此决定符号,与「模型单价」面板同一模型显示的单位一致
     pub currency: Option<String>,
+    /// 该行代表的真实调用次数：逐请求源恒为 1，Hermes 汇总/小时桶行 > 1
+    pub call_count: i64,
 }
 
 /// 请求日志分组 = 一个根会话及其子代理会话的全部请求
@@ -417,7 +441,7 @@ pub struct RequestLogResponse {
 }
 
 /// 单个工具的调用统计(tool_usage 表)
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolStat {
     pub source: String,
@@ -430,7 +454,7 @@ pub struct ToolStat {
 }
 
 /// 一组同类型错误(error_type + error_code 相同);空串与 null 的区分沿用了旧版口径(COALESCE 为空串)
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ErrorGroup {
     pub error_type: String,
@@ -439,7 +463,7 @@ pub struct ErrorGroup {
     pub sample_message: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ErrorStats {
     pub total: i64,
@@ -456,7 +480,7 @@ pub struct ErrorStats {
 }
 
 /// 单个模型的延迟指标(epoch ms)
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LatencyStat {
     pub source: String,
@@ -474,7 +498,7 @@ pub struct LatencyStat {
 }
 
 /// 活跃热力图单元格:本地日期 + 小时 + 总 Token + 各来源拆分
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HeatCell {
     /// 本地日期 YYYY-MM-DD
@@ -491,7 +515,7 @@ pub struct HeatCell {
 }
 
 /// 月粒度趋势点;bucket 格式 "YYYY-MM"
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MonthPoint {
     pub bucket: String,
@@ -515,7 +539,7 @@ pub struct MonthPoint {
 ///
 /// 分子是该来源在窗口内摊分到的输出，分母是**全体来源**的忙碌墙钟并集——
 /// 这样各来源分项之和恒等于总速度（并行时不会重复计算墙钟）。
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SourceRate {
     pub source: String,
@@ -531,7 +555,7 @@ pub struct SourceRate {
 
 /// 实时 Token 速度：最近 `window_sec` 秒内，已完成调用的输出按「解码段与窗口的重叠
 /// 比例」摊分，再除以窗口内有调用在跑的墙钟并集。窗口长度等于前端设定的刷新间隔。
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TokenRate {
     /// 采样窗口长度（秒）
@@ -567,7 +591,7 @@ pub struct TokenRate {
 
 /// 单个来源在区间内的总量。**不受当前来源筛选影响**：侧栏用它横向比较各来源，
 /// 切到单一来源时其余来源的数字仍然真实。
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SourceTotal {
     pub source: String,
@@ -578,7 +602,7 @@ pub struct SourceTotal {
 
 /// 仪表盘一次性返回的全部数据：一次 IPC、一个数据库快照，
 /// 避免 13 个命令各查一遍导致同一屏里的数字来自不同时刻。
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DashboardPayload {
     pub summary: Summary,

@@ -12,6 +12,8 @@
 use crate::antigravity;
 use crate::claude;
 use crate::codex;
+use crate::hermes;
+use crate::mimo;
 use crate::zcode_history;
 use crate::error::AppError;
 use crate::sources::SourceFilter;
@@ -22,34 +24,45 @@ use std::path::Path;
 const MODEL_COLUMNS: &str = "source, id, session_id, model_id, provider_id, agent, status, \
      started_at, duration_ms, time_to_first_token_ms, input_tokens, output_tokens, \
      reasoning_tokens, cache_read_input_tokens, cache_creation_input_tokens, \
-     retry_count, cancelled_by_user, context_exceeded, error_type, error_code, error_message";
+     retry_count, cancelled_by_user, context_exceeded, error_type, error_code, error_message, \
+     call_count";
 const TOOL_COLUMNS: &str = "source, tool_name, status, started_at, duration_ms";
 
 const ZC_MODEL: &str = "SELECT 'zcode', 'zc:' || id, 'zc:' || session_id, model_id, \
      'zc:' || provider_id, agent, status, started_at, duration_ms, time_to_first_token_ms, \
      input_tokens, output_tokens, reasoning_tokens, cache_read_input_tokens, \
      cache_creation_input_tokens, retry_count, cancelled_by_user, context_exceeded, \
-     error_type, error_code, error_message FROM zc.model_usage";
+     error_type, error_code, error_message, 1 FROM zc.model_usage";
 const DSH_MODEL: &str = "SELECT 'dsh', 'dsh:' || id, 'dsh:' || session_id, model_id, \
      'dsh:' || provider_id, agent, status, started_at, duration_ms, time_to_first_token_ms, \
      input_tokens, output_tokens, reasoning_tokens, cache_read_input_tokens, \
      cache_creation_input_tokens, retry_count, cancelled_by_user, context_exceeded, \
-     error_type, error_code, error_message FROM dsh_model_usage";
+     error_type, error_code, error_message, 1 FROM dsh_model_usage";
 const CLAUDE_MODEL: &str = "SELECT 'claude', 'cc:' || id, 'cc:' || session_id, model_id, \
      'cc:' || provider_id, agent, status, started_at, duration_ms, time_to_first_token_ms, \
      input_tokens, output_tokens, reasoning_tokens, cache_read_input_tokens, \
      cache_creation_input_tokens, retry_count, cancelled_by_user, context_exceeded, \
-     error_type, error_code, error_message FROM claude_model_usage";
+     error_type, error_code, error_message, 1 FROM claude_model_usage";
 const AG_MODEL: &str = "SELECT 'antigravity', 'ag:' || id, 'ag:' || session_id, model_id, \
      'ag:' || provider_id, agent, status, started_at, duration_ms, time_to_first_token_ms, \
      input_tokens, output_tokens, reasoning_tokens, cache_read_input_tokens, \
      cache_creation_input_tokens, retry_count, cancelled_by_user, context_exceeded, \
-     error_type, error_code, error_message FROM antigravity_model_usage";
+     error_type, error_code, error_message, 1 FROM antigravity_model_usage";
 const CX_MODEL: &str = "SELECT 'codex', 'cx:' || id, 'cx:' || session_id, model_id, \
      'cx:' || provider_id, agent, status, started_at, duration_ms, time_to_first_token_ms, \
      input_tokens, output_tokens, reasoning_tokens, cache_read_input_tokens, \
      cache_creation_input_tokens, retry_count, cancelled_by_user, context_exceeded, \
-     error_type, error_code, error_message FROM codex_model_usage";
+     error_type, error_code, error_message, 1 FROM codex_model_usage";
+const HM_MODEL: &str = "SELECT 'hermes', 'hm:' || id, 'hm:' || session_id, model_id, \
+     'hm:' || provider_id, agent, status, started_at, duration_ms, time_to_first_token_ms, \
+     input_tokens, output_tokens, reasoning_tokens, cache_read_input_tokens, \
+     cache_creation_input_tokens, retry_count, cancelled_by_user, context_exceeded, \
+     error_type, error_code, error_message, call_count FROM hermes_model_usage";
+const MM_MODEL: &str = "SELECT 'mimo', 'mm:' || id, 'mm:' || session_id, model_id, \
+     'mm:' || provider_id, agent, status, started_at, duration_ms, time_to_first_token_ms, \
+     input_tokens, output_tokens, reasoning_tokens, cache_read_input_tokens, \
+     cache_creation_input_tokens, retry_count, cancelled_by_user, context_exceeded, \
+     error_type, error_code, error_message, 1 FROM mimo_model_usage";
 
 // session 用 TEMP TABLE 而不是 VIEW：带命名空间前缀的 id 必须是真实列 + 索引，
 /// 否则 model_usage 与 session 的 join 用不上索引，7 万行会退化成几十秒。
@@ -63,6 +76,10 @@ const AG_SESSION_INSERT: &str = "INSERT INTO session(source,id,parent_id,directo
      SELECT 'antigravity', 'ag:' || id, 'ag:' || parent_id, directory, title, task_type FROM antigravity_session";
 const CX_SESSION_INSERT: &str = "INSERT INTO session(source,id,parent_id,directory,title,task_type)
      SELECT 'codex', 'cx:' || id, 'cx:' || parent_id, directory, title, task_type FROM codex_session";
+const HM_SESSION_INSERT: &str = "INSERT INTO session(source,id,parent_id,directory,title,task_type)
+     SELECT 'hermes', 'hm:' || id, 'hm:' || parent_id, directory, title, task_type FROM hermes_session";
+const MM_SESSION_INSERT: &str = "INSERT INTO session(source,id,parent_id,directory,title,task_type)
+     SELECT 'mimo', 'mm:' || id, 'mm:' || parent_id, directory, title, task_type FROM mimo_session";
 
 // ZCode 早期用量（model_usage 表出现之前）：从 message.data / part.data 物化到索引库，
 // 与实时行同属 'zcode' 源、共用 'zc:' 命名空间前缀（session 直接复用 zc.session）。
@@ -70,7 +87,7 @@ const ZH_MODEL: &str = "SELECT 'zcode', id, 'zc:' || session_id, model_id, \
      'zc:' || provider_id, agent, status, started_at, duration_ms, time_to_first_token_ms, \
      input_tokens, output_tokens, reasoning_tokens, cache_read_input_tokens, \
      cache_creation_input_tokens, retry_count, cancelled_by_user, context_exceeded, \
-     error_type, error_code, error_message FROM zcode_history_model_usage";
+     error_type, error_code, error_message, 1 FROM zcode_history_model_usage";
 const ZH_TOOL: &str = "SELECT 'zcode', tool_name, status, started_at, duration_ms FROM zcode_history_tool_usage";
 
 const ZC_TOOL: &str = "SELECT 'zcode', tool_name, status, started_at, duration_ms FROM zc.tool_usage";
@@ -78,6 +95,8 @@ const DSH_TOOL: &str = "SELECT 'dsh', tool_name, status, started_at, duration_ms
 const CLAUDE_TOOL: &str = "SELECT 'claude', tool_name, status, started_at, duration_ms FROM claude_tool_usage";
 const AG_TOOL: &str = "SELECT 'antigravity', tool_name, status, started_at, duration_ms FROM antigravity_tool_usage";
 const CX_TOOL: &str = "SELECT 'codex', tool_name, status, started_at, duration_ms FROM codex_tool_usage";
+const HM_TOOL: &str = "SELECT 'hermes', tool_name, status, started_at, duration_ms FROM hermes_tool_usage";
+const MM_TOOL: &str = "SELECT 'mimo', tool_name, status, started_at, duration_ms FROM mimo_tool_usage";
 
 /// zcode 库不存在时用它顶上，让两个分支的视图结构保持一致（空表）。
 const EMPTY_ZCODE_SCHEMA: &str = "
@@ -112,6 +131,8 @@ pub fn open_query(
     zcode_history::ensure_tables(&conn)?;
     antigravity::ensure_tables(&conn)?;
     codex::ensure_tables(&conn)?;
+    hermes::ensure_tables(&conn)?;
+    mimo::ensure_tables(&conn)?;
     attach_zcode(&conn, zcode_path)?;
 
     // session 物化成临时表（约 3 千行）：命名空间 id 作为真实主键，join 才走索引。
@@ -126,13 +147,15 @@ pub fn open_query(
     .map_err(|e| AppError::Unavailable(format!("创建会话查询面失败: {e}")))?;
     match filter {
         SourceFilter::All => conn.execute_batch(&format!(
-            "{ZC_SESSION_INSERT}; {CX_SESSION_INSERT}; {DSH_SESSION_INSERT}; {CLAUDE_SESSION_INSERT}; {AG_SESSION_INSERT};"
+            "{ZC_SESSION_INSERT}; {CX_SESSION_INSERT}; {DSH_SESSION_INSERT}; {CLAUDE_SESSION_INSERT}; {AG_SESSION_INSERT}; {HM_SESSION_INSERT}; {MM_SESSION_INSERT};"
         )),
         SourceFilter::Zcode => conn.execute_batch(ZC_SESSION_INSERT),
         SourceFilter::Codex => conn.execute_batch(CX_SESSION_INSERT),
         SourceFilter::Dsh => conn.execute_batch(DSH_SESSION_INSERT),
         SourceFilter::Claude => conn.execute_batch(CLAUDE_SESSION_INSERT),
         SourceFilter::Antigravity => conn.execute_batch(AG_SESSION_INSERT),
+        SourceFilter::Hermes => conn.execute_batch(HM_SESSION_INSERT),
+        SourceFilter::Mimo => conn.execute_batch(MM_SESSION_INSERT),
     }
     .map_err(|e| AppError::Unavailable(format!("填充会话查询面失败: {e}")))?;
 
@@ -141,14 +164,16 @@ pub fn open_query(
     let zc_tool = format!("{ZC_TOOL} UNION ALL {ZH_TOOL}");
     let (model, tool) = match filter {
         SourceFilter::All => (
-            format!("{zc_model} UNION ALL {CX_MODEL} UNION ALL {DSH_MODEL} UNION ALL {CLAUDE_MODEL} UNION ALL {AG_MODEL}"),
-            format!("{zc_tool} UNION ALL {CX_TOOL} UNION ALL {DSH_TOOL} UNION ALL {CLAUDE_TOOL} UNION ALL {AG_TOOL}"),
+            format!("{zc_model} UNION ALL {CX_MODEL} UNION ALL {DSH_MODEL} UNION ALL {CLAUDE_MODEL} UNION ALL {AG_MODEL} UNION ALL {HM_MODEL} UNION ALL {MM_MODEL}"),
+            format!("{zc_tool} UNION ALL {CX_TOOL} UNION ALL {DSH_TOOL} UNION ALL {CLAUDE_TOOL} UNION ALL {AG_TOOL} UNION ALL {HM_TOOL} UNION ALL {MM_TOOL}"),
         ),
         SourceFilter::Zcode => (zc_model, zc_tool),
         SourceFilter::Codex => (CX_MODEL.to_string(), CX_TOOL.to_string()),
         SourceFilter::Dsh => (DSH_MODEL.to_string(), DSH_TOOL.to_string()),
         SourceFilter::Claude => (CLAUDE_MODEL.to_string(), CLAUDE_TOOL.to_string()),
         SourceFilter::Antigravity => (AG_MODEL.to_string(), AG_TOOL.to_string()),
+        SourceFilter::Hermes => (HM_MODEL.to_string(), HM_TOOL.to_string()),
+        SourceFilter::Mimo => (MM_MODEL.to_string(), MM_TOOL.to_string()),
     };
     conn.execute_batch(&format!(
         "CREATE TEMP VIEW model_usage({MODEL_COLUMNS}) AS {model};

@@ -1,0 +1,762 @@
+//! ZCode 实时库增量镜像（`zcode_live_*` 表，存于共享索引库 `dsh-index.sqlite`）。
+//!
+//! ZCode 主库 `~/.zcode/cli/db/db.sqlite` 包含百万级 `part` 正文，体积可达数 GB；
+//! 冷启动时直接扫主库里的 `model_usage` / `tool_usage` 会触发大量随机磁盘读。
+//! 本模块将 `zc.session` / `zc.model_usage` / `zc.tool_usage` 按 `(size, mtime, wal)` 与
+//! `rowid` 水位增量镜像到紧凑的索引库中，供内存分析引擎单遍快速加载：
+//! - 源库与 WAL 未变化时，不打开源库、不写索引库；
+//! - 仅 `message` / `part` 变动而用量表未变动时，不递增 `data_version`、不触发重算；
+//! - 对源库始终只读（`mode=ro` + `query_only=ON`），没有后台线程，退出即停。
+
+use crate::error::AppError;
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+const SCHEMA_VERSION: &str = "1";
+/// 增量回看尾部行数，用于捕捉刚刚原地更新的请求/工具行
+const TAIL_RECHECK_ROWS: i64 = 32;
+
+pub struct ZcodeLiveIndexer {
+    zcode_path: PathBuf,
+    db_path: PathBuf,
+    min_interval: Duration,
+    last_run: Option<Instant>,
+    schema_ready: bool,
+    initialized: bool,
+    last_available: bool,
+    last_stamp: Option<String>,
+    /// 每次源数据实际发生变化时递增，供内存分析引擎按分区增量重载
+    data_version: u64,
+}
+
+impl ZcodeLiveIndexer {
+    pub fn new(zcode_path: PathBuf, db_path: PathBuf) -> Self {
+        ZcodeLiveIndexer {
+            zcode_path,
+            db_path,
+            min_interval: Duration::from_secs(2),
+            last_run: None,
+            schema_ready: false,
+            initialized: false,
+            last_available: false,
+            last_stamp: None,
+            data_version: 1,
+        }
+    }
+
+    pub fn data_version(&self) -> u64 {
+        self.data_version
+    }
+
+    pub fn available(&self) -> bool {
+        self.zcode_path.exists()
+    }
+
+    /// 供查询前调用：2 秒节流 + 文件指纹快路径；源库未变时零 SQLite 打开。
+    pub fn ensure_fresh(&mut self, full: bool) -> Result<bool, AppError> {
+        if !full {
+            if let Some(t) = self.last_run {
+                if t.elapsed() < self.min_interval && self.initialized {
+                    return Ok(self.last_available);
+                }
+            }
+        }
+
+        if !self.zcode_path.exists() {
+            if !self.initialized || self.last_available || full {
+                let conn = self.open_index()?;
+                self.init_schema(&conn, false)?;
+                let had_rows: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM zcode_live_model_usage)
+                             OR EXISTS(SELECT 1 FROM zcode_live_session)
+                             OR EXISTS(SELECT 1 FROM zcode_live_tool_usage)",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(false);
+                if had_rows {
+                    conn.execute_batch(
+                        "DELETE FROM zcode_live_session;
+                         DELETE FROM zcode_live_model_usage;
+                         DELETE FROM zcode_live_tool_usage;
+                         DELETE FROM zcode_live_meta WHERE key <> 'schema_version';",
+                    )?;
+                    self.data_version += 1;
+                }
+                self.initialized = true;
+                self.last_available = false;
+                self.last_stamp = None;
+            }
+            self.last_run = Some(Instant::now());
+            return Ok(false);
+        }
+
+        let stamp = file_stamp(&self.zcode_path);
+        if !full && self.initialized && self.last_stamp.as_deref() == Some(stamp.as_str()) {
+            self.last_run = Some(Instant::now());
+            return Ok(true);
+        }
+
+        let mut conn = self.open_index()?;
+        let schema_rebuilt = self.init_schema(&conn, full)?;
+
+        if !full && !schema_rebuilt {
+            let saved_stamp: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM zcode_live_meta WHERE key = 'source_stamp'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if saved_stamp.as_deref() == Some(stamp.as_str()) {
+                self.last_stamp = Some(stamp);
+                self.last_available = true;
+                self.initialized = true;
+                self.last_run = Some(Instant::now());
+                return Ok(true);
+            }
+        }
+
+        let src = open_zcode_ro(&self.zcode_path)?;
+        let canonical = canonical_key(&self.zcode_path);
+        let prev_path: Option<String> = conn
+            .query_row(
+                "SELECT value FROM zcode_live_meta WHERE key = 'source_path'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let force_full = full || schema_rebuilt || prev_path.as_deref() != Some(canonical.as_str());
+
+        let changed = sync_all(&mut conn, &src, &canonical, &stamp, force_full)?;
+        if changed {
+            self.data_version += 1;
+        }
+        self.last_stamp = Some(stamp);
+        self.last_available = true;
+        self.initialized = true;
+        self.last_run = Some(Instant::now());
+        Ok(true)
+    }
+
+    fn open_index(&self) -> Result<Connection, AppError> {
+        if let Some(dir) = self.db_path.parent() {
+            fs::create_dir_all(dir).map_err(|e| {
+                AppError::Unavailable(format!("无法创建索引目录 {}: {e}", dir.display()))
+            })?;
+        }
+        let conn = Connection::open(&self.db_path).map_err(|e| {
+            AppError::Unavailable(format!("无法打开索引库 {}: {e}", self.db_path.display()))
+        })?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;",
+        )
+        .map_err(|e| AppError::Unavailable(format!("初始化索引库失败: {e}")))?;
+        Ok(conn)
+    }
+
+    fn init_schema(&mut self, conn: &Connection, full: bool) -> Result<bool, AppError> {
+        if self.schema_ready && !full {
+            return Ok(false);
+        }
+        ensure_tables(conn)?;
+        let cur: Option<String> = conn
+            .query_row(
+                "SELECT value FROM zcode_live_meta WHERE key = 'schema_version'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let rebuilt = full || cur.as_deref() != Some(SCHEMA_VERSION);
+        if rebuilt {
+            conn.execute_batch(
+                "DELETE FROM zcode_live_session;
+                 DELETE FROM zcode_live_model_usage;
+                 DELETE FROM zcode_live_tool_usage;
+                 DELETE FROM zcode_live_meta;",
+            )?;
+            conn.execute(
+                "INSERT INTO zcode_live_meta(key, value) VALUES('schema_version', ?1)",
+                [SCHEMA_VERSION],
+            )?;
+        }
+        self.schema_ready = true;
+        Ok(rebuilt)
+    }
+}
+
+pub fn ensure_tables(conn: &Connection) -> Result<(), AppError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS zcode_live_meta(
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS zcode_live_session(
+            id TEXT PRIMARY KEY,
+            parent_id TEXT,
+            directory TEXT NOT NULL DEFAULT '',
+            title TEXT,
+            task_type TEXT
+         );
+         CREATE TABLE IF NOT EXISTS zcode_live_model_usage(
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            model_id TEXT NOT NULL,
+            provider_id TEXT NOT NULL,
+            agent TEXT,
+            status TEXT NOT NULL,
+            started_at INTEGER NOT NULL,
+            duration_ms INTEGER,
+            time_to_first_token_ms INTEGER,
+            input_tokens INTEGER NOT NULL DEFAULT 0,
+            output_tokens INTEGER NOT NULL DEFAULT 0,
+            reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_read_input_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_creation_input_tokens INTEGER NOT NULL DEFAULT 0,
+            retry_count INTEGER NOT NULL DEFAULT 0,
+            cancelled_by_user INTEGER NOT NULL DEFAULT 0,
+            context_exceeded INTEGER NOT NULL DEFAULT 0,
+            error_type TEXT,
+            error_code TEXT,
+            error_message TEXT
+         );
+         CREATE INDEX IF NOT EXISTS idx_zl_mu_started ON zcode_live_model_usage(started_at);
+         CREATE INDEX IF NOT EXISTS idx_zl_mu_status ON zcode_live_model_usage(status);
+         CREATE TABLE IF NOT EXISTS zcode_live_tool_usage(
+            src_rowid INTEGER PRIMARY KEY,
+            tool_name TEXT NOT NULL,
+            status TEXT NOT NULL,
+            started_at INTEGER NOT NULL,
+            duration_ms INTEGER
+         );
+         CREATE INDEX IF NOT EXISTS idx_zl_tu_started ON zcode_live_tool_usage(started_at);
+         CREATE INDEX IF NOT EXISTS idx_zl_tu_status ON zcode_live_tool_usage(status);",
+    )?;
+    Ok(())
+}
+
+fn sync_all(
+    idx: &mut Connection,
+    src: &Connection,
+    canonical: &str,
+    stamp: &str,
+    force_full: bool,
+) -> Result<bool, AppError> {
+    let mut any_changed = force_full;
+
+    // 1. 快速探查源库三表是否有变化（仅读 COUNT + MAX(rowid) 与少量尾部指纹）
+    let (src_sess_cnt, src_sess_max_rid): (i64, i64) = src.query_row(
+        "SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM session",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let has_sess_updated = table_has_col(src, "session", "time_updated");
+    let src_sess_max_upd: i64 = if has_sess_updated {
+        src.query_row("SELECT COALESCE(MAX(time_updated), 0) FROM session", [], |r| r.get(0))
+            .unwrap_or(0)
+    } else {
+        0
+    };
+
+    let (src_mu_cnt, src_mu_max_rid): (i64, i64) = src.query_row(
+        "SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM model_usage",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let (src_tu_cnt, src_tu_max_rid): (i64, i64) = src.query_row(
+        "SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM tool_usage",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+
+    let mir_sess_cnt: i64 =
+        idx.query_row("SELECT COUNT(*) FROM zcode_live_session", [], |r| r.get(0))?;
+    let mir_mu_cnt: i64 =
+        idx.query_row("SELECT COUNT(*) FROM zcode_live_model_usage", [], |r| r.get(0))?;
+    let mir_tu_cnt: i64 =
+        idx.query_row("SELECT COUNT(*) FROM zcode_live_tool_usage", [], |r| r.get(0))?;
+
+    let prev_sess_rid = meta_i64(idx, "sess_rowid")?;
+    let prev_sess_upd = meta_i64(idx, "sess_updated")?;
+    let prev_mu_rid = meta_i64(idx, "mu_rowid")?;
+    let prev_tu_rid = meta_i64(idx, "tu_rowid")?;
+
+    let mu_running: Vec<String> = {
+        let mut st = idx.prepare("SELECT id FROM zcode_live_model_usage WHERE status = 'running'")?;
+        let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let tu_running: Vec<i64> = {
+        let mut st = idx.prepare("SELECT src_rowid FROM zcode_live_tool_usage WHERE status = 'running'")?;
+        let rows = st.query_map([], |r| r.get::<_, i64>(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+
+    let sess_dirty = force_full
+        || !has_sess_updated
+        || src_sess_cnt != mir_sess_cnt
+        || src_sess_max_rid != prev_sess_rid
+        || src_sess_max_upd != prev_sess_upd;
+    let mu_tail_sig = if !force_full && src_mu_cnt == mir_mu_cnt && src_mu_max_rid == prev_mu_rid && mu_running.is_empty() {
+        Some(mu_tail_signature(src, (src_mu_max_rid - TAIL_RECHECK_ROWS).max(0))?)
+    } else {
+        None
+    };
+    let prev_mu_tail = meta_str(idx, "mu_tail_sig")?;
+    let mu_dirty = force_full
+        || src_mu_cnt != mir_mu_cnt
+        || src_mu_max_rid != prev_mu_rid
+        || !mu_running.is_empty()
+        || mu_tail_sig.as_deref() != prev_mu_tail.as_deref();
+
+    let tu_tail_sig = if !force_full && src_tu_cnt == mir_tu_cnt && src_tu_max_rid == prev_tu_rid && tu_running.is_empty() {
+        Some(tu_tail_signature(src, (src_tu_max_rid - TAIL_RECHECK_ROWS).max(0))?)
+    } else {
+        None
+    };
+    let prev_tu_tail = meta_str(idx, "tu_tail_sig")?;
+    let tu_dirty = force_full
+        || src_tu_cnt != mir_tu_cnt
+        || src_tu_max_rid != prev_tu_rid
+        || !tu_running.is_empty()
+        || tu_tail_sig.as_deref() != prev_tu_tail.as_deref();
+
+    if !sess_dirty && !mu_dirty && !tu_dirty {
+        // 源库只有 message/part 写入、三张统计表丝毫未变：不写索引库也不触发内存重载
+        return Ok(false);
+    }
+
+    let tx = idx.transaction()?;
+
+    // 2. 同步 session
+    if sess_dirty {
+        let full_sess = force_full
+            || !has_sess_updated
+            || mir_sess_cnt == 0
+            || src_sess_cnt < mir_sess_cnt
+            || src_sess_max_rid < prev_sess_rid;
+        if full_sess {
+            tx.execute("DELETE FROM zcode_live_session", [])?;
+            copy_sessions(src, &tx, None)?;
+        } else {
+            copy_sessions(src, &tx, Some((prev_sess_rid, prev_sess_upd)))?;
+            let after_cnt: i64 =
+                tx.query_row("SELECT COUNT(*) FROM zcode_live_session", [], |r| r.get(0))?;
+            if after_cnt != src_sess_cnt {
+                tx.execute("DELETE FROM zcode_live_session", [])?;
+                copy_sessions(src, &tx, None)?;
+            }
+        }
+        any_changed = true;
+    }
+
+    // 3. 同步 model_usage
+    if mu_dirty {
+        let full_mu = force_full
+            || mir_mu_cnt == 0
+            || src_mu_cnt < mir_mu_cnt
+            || src_mu_max_rid < prev_mu_rid;
+        if full_mu {
+            tx.execute("DELETE FROM zcode_live_model_usage", [])?;
+            copy_model_usage_since(src, &tx, 0)?;
+        } else {
+            let floor = (prev_mu_rid - TAIL_RECHECK_ROWS).max(0);
+            copy_model_usage_since(src, &tx, floor)?;
+            if !mu_running.is_empty() {
+                refresh_running_model_usage(src, &tx, &mu_running)?;
+            }
+            let after_cnt: i64 =
+                tx.query_row("SELECT COUNT(*) FROM zcode_live_model_usage", [], |r| r.get(0))?;
+            if after_cnt != src_mu_cnt {
+                tx.execute("DELETE FROM zcode_live_model_usage", [])?;
+                copy_model_usage_since(src, &tx, 0)?;
+            }
+        }
+        any_changed = true;
+    }
+
+    // 4. 同步 tool_usage
+    if tu_dirty {
+        let full_tu = force_full
+            || mir_tu_cnt == 0
+            || src_tu_cnt < mir_tu_cnt
+            || src_tu_max_rid < prev_tu_rid;
+        if full_tu {
+            tx.execute("DELETE FROM zcode_live_tool_usage", [])?;
+            copy_tool_usage_since(src, &tx, 0)?;
+        } else {
+            let floor = (prev_tu_rid - TAIL_RECHECK_ROWS).max(0);
+            copy_tool_usage_since(src, &tx, floor)?;
+            if !tu_running.is_empty() {
+                refresh_running_tool_usage(src, &tx, &tu_running)?;
+            }
+            let after_cnt: i64 =
+                tx.query_row("SELECT COUNT(*) FROM zcode_live_tool_usage", [], |r| r.get(0))?;
+            if after_cnt != src_tu_cnt {
+                tx.execute("DELETE FROM zcode_live_tool_usage", [])?;
+                copy_tool_usage_since(src, &tx, 0)?;
+            }
+        }
+        any_changed = true;
+    }
+
+    let new_mu_tail = mu_tail_signature(src, (src_mu_max_rid - TAIL_RECHECK_ROWS).max(0))?;
+    let new_tu_tail = tu_tail_signature(src, (src_tu_max_rid - TAIL_RECHECK_ROWS).max(0))?;
+
+    for (k, v) in [
+        ("schema_version", SCHEMA_VERSION.to_string()),
+        ("source_path", canonical.to_string()),
+        ("source_stamp", stamp.to_string()),
+        ("sess_rowid", src_sess_max_rid.to_string()),
+        ("sess_updated", src_sess_max_upd.to_string()),
+        ("mu_rowid", src_mu_max_rid.to_string()),
+        ("tu_rowid", src_tu_max_rid.to_string()),
+        ("mu_tail_sig", new_mu_tail),
+        ("tu_tail_sig", new_tu_tail),
+    ] {
+        tx.execute(
+            "INSERT INTO zcode_live_meta(key, value) VALUES(?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![k, v],
+        )?;
+    }
+    tx.commit()?;
+    Ok(any_changed)
+}
+
+fn copy_sessions(
+    src: &Connection,
+    tx: &rusqlite::Transaction<'_>,
+    since: Option<(i64, i64)>,
+) -> Result<(), AppError> {
+    let mut ins = tx.prepare(
+        "INSERT OR REPLACE INTO zcode_live_session(id, parent_id, directory, title, task_type)
+         VALUES(?1, ?2, ?3, ?4, ?5)",
+    )?;
+    if let Some((after_rid, after_upd)) = since {
+        let mut st = src.prepare(
+            "SELECT id, parent_id, COALESCE(directory, ''), title, task_type
+             FROM session
+             WHERE rowid > ?1 OR time_updated > ?2",
+        )?;
+        let mut q = st.query(params![after_rid, after_upd])?;
+        while let Some(r) = q.next()? {
+            ins.execute(params![
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+            ])?;
+        }
+    } else {
+        let mut st = src.prepare(
+            "SELECT id, parent_id, COALESCE(directory, ''), title, task_type FROM session",
+        )?;
+        let mut q = st.query([])?;
+        while let Some(r) = q.next()? {
+            ins.execute(params![
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+            ])?;
+        }
+    }
+    Ok(())
+}
+
+fn copy_model_usage_since(
+    src: &Connection,
+    tx: &rusqlite::Transaction<'_>,
+    after_rowid: i64,
+) -> Result<(), AppError> {
+    let mut st = src.prepare(
+        "SELECT id, session_id, model_id, provider_id, agent, status,
+                started_at, duration_ms, time_to_first_token_ms,
+                COALESCE(input_tokens, 0), COALESCE(output_tokens, 0),
+                COALESCE(reasoning_tokens, 0), COALESCE(cache_read_input_tokens, 0),
+                COALESCE(cache_creation_input_tokens, 0), COALESCE(retry_count, 0),
+                COALESCE(cancelled_by_user, 0), COALESCE(context_exceeded, 0),
+                error_type, error_code, error_message
+         FROM model_usage
+         WHERE rowid > ?1",
+    )?;
+    let mut ins = tx.prepare(
+        "INSERT OR REPLACE INTO zcode_live_model_usage(
+            id, session_id, model_id, provider_id, agent, status,
+            started_at, duration_ms, time_to_first_token_ms,
+            input_tokens, output_tokens, reasoning_tokens,
+            cache_read_input_tokens, cache_creation_input_tokens,
+            retry_count, cancelled_by_user, context_exceeded,
+            error_type, error_code, error_message
+         ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
+    )?;
+    let mut q = st.query([after_rowid])?;
+    while let Some(r) = q.next()? {
+        ins.execute(params![
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, Option<String>>(4)?,
+            r.get::<_, String>(5)?,
+            r.get::<_, i64>(6)?,
+            r.get::<_, Option<i64>>(7)?,
+            r.get::<_, Option<i64>>(8)?,
+            r.get::<_, i64>(9)?,
+            r.get::<_, i64>(10)?,
+            r.get::<_, i64>(11)?,
+            r.get::<_, i64>(12)?,
+            r.get::<_, i64>(13)?,
+            r.get::<_, i64>(14)?,
+            r.get::<_, i64>(15)?,
+            r.get::<_, i64>(16)?,
+            r.get::<_, Option<String>>(17)?,
+            r.get::<_, Option<String>>(18)?,
+            r.get::<_, Option<String>>(19)?,
+        ])?;
+    }
+    Ok(())
+}
+
+fn refresh_running_model_usage(
+    src: &Connection,
+    tx: &rusqlite::Transaction<'_>,
+    ids: &[String],
+) -> Result<(), AppError> {
+    let mut st = src.prepare(
+        "SELECT id, session_id, model_id, provider_id, agent, status,
+                started_at, duration_ms, time_to_first_token_ms,
+                COALESCE(input_tokens, 0), COALESCE(output_tokens, 0),
+                COALESCE(reasoning_tokens, 0), COALESCE(cache_read_input_tokens, 0),
+                COALESCE(cache_creation_input_tokens, 0), COALESCE(retry_count, 0),
+                COALESCE(cancelled_by_user, 0), COALESCE(context_exceeded, 0),
+                error_type, error_code, error_message
+         FROM model_usage
+         WHERE id = ?1",
+    )?;
+    let mut ins = tx.prepare(
+        "INSERT OR REPLACE INTO zcode_live_model_usage(
+            id, session_id, model_id, provider_id, agent, status,
+            started_at, duration_ms, time_to_first_token_ms,
+            input_tokens, output_tokens, reasoning_tokens,
+            cache_read_input_tokens, cache_creation_input_tokens,
+            retry_count, cancelled_by_user, context_exceeded,
+            error_type, error_code, error_message
+         ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
+    )?;
+    let mut del = tx.prepare("DELETE FROM zcode_live_model_usage WHERE id = ?1")?;
+    for id in ids {
+        let mut q = st.query([id])?;
+        if let Some(r) = q.next()? {
+            ins.execute(params![
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, i64>(6)?,
+                r.get::<_, Option<i64>>(7)?,
+                r.get::<_, Option<i64>>(8)?,
+                r.get::<_, i64>(9)?,
+                r.get::<_, i64>(10)?,
+                r.get::<_, i64>(11)?,
+                r.get::<_, i64>(12)?,
+                r.get::<_, i64>(13)?,
+                r.get::<_, i64>(14)?,
+                r.get::<_, i64>(15)?,
+                r.get::<_, i64>(16)?,
+                r.get::<_, Option<String>>(17)?,
+                r.get::<_, Option<String>>(18)?,
+                r.get::<_, Option<String>>(19)?,
+            ])?;
+        } else {
+            del.execute([id])?;
+        }
+    }
+    Ok(())
+}
+
+fn copy_tool_usage_since(
+    src: &Connection,
+    tx: &rusqlite::Transaction<'_>,
+    after_rowid: i64,
+) -> Result<(), AppError> {
+    let mut st = src.prepare(
+        "SELECT rowid, tool_name, status, started_at, duration_ms
+         FROM tool_usage
+         WHERE rowid > ?1",
+    )?;
+    let mut ins = tx.prepare(
+        "INSERT OR REPLACE INTO zcode_live_tool_usage(src_rowid, tool_name, status, started_at, duration_ms)
+         VALUES(?1, ?2, ?3, ?4, ?5)",
+    )?;
+    let mut q = st.query([after_rowid])?;
+    while let Some(r) = q.next()? {
+        ins.execute(params![
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, i64>(3)?,
+            r.get::<_, Option<i64>>(4)?,
+        ])?;
+    }
+    Ok(())
+}
+
+fn refresh_running_tool_usage(
+    src: &Connection,
+    tx: &rusqlite::Transaction<'_>,
+    rowids: &[i64],
+) -> Result<(), AppError> {
+    let mut st = src.prepare(
+        "SELECT rowid, tool_name, status, started_at, duration_ms
+         FROM tool_usage
+         WHERE rowid = ?1",
+    )?;
+    let mut ins = tx.prepare(
+        "INSERT OR REPLACE INTO zcode_live_tool_usage(src_rowid, tool_name, status, started_at, duration_ms)
+         VALUES(?1, ?2, ?3, ?4, ?5)",
+    )?;
+    let mut del = tx.prepare("DELETE FROM zcode_live_tool_usage WHERE src_rowid = ?1")?;
+    for &rid in rowids {
+        let mut q = st.query([rid])?;
+        if let Some(r) = q.next()? {
+            ins.execute(params![
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, Option<i64>>(4)?,
+            ])?;
+        } else {
+            del.execute([rid])?;
+        }
+    }
+    Ok(())
+}
+
+fn mu_tail_signature(src: &Connection, after_rowid: i64) -> Result<String, AppError> {
+    let mut st = src.prepare(
+        "SELECT rowid, status, COALESCE(duration_ms,-1), COALESCE(input_tokens,0), COALESCE(output_tokens,0)
+         FROM model_usage WHERE rowid > ?1 ORDER BY rowid",
+    )?;
+    let mut q = st.query([after_rowid])?;
+    let mut out = String::new();
+    while let Some(r) = q.next()? {
+        let rid: i64 = r.get(0)?;
+        let status: String = r.get(1)?;
+        let dur: i64 = r.get(2)?;
+        let inp: i64 = r.get(3)?;
+        let outp: i64 = r.get(4)?;
+        out.push_str(&format!("{rid}:{status}:{dur}:{inp}:{outp};"));
+    }
+    Ok(out)
+}
+
+fn tu_tail_signature(src: &Connection, after_rowid: i64) -> Result<String, AppError> {
+    let mut st = src.prepare(
+        "SELECT rowid, status, COALESCE(duration_ms,-1)
+         FROM tool_usage WHERE rowid > ?1 ORDER BY rowid",
+    )?;
+    let mut q = st.query([after_rowid])?;
+    let mut out = String::new();
+    while let Some(r) = q.next()? {
+        let rid: i64 = r.get(0)?;
+        let status: String = r.get(1)?;
+        let dur: i64 = r.get(2)?;
+        out.push_str(&format!("{rid}:{status}:{dur};"));
+    }
+    Ok(out)
+}
+
+fn table_has_col(conn: &Connection, table: &str, col: &str) -> bool {
+    let mut cols = HashSet::new();
+    if let Ok(mut st) = conn.prepare(&format!("PRAGMA table_info(\"{table}\")")) {
+        if let Ok(rows) = st.query_map([], |r| r.get::<_, String>(1)) {
+            for c in rows.flatten() {
+                cols.insert(c);
+            }
+        }
+    }
+    cols.contains(col)
+}
+
+fn meta_i64(conn: &Connection, key: &str) -> Result<i64, AppError> {
+    Ok(conn
+        .query_row(
+            "SELECT CAST(value AS INTEGER) FROM zcode_live_meta WHERE key = ?1",
+            [key],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(0))
+}
+
+fn meta_str(conn: &Connection, key: &str) -> Result<Option<String>, AppError> {
+    Ok(conn
+        .query_row(
+            "SELECT value FROM zcode_live_meta WHERE key = ?1",
+            [key],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+fn open_zcode_ro(path: &Path) -> Result<Connection, AppError> {
+    let uri = format!("file:{}?mode=ro", path_for_uri(path));
+    let conn = Connection::open_with_flags(
+        &uri,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .or_else(|_| {
+        Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+    })
+    .map_err(|e| AppError::Unavailable(format!("无法只读打开 ZCode 库 {}: {e}", path.display())))?;
+    let _ = conn.execute_batch("PRAGMA query_only=ON; PRAGMA busy_timeout=5000;");
+    Ok(conn)
+}
+
+fn path_for_uri(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('\\', "/")
+        .replace('?', "%3f")
+        .replace('#', "%23")
+}
+
+fn canonical_key(path: &Path) -> String {
+    fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+fn file_stamp(path: &Path) -> String {
+    let mut parts = vec![canonical_key(path)];
+    for p in [path.to_path_buf(), PathBuf::from(format!("{}-wal", path.display()))] {
+        if let Ok(m) = fs::metadata(&p) {
+            let mt = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            parts.push(format!("{}:{mt}", m.len()));
+        } else {
+            parts.push("0:0".to_string());
+        }
+    }
+    parts.join("|")
+}
