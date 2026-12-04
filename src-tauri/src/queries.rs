@@ -489,14 +489,15 @@ pub fn get_token_rate(
     })
 }
 
-/// 来源固定展示顺序：zcode → DSH → Claude → Antigravity → 其他（按名称）
+/// 来源固定展示顺序：zcode → Codex → DSH → Claude → Antigravity → 其他（按名称）
 fn source_rank(source: &str) -> u8 {
     match source {
         "zcode" => 0,
-        "dsh" => 1,
-        "claude" => 2,
-        "antigravity" => 3,
-        _ => 4,
+        "codex" => 1,
+        "dsh" => 2,
+        "claude" => 3,
+        "antigravity" => 4,
+        _ => 5,
     }
 }
 

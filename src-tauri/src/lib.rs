@@ -1,5 +1,6 @@
 mod antigravity;
 mod claude;
+mod codex;
 mod db;
 mod dsh;
 mod error;
@@ -35,6 +36,8 @@ pub struct Inner {
     claude: Mutex<claude::ClaudeIndexer>,
     /// Antigravity 索引器；和 DSH 共用同一个可重建的索引库
     antigravity: Mutex<antigravity::AntigravityIndexer>,
+    /// Codex 索引器；和 DSH 共用同一个可重建的索引库
+    codex: Mutex<codex::CodexIndexer>,
     /// ZCode 早期用量索引器；读同一个 zcode 库，共用同一个可重建的索引库
     zcode_history: Mutex<zcode_history::ZcodeHistoryIndexer>,
     /// 主窗口是否可见；隐藏到托盘时即使前端还有漏网的刷新，也不做索引扫描/写入
@@ -63,6 +66,7 @@ impl AppState {
         self.ensure_dsh(false);
         self.ensure_claude(false);
         self.ensure_antigravity(false);
+        self.ensure_codex(false);
         self.ensure_zcode_history(false);
         self.query_conn(SourceFilter::All).map_err(|e| e.to_string())
     }
@@ -115,6 +119,20 @@ impl Inner {
         }
     }
 
+    /// Codex 索引器：同样只在查询时工作，隐藏到托盘时不读盘。
+    fn ensure_codex(&self, full: bool) -> codex::IndexStats {
+        let mut indexer = self.codex.lock().expect("codex index mutex poisoned");
+        if !self.visible.load(Ordering::Relaxed) {
+            return indexer
+                .stats()
+                .unwrap_or_else(|e| codex::IndexStats::error(e.to_string()));
+        }
+        match indexer.ensure_fresh(full) {
+            Ok(stats) => stats,
+            Err(e) => codex::IndexStats::error(e.to_string()),
+        }
+    }
+
     /// ZCode 早期用量索引器：同样只在查询时工作，隐藏到托盘时不读源库。
     fn ensure_zcode_history(&self, full: bool) -> zcode_history::IndexStats {
         let mut indexer = self
@@ -138,6 +156,7 @@ impl Inner {
 
     fn source_statuses(
         &self,
+        codex_stats: &codex::IndexStats,
         dsh_stats: &dsh::IndexStats,
         claude_stats: &claude::IndexStats,
         ag_stats: &antigravity::IndexStats,
@@ -149,6 +168,13 @@ impl Inner {
                 available: self.zcode_path.exists(),
                 indexed_at: 0,
                 error: None,
+            },
+            SourceStatus {
+                id: sources::SourceId::Codex.as_str(),
+                label: sources::SourceId::Codex.label(),
+                available: codex_stats.available,
+                indexed_at: codex_stats.indexed_at,
+                error: codex_stats.last_error.clone(),
             },
             SourceStatus {
                 id: sources::SourceId::Dsh.as_str(),
@@ -174,7 +200,7 @@ impl Inner {
         ]
     }
 
-    /// 供应商展示名：四个源的 provider id 都加 source 前缀，
+    /// 供应商展示名：五个源的 provider id 都加 source 前缀，
     /// 避免同一个中转在聚合视图里被误合并。
     fn provider_names(&self) -> HashMap<String, String> {
         let mut names = HashMap::new();
@@ -184,6 +210,7 @@ impl Inner {
         for (id, name) in providers::load_dsh_provider_names() {
             names.insert(format!("dsh:{id}"), name);
         }
+        names.insert("cx:openai".to_string(), "OpenAI".to_string());
         names.insert("cc:anthropic".to_string(), "Anthropic".to_string());
         names.insert("ag:google-gemini".to_string(), "Google Gemini".to_string());
         names.insert("ag:google-vertex".to_string(), "Google Vertex".to_string());
@@ -207,6 +234,7 @@ impl Inner {
         let dsh_stats = self.ensure_dsh(false);
         let claude_stats = self.ensure_claude(false);
         let ag_stats = self.ensure_antigravity(false);
+        let codex_stats = self.ensure_codex(false);
         self.ensure_zcode_history(false);
         let p = &self.pricing_path;
         let names = self.provider_names();
@@ -279,21 +307,29 @@ impl Inner {
             monthly_trend,
             token_rate,
             source_totals,
-            sources: self.source_statuses(&dsh_stats, &claude_stats, &ag_stats),
+            sources: self.source_statuses(&codex_stats, &dsh_stats, &claude_stats, &ag_stats),
             capabilities: {
                 let mut caps = Vec::new();
+                let mut push_cap = |name: &str| {
+                    if !caps.iter().any(|c| c == name) {
+                        caps.push(name.to_string());
+                    }
+                };
                 if filter.includes(sources::SourceId::Dsh) {
                     // DSH 日志没有 reasoning tokens / cache write 常为 0 / tool cancelled 不可辨
-                    caps.extend([
-                        "reasoningTokens".to_string(),
-                        "cacheCreateTokens".to_string(),
-                        "toolCancelled".to_string(),
-                        "decodeSpeed".to_string(),
-                    ]);
+                    push_cap("reasoningTokens");
+                    push_cap("cacheCreateTokens");
+                    push_cap("toolCancelled");
+                    push_cap("decodeSpeed");
+                }
+                if filter.includes(sources::SourceId::Codex) {
+                    // Codex 缓存写多为 0，工具取消不可辨；解码速度与首 token 由方案 A2 正文段速率反推提供
+                    push_cap("cacheCreateTokens");
+                    push_cap("toolCancelled");
                 }
                 if filter.includes(sources::SourceId::Antigravity) {
                     // Antigravity 的 viewable_at 位于部分模型思考结束之后，首 token / 解码速度口径与其他源不同
-                    caps.push("antigravityTiming".to_string());
+                    push_cap("antigravityTiming");
                 }
                 caps
             },
@@ -347,6 +383,7 @@ async fn get_trend(
         inner.ensure_dsh(false);
         inner.ensure_claude(false);
         inner.ensure_antigravity(false);
+        inner.ensure_codex(false);
         inner.ensure_zcode_history(false);
         let conn = inner.query_conn(filter)?;
         queries::get_trend(&conn, &range, &inner.pricing_path, granularity).map_err(AppError::from)
@@ -368,6 +405,7 @@ async fn get_trend_by_model(
         inner.ensure_dsh(false);
         inner.ensure_claude(false);
         inner.ensure_antigravity(false);
+        inner.ensure_codex(false);
         inner.ensure_zcode_history(false);
         let conn = inner.query_conn(filter)?;
         queries::get_trend_by_model(&conn, &range, &inner.pricing_path, granularity)
@@ -390,6 +428,7 @@ async fn get_trend_by_provider(
         inner.ensure_dsh(false);
         inner.ensure_claude(false);
         inner.ensure_antigravity(false);
+        inner.ensure_codex(false);
         inner.ensure_zcode_history(false);
         let conn = inner.query_conn(filter)?;
         queries::get_trend_by_provider(&conn, &range, &inner.pricing_path, granularity)
@@ -409,6 +448,7 @@ async fn get_models(
         inner.ensure_dsh(false);
         inner.ensure_claude(false);
         inner.ensure_antigravity(false);
+        inner.ensure_codex(false);
         inner.ensure_zcode_history(false);
         let conn = inner.query_conn(SourceFilter::All)?;
         queries::get_model_stats(&conn, &range, &inner.pricing_path).map_err(AppError::from)
@@ -459,6 +499,7 @@ async fn get_requests(
         inner.ensure_dsh(false);
         inner.ensure_claude(false);
         inner.ensure_antigravity(false);
+        inner.ensure_codex(false);
         inner.ensure_zcode_history(false);
         let conn = inner.query_conn(filter)?;
         queries::get_request_log(&conn, &range, page, page_size, &inner.pricing_path)
@@ -596,6 +637,7 @@ async fn estimate_cost(
         inner.ensure_dsh(false);
         inner.ensure_claude(false);
         inner.ensure_antigravity(false);
+        inner.ensure_codex(false);
         inner.ensure_zcode_history(false);
         let conn = inner.query_conn(SourceFilter::All)?;
         let mut cfg = (*pricing::load(&inner.pricing_path)).clone();
@@ -620,6 +662,7 @@ fn get_meta(state: tauri::State<AppState>) -> Meta {
     let stats = state.ensure_dsh(false);
     let claude_stats = state.ensure_claude(false);
     let ag_stats = state.ensure_antigravity(false);
+    let codex_stats = state.ensure_codex(false);
     state.ensure_zcode_history(false);
     let (dsh_root, index_path) = state
         .dsh
@@ -635,7 +678,7 @@ fn get_meta(state: tauri::State<AppState>) -> Meta {
         zcode_path: state.zcode_path.display().to_string(),
         dsh_root,
         index_path,
-        sources: state.source_statuses(&stats, &claude_stats, &ag_stats),
+        sources: state.source_statuses(&codex_stats, &stats, &claude_stats, &ag_stats),
     }
 }
 
@@ -910,6 +953,7 @@ pub fn run() {
             pricing::ensure_migrated(&pricing_path);
             pricing::ensure_claude_seeded(&pricing_path);
             pricing::ensure_antigravity_seeded(&pricing_path);
+            pricing::ensure_codex_seeded(&pricing_path);
 
             // 不在这里建索引：App 启动阶段不做扫描；第一次查询时才补增量。
             let zcode_path = sources::zcode_db_path();
@@ -923,6 +967,7 @@ pub fn run() {
                 sources::antigravity_roots(),
                 index_path.clone(),
             );
+            let codex = codex::CodexIndexer::new(sources::codex_home(), index_path.clone());
             let zcode_history = zcode_history::ZcodeHistoryIndexer::new(
                 zcode_path.clone(),
                 index_path.clone(),
@@ -935,6 +980,7 @@ pub fn run() {
                     dsh: Mutex::new(dsh),
                     claude: Mutex::new(claude),
                     antigravity: Mutex::new(antigravity),
+                    codex: Mutex::new(codex),
                     zcode_history: Mutex::new(zcode_history),
                     visible: AtomicBool::new(true),
                     pricing_path,

@@ -1,0 +1,2161 @@
+//! Codex 会话日志索引器。
+//!
+//! 数据源为 `~/.codex`（支持 `CODEX_HOME` 覆盖）下的：
+//! - `sessions/**/*.jsonl[.zst]` 与 `archived_sessions/**/*.jsonl[.zst]`（含归档会话）
+//! - `state_5.sqlite`（只读：补齐会话标题、子代理父子边 `thread_spawn_edges`）
+//! - `backups_state/provider-sync/*/db/state_5.sqlite`（只读：还原曾被 Codex++ provider-sync
+//!   改写成 `custom` 的官方 OpenAI 历史会话原始 `model_provider`）
+//!
+//! 运行边界与 `dsh.rs` / `claude.rs` / `antigravity.rs` 一致：
+//! - 没有常驻后台线程、定时器或文件 watcher；只在 `ensure_fresh` 被调用时工作。
+//! - 调用方只在 App 运行、窗口可见时调用；App 退出后不再读盘。
+//! - 只写共享索引库 `dsh-index.sqlite` 的 `codex_*` 表，源库与日志始终只读打开。
+//!
+//! 解析口径（按产品约束定稿）：
+//! - **仅统计官方 OpenAI 流量**（`effective_provider == "openai"`），自定义中转流量一律剔除。
+//! - **剔除无模型名的调用**（`turn_context.model` 为空时不入库）。
+//! - **含归档会话**（同时扫描 `sessions` 与 `archived_sessions`）。
+//! - **首次建索引一次性并行扫完**（多核 LPT 调度 + 字节级快筛跳过大体积截图/工具回包正文）。
+//! - OpenAI Responses API 的 `input_tokens` 已含 `cached_input_tokens`、`output_tokens`
+//!   已含 `reasoning_output_tokens`，直接写入不做二次叠加，仅对脏行做防御钳制。
+//! - 分页续写文件（`<sid>_<part>.jsonl.zst`）按文件路径独立入账、共用 `session_id`；
+//!   fork 文件（`forked_from_id != null`）按 UUIDv7 `turn_id < session_id` 与建文件瞬间回放窗
+//!   跳过父会话重放前缀，只保留子线程真实新增调用。
+//! - `duration_ms` 用上一条 `task_started`/用户消息/工具回包时间到本步 `token_usage_record`
+//!   或末条 LLM 输出项时间戳反推，剔除旧版 `token_count` 滞后带入的工具执行耗时。
+//! - `time_to_first_token_ms` 按方案 A2 计算：先用末条思考项到末条正文/工具项的真实时间窗
+//!   测得正文吐字速率 `v = (output - reasoning) / vis_dt`，再按 `duration_ms - output / v`
+//!   得出等效首 token 耗时，使查询层 `output / (duration - ttft)` 严格等于真实正文解码速度。
+
+use crate::error::AppError;
+use chrono::DateTime;
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const SCHEMA_VERSION: &str = "2";
+/// 单次 LLM 请求耗时上限（10 分钟）；超过视为审批等待或系统休眠，耗时记 NULL 避免拉偏速度
+const MAX_LLM_DURATION_MS: i64 = 600_000;
+/// 方案 A2 正文段测速门槛：过滤极短正文与时间戳量化噪声
+const MIN_VIS_DECODE_MS: i64 = 200;
+const MIN_VIS_DECODE_TOKENS: i64 = 20;
+const MIN_VIS_SPEED_TPS: f64 = 5.0;
+const MAX_VIS_SPEED_TPS: f64 = 1000.0;
+/// 工具单次耗时上限（1 小时）
+const MAX_TOOL_DURATION_MS: i64 = 3_600_000;
+/// 无 turn_id 的旧版 fork 回放时间窗（毫秒）
+const FORK_REPLAY_WINDOW_MS: i64 = 2_000;
+/// 字节级快筛窗口：绝大部分元数据字段位于行首/行尾 512 字节内，避免反序列化数 MB base64
+const FAST_EDGE_BYTES: usize = 512;
+
+/// 发现本机 Codex 根目录（支持 `CODEX_HOME` 覆盖，供测试与自定义目录使用）。
+pub fn default_codex_home() -> PathBuf {
+    if let Ok(p) = std::env::var("CODEX_HOME") {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".codex")
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexStats {
+    pub available: bool,
+    pub sessions: i64,
+    pub requests: i64,
+    pub tools: i64,
+    pub files: i64,
+    pub indexed_at: i64,
+    pub parsed_files: i64,
+    pub full_rebuild: bool,
+    pub last_error: Option<String>,
+}
+
+impl IndexStats {
+    pub fn error(message: String) -> Self {
+        IndexStats {
+            available: false,
+            sessions: 0,
+            requests: 0,
+            tools: 0,
+            files: 0,
+            indexed_at: 0,
+            parsed_files: 0,
+            full_rebuild: false,
+            last_error: Some(message),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ThreadMeta {
+    title: String,
+    cwd: String,
+    model_provider: String,
+    thread_source: Option<String>,
+    agent_nickname: Option<String>,
+    agent_role: Option<String>,
+}
+
+#[derive(Default)]
+struct StateMeta {
+    threads: HashMap<String, ThreadMeta>,
+    /// child_thread_id -> parent_thread_id
+    spawn_parents: HashMap<String, String>,
+    /// 从最早的 provider-sync 备份还原的原始 model_provider（反制 Codex++ 批量改写 custom）
+    original_providers: HashMap<String, String>,
+    /// 当前 state_5.sqlite 的 (size, mtime) 指纹，用于增量检查是否需要同步标题/父子边
+    state_stamp: Option<(u64, i64)>,
+}
+
+impl StateMeta {
+    /// 判定会话在原始运行时的真实 provider：
+    /// 优先取最早 provider-sync 备份记录（避免被 Codex++ 批量改成 custom 误伤），
+    /// 否则取 state_5.sqlite 或 rollout session_meta 中的值。
+    fn effective_provider<'a>(
+        &'a self,
+        session_id: &str,
+        file_provider: Option<&'a str>,
+    ) -> Option<&'a str> {
+        if let Some(orig) = self.original_providers.get(session_id) {
+            return Some(orig.as_str());
+        }
+        if let Some(t) = self.threads.get(session_id) {
+            if !t.model_provider.is_empty() {
+                return Some(t.model_provider.as_str());
+            }
+        }
+        file_provider
+    }
+}
+
+struct RolloutFile {
+    path: PathBuf,
+    canonical: String,
+    size: u64,
+    mtime: i64,
+    is_zst: bool,
+}
+
+struct StoredFile {
+    size: u64,
+    mtime: i64,
+}
+
+struct SessionRow {
+    id: String,
+    parent_id: Option<String>,
+    directory: String,
+    title: Option<String>,
+    task_type: String,
+}
+
+struct ModelRow {
+    id: String,
+    file_path: String,
+    session_id: String,
+    model_id: String,
+    provider_id: String,
+    agent: Option<String>,
+    status: String,
+    started_at: i64,
+    duration_ms: Option<i64>,
+    ttft_ms: Option<i64>,
+    input_tokens: i64,
+    output_tokens: i64,
+    reasoning_tokens: Option<i64>,
+    cache_read_tokens: i64,
+    cache_write_tokens: i64,
+    cancelled_by_user: i64,
+    error_type: Option<String>,
+    error_message: Option<String>,
+}
+
+struct ToolRow {
+    file_path: String,
+    session_id: String,
+    tool_name: String,
+    status: String,
+    started_at: i64,
+    duration_ms: Option<i64>,
+}
+
+struct ParsedFile {
+    canonical: String,
+    size: u64,
+    mtime: i64,
+    session_id: Option<String>,
+    skipped: bool,
+    session: Option<SessionRow>,
+    models: Vec<ModelRow>,
+    tools: Vec<ToolRow>,
+}
+
+pub struct CodexIndexer {
+    codex_home: PathBuf,
+    db_path: PathBuf,
+    last_check: Option<Instant>,
+    last_state_stamp: Option<(u64, i64)>,
+}
+
+impl CodexIndexer {
+    pub fn new(codex_home: PathBuf, db_path: PathBuf) -> Self {
+        Self {
+            codex_home,
+            db_path,
+            last_check: None,
+            last_state_stamp: None,
+        }
+    }
+
+    /// 供查询前调用：2 秒内已同步且非强制全量时直接返回当前统计；
+    /// 首次冷建索引或 schema 变更时一次性多核并行扫完全部文件。
+    pub fn ensure_fresh(&mut self, full: bool) -> Result<IndexStats, AppError> {
+        let has_data_root = self.codex_home.join("sessions").exists()
+            || self.codex_home.join("archived_sessions").exists();
+        if !has_data_root {
+            return Ok(IndexStats {
+                available: false,
+                sessions: 0,
+                requests: 0,
+                tools: 0,
+                files: 0,
+                indexed_at: 0,
+                parsed_files: 0,
+                full_rebuild: false,
+                last_error: None,
+            });
+        }
+
+        if !full {
+            if let Some(t) = self.last_check {
+                if t.elapsed() < Duration::from_secs(2) {
+                    return self.stats();
+                }
+            }
+        }
+
+        let mut conn = open_index_db(&self.db_path)?;
+        ensure_tables(&conn)?;
+
+        let current_ver: Option<String> = conn
+            .query_row(
+                "SELECT value FROM codex_meta WHERE key = 'schema_version'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| AppError::Unavailable(format!("读取 Codex 索引版本失败: {e}")))?;
+        let full_rebuild = full || current_ver.as_deref() != Some(SCHEMA_VERSION);
+        if full_rebuild {
+            clear_tables(&conn)?;
+            self.last_state_stamp = None;
+        }
+
+        let stored = load_stored_files(&conn)?;
+        let discovered = discover_rollout_files(&self.codex_home);
+        let live_paths: HashSet<String> = discovered.iter().map(|f| f.canonical.clone()).collect();
+
+        // 找出已删除或已迁移（如 sessions -> archived_sessions 或 .jsonl -> .jsonl.zst）的旧路径
+        let removed: Vec<String> = stored
+            .keys()
+            .filter(|p| !live_paths.contains(*p))
+            .cloned()
+            .collect();
+
+        let mut dirty: Vec<RolloutFile> = discovered
+            .into_iter()
+            .filter(|f| match stored.get(&f.canonical) {
+                Some(s) => s.size != f.size || s.mtime != f.mtime,
+                None => true,
+            })
+            .collect();
+
+        let state_meta = load_state_metadata(&self.codex_home);
+        let state_changed = state_meta.state_stamp != self.last_state_stamp;
+
+        if dirty.is_empty() && removed.is_empty() && !full_rebuild && !state_changed {
+            self.last_check = Some(Instant::now());
+            return query_stats(&conn, true, 0, false);
+        }
+
+        // LPT 调度：大文件排前面，避免 600MB 巨型文件落到最后一个线程形成长尾
+        dirty.sort_by(|a, b| b.size.cmp(&a.size));
+
+        let parsed: Vec<ParsedFile> = if dirty.is_empty() {
+            Vec::new()
+        } else if dirty.len() <= 2 {
+            dirty
+                .iter()
+                .map(|f| parse_rollout_file(f, &state_meta))
+                .collect()
+        } else {
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(2, 8)
+                .min(dirty.len());
+            let cursor = AtomicUsize::new(0);
+            let dirty_ref = &dirty;
+            let meta_ref = &state_meta;
+            let mut results: Vec<Option<ParsedFile>> = (0..dirty.len()).map(|_| None).collect();
+            let slots: Vec<std::sync::Mutex<Option<ParsedFile>>> =
+                results.drain(..).map(std::sync::Mutex::new).collect();
+            let slots_ref = &slots;
+            std::thread::scope(|s| {
+                for _ in 0..workers {
+                    s.spawn(|| loop {
+                        let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                        if idx >= dirty_ref.len() {
+                            break;
+                        }
+                        let pf = parse_rollout_file(&dirty_ref[idx], meta_ref);
+                        if let Ok(mut g) = slots_ref[idx].lock() {
+                            *g = Some(pf);
+                        }
+                    });
+                }
+            });
+            slots
+                .into_iter()
+                .filter_map(|m| m.into_inner().ok().flatten())
+                .collect()
+        };
+
+        let parsed_count = parsed.len() as i64;
+        let now = now_ms();
+
+        {
+            let tx = conn
+                .transaction()
+                .map_err(|e| AppError::Unavailable(format!("开启 Codex 索引事务失败: {e}")))?;
+
+            if !removed.is_empty() {
+                let mut del_m = tx
+                    .prepare("DELETE FROM codex_model_usage WHERE file_path = ?1")
+                    .map_err(db_err)?;
+                let mut del_t = tx
+                    .prepare("DELETE FROM codex_tool_usage WHERE file_path = ?1")
+                    .map_err(db_err)?;
+                let mut del_f = tx
+                    .prepare("DELETE FROM codex_files WHERE path = ?1")
+                    .map_err(db_err)?;
+                for path in &removed {
+                    del_m.execute([path]).map_err(db_err)?;
+                    del_t.execute([path]).map_err(db_err)?;
+                    del_f.execute([path]).map_err(db_err)?;
+                }
+            }
+
+            if !parsed.is_empty() {
+                let mut del_m = tx
+                    .prepare("DELETE FROM codex_model_usage WHERE file_path = ?1")
+                    .map_err(db_err)?;
+                let mut del_t = tx
+                    .prepare("DELETE FROM codex_tool_usage WHERE file_path = ?1")
+                    .map_err(db_err)?;
+                let mut upsert_f = tx
+                    .prepare(
+                        "INSERT INTO codex_files(path, size, mtime, session_id, skipped)
+                         VALUES(?1, ?2, ?3, ?4, ?5)
+                         ON CONFLICT(path) DO UPDATE SET
+                           size = excluded.size,
+                           mtime = excluded.mtime,
+                           session_id = excluded.session_id,
+                           skipped = excluded.skipped",
+                    )
+                    .map_err(db_err)?;
+                let mut upsert_s = tx
+                    .prepare(
+                        "INSERT INTO codex_session(id, parent_id, directory, title, task_type)
+                         VALUES(?1, ?2, ?3, ?4, ?5)
+                         ON CONFLICT(id) DO UPDATE SET
+                           parent_id = COALESCE(excluded.parent_id, codex_session.parent_id),
+                           directory = CASE WHEN excluded.directory <> '' THEN excluded.directory ELSE codex_session.directory END,
+                           title = COALESCE(excluded.title, codex_session.title),
+                           task_type = COALESCE(excluded.task_type, codex_session.task_type)",
+                    )
+                    .map_err(db_err)?;
+                let mut ins_m = tx
+                    .prepare(
+                        "INSERT OR REPLACE INTO codex_model_usage(
+                            id, file_path, session_id, model_id, provider_id, agent, status,
+                            started_at, duration_ms, time_to_first_token_ms,
+                            input_tokens, output_tokens, reasoning_tokens,
+                            cache_read_input_tokens, cache_creation_input_tokens,
+                            retry_count, cancelled_by_user, context_exceeded,
+                            error_type, error_code, error_message
+                         ) VALUES(
+                            ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                            ?8, ?9, ?10,
+                            ?11, ?12, ?13,
+                            ?14, ?15,
+                            0, ?16, 0,
+                            ?17, NULL, ?18
+                         )",
+                    )
+                    .map_err(db_err)?;
+                let mut ins_t = tx
+                    .prepare(
+                        "INSERT INTO codex_tool_usage(file_path, session_id, tool_name, status, started_at, duration_ms)
+                         VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+                    )
+                    .map_err(db_err)?;
+
+                for pf in &parsed {
+                    del_m.execute([&pf.canonical]).map_err(db_err)?;
+                    del_t.execute([&pf.canonical]).map_err(db_err)?;
+                    upsert_f
+                        .execute(params![
+                            pf.canonical,
+                            pf.size as i64,
+                            pf.mtime,
+                            pf.session_id,
+                            if pf.skipped { 1i64 } else { 0i64 }
+                        ])
+                        .map_err(db_err)?;
+
+                    if pf.skipped {
+                        continue;
+                    }
+                    if let Some(s) = &pf.session {
+                        upsert_s
+                            .execute(params![
+                                s.id,
+                                s.parent_id,
+                                s.directory,
+                                s.title,
+                                s.task_type
+                            ])
+                            .map_err(db_err)?;
+                    }
+                    for m in &pf.models {
+                        ins_m
+                            .execute(params![
+                                m.id,
+                                m.file_path,
+                                m.session_id,
+                                m.model_id,
+                                m.provider_id,
+                                m.agent,
+                                m.status,
+                                m.started_at,
+                                m.duration_ms,
+                                m.ttft_ms,
+                                m.input_tokens,
+                                m.output_tokens,
+                                m.reasoning_tokens,
+                                m.cache_read_tokens,
+                                m.cache_write_tokens,
+                                m.cancelled_by_user,
+                                m.error_type,
+                                m.error_message,
+                            ])
+                            .map_err(db_err)?;
+                    }
+                    for t in &pf.tools {
+                        ins_t
+                            .execute(params![
+                                t.file_path,
+                                t.session_id,
+                                t.tool_name,
+                                t.status,
+                                t.started_at,
+                                t.duration_ms,
+                            ])
+                            .map_err(db_err)?;
+                    }
+                }
+            }
+
+            // state_5.sqlite 变动时同步已有会话的标题、目录和子代理父子边
+            if state_changed {
+                let mut upd = tx
+                    .prepare(
+                        "UPDATE codex_session
+                            SET title = COALESCE(?2, title),
+                                directory = CASE WHEN ?3 <> '' THEN ?3 ELSE directory END,
+                                parent_id = COALESCE(?4, parent_id)
+                          WHERE id = ?1",
+                    )
+                    .map_err(db_err)?;
+                for (tid, meta) in &state_meta.threads {
+                    let parent = state_meta.spawn_parents.get(tid).cloned();
+                    let title = normalize_title(&meta.title);
+                    upd.execute(params![tid, title, meta.cwd, parent])
+                        .map_err(db_err)?;
+                }
+            }
+
+            // 清理已没有任何模型调用与文件引用的孤儿会话（避免已删文件残留空壳）
+            if !removed.is_empty() || !parsed.is_empty() {
+                tx.execute(
+                    "DELETE FROM codex_session
+                      WHERE id NOT IN (SELECT DISTINCT session_id FROM codex_files WHERE skipped = 0 AND session_id IS NOT NULL)",
+                    [],
+                )
+                .map_err(db_err)?;
+            }
+
+            tx.execute(
+                "INSERT INTO codex_meta(key, value) VALUES('schema_version', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [SCHEMA_VERSION],
+            )
+            .map_err(db_err)?;
+            tx.execute(
+                "INSERT INTO codex_meta(key, value) VALUES('indexed_at', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [now.to_string()],
+            )
+            .map_err(db_err)?;
+
+            tx.commit()
+                .map_err(|e| AppError::Unavailable(format!("提交 Codex 索引事务失败: {e}")))?;
+        }
+
+        self.last_check = Some(Instant::now());
+        self.last_state_stamp = state_meta.state_stamp;
+        query_stats(&conn, true, parsed_count, full_rebuild)
+    }
+
+    pub fn stats(&self) -> Result<IndexStats, AppError> {
+        let has_data_root = self.codex_home.join("sessions").exists()
+            || self.codex_home.join("archived_sessions").exists();
+        if !has_data_root {
+            return Ok(IndexStats {
+                available: false,
+                sessions: 0,
+                requests: 0,
+                tools: 0,
+                files: 0,
+                indexed_at: 0,
+                parsed_files: 0,
+                full_rebuild: false,
+                last_error: None,
+            });
+        }
+        let conn = open_index_db(&self.db_path)?;
+        ensure_tables(&conn)?;
+        query_stats(&conn, true, 0, false)
+    }
+}
+
+/// 统一查询层兜底建表，保证 Codex 尚未建索引时 TEMP VIEW 也能成功创建。
+pub fn ensure_tables(conn: &Connection) -> Result<(), AppError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS codex_meta(
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS codex_files(
+            path TEXT PRIMARY KEY,
+            size INTEGER NOT NULL,
+            mtime INTEGER NOT NULL,
+            session_id TEXT,
+            skipped INTEGER NOT NULL DEFAULT 0
+         );
+         CREATE TABLE IF NOT EXISTS codex_session(
+            id TEXT PRIMARY KEY,
+            parent_id TEXT,
+            directory TEXT NOT NULL DEFAULT '',
+            title TEXT,
+            task_type TEXT
+         );
+         CREATE TABLE IF NOT EXISTS codex_model_usage(
+            id TEXT PRIMARY KEY,
+            file_path TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            model_id TEXT NOT NULL,
+            provider_id TEXT NOT NULL,
+            agent TEXT,
+            status TEXT NOT NULL,
+            started_at INTEGER NOT NULL,
+            duration_ms INTEGER,
+            time_to_first_token_ms INTEGER,
+            input_tokens INTEGER NOT NULL,
+            output_tokens INTEGER NOT NULL,
+            reasoning_tokens INTEGER,
+            cache_read_input_tokens INTEGER NOT NULL,
+            cache_creation_input_tokens INTEGER NOT NULL,
+            retry_count INTEGER NOT NULL DEFAULT 0,
+            cancelled_by_user INTEGER NOT NULL DEFAULT 0,
+            context_exceeded INTEGER NOT NULL DEFAULT 0,
+            error_type TEXT,
+            error_code TEXT,
+            error_message TEXT
+         );
+         CREATE TABLE IF NOT EXISTS codex_tool_usage(
+            file_path TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            tool_name TEXT NOT NULL,
+            status TEXT NOT NULL,
+            started_at INTEGER NOT NULL,
+            duration_ms INTEGER
+         );
+         CREATE INDEX IF NOT EXISTS idx_codex_model_file ON codex_model_usage(file_path);
+         CREATE INDEX IF NOT EXISTS idx_codex_model_started ON codex_model_usage(started_at);
+         CREATE INDEX IF NOT EXISTS idx_codex_model_session ON codex_model_usage(session_id);
+         CREATE INDEX IF NOT EXISTS idx_codex_tool_file ON codex_tool_usage(file_path);
+         CREATE INDEX IF NOT EXISTS idx_codex_tool_started ON codex_tool_usage(started_at);",
+    )
+    .map_err(|e| AppError::Unavailable(format!("创建 Codex 索引表失败: {e}")))
+}
+
+fn clear_tables(conn: &Connection) -> Result<(), AppError> {
+    conn.execute_batch(
+        "DELETE FROM codex_model_usage;
+         DELETE FROM codex_tool_usage;
+         DELETE FROM codex_session;
+         DELETE FROM codex_files;",
+    )
+    .map_err(|e| AppError::Unavailable(format!("清理 Codex 索引表失败: {e}")))
+}
+
+fn open_index_db(db_path: &Path) -> Result<Connection, AppError> {
+    if let Some(dir) = db_path.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    let conn = Connection::open(db_path)
+        .map_err(|e| AppError::Unavailable(format!("打开索引库 {} 失败: {e}", db_path.display())))?;
+    let _ = conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;");
+    Ok(conn)
+}
+
+fn db_err(e: rusqlite::Error) -> AppError {
+    AppError::Unavailable(format!("写入 Codex 索引失败: {e}"))
+}
+
+fn load_stored_files(conn: &Connection) -> Result<HashMap<String, StoredFile>, AppError> {
+    let mut stmt = conn
+        .prepare("SELECT path, size, mtime FROM codex_files")
+        .map_err(|e| AppError::Unavailable(format!("读取 codex_files 失败: {e}")))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                StoredFile {
+                    size: r.get::<_, i64>(1)?.max(0) as u64,
+                    mtime: r.get::<_, i64>(2)?,
+                },
+            ))
+        })
+        .map_err(|e| AppError::Unavailable(format!("遍历 codex_files 失败: {e}")))?;
+    let mut out = HashMap::new();
+    for r in rows {
+        if let Ok((k, v)) = r {
+            out.insert(k, v);
+        }
+    }
+    Ok(out)
+}
+
+fn query_stats(
+    conn: &Connection,
+    available: bool,
+    parsed_files: i64,
+    full_rebuild: bool,
+) -> Result<IndexStats, AppError> {
+    let sessions: i64 = conn
+        .query_row("SELECT COUNT(*) FROM codex_session", [], |r| r.get(0))
+        .unwrap_or(0);
+    let requests: i64 = conn
+        .query_row("SELECT COUNT(*) FROM codex_model_usage", [], |r| r.get(0))
+        .unwrap_or(0);
+    let tools: i64 = conn
+        .query_row("SELECT COUNT(*) FROM codex_tool_usage", [], |r| r.get(0))
+        .unwrap_or(0);
+    let files: i64 = conn
+        .query_row("SELECT COUNT(*) FROM codex_files WHERE skipped = 0", [], |r| r.get(0))
+        .unwrap_or(0);
+    let indexed_at: i64 = conn
+        .query_row(
+            "SELECT value FROM codex_meta WHERE key = 'indexed_at'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0);
+    Ok(IndexStats {
+        available,
+        sessions,
+        requests,
+        tools,
+        files,
+        indexed_at,
+        parsed_files,
+        full_rebuild,
+        last_error: None,
+    })
+}
+
+/// 扫描 `sessions/` 与 `archived_sessions/` 下的所有 `.jsonl` / `.jsonl.zst` 文件。
+fn discover_rollout_files(codex_home: &Path) -> Vec<RolloutFile> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for sub in ["sessions", "archived_sessions"] {
+        let root = codex_home.join(sub);
+        if root.exists() {
+            walk_rollouts(&root, &mut seen, &mut out);
+        }
+    }
+    out
+}
+
+fn walk_rollouts(dir: &Path, seen: &mut HashSet<String>, out: &mut Vec<RolloutFile>) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_dir() {
+            walk_rollouts(&path, seen, out);
+            continue;
+        }
+        if !ft.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let is_zst = name_str.ends_with(".jsonl.zst");
+        if !is_zst && !name_str.ends_with(".jsonl") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        let canonical = canonical_key(&path);
+        if !seen.insert(canonical.clone()) {
+            continue;
+        }
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        out.push(RolloutFile {
+            path,
+            canonical,
+            size: meta.len(),
+            mtime,
+            is_zst,
+        });
+    }
+}
+
+fn canonical_key(path: &Path) -> String {
+    let p = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    p.to_string_lossy().replace('\\', "/")
+}
+
+/// 只读加载 `state_5.sqlite` 以及 `backups_state/provider-sync` 最早快照，
+/// 用于恢复官方会话真实 provider、补齐会话标题与子代理父子关系。
+fn load_state_metadata(codex_home: &Path) -> StateMeta {
+    let mut meta = StateMeta::default();
+
+    // 1. 按目录名升序（最早优先）读取 provider-sync 备份，记住每个历史线程最早记录的 model_provider
+    let sync_root = codex_home.join("backups_state").join("provider-sync");
+    if let Ok(rd) = fs::read_dir(&sync_root) {
+        let mut dirs: Vec<PathBuf> = rd
+            .flatten()
+            .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+            .map(|e| e.path())
+            .collect();
+        dirs.sort();
+        for dir in dirs {
+            let db_path = dir.join("db").join("state_5.sqlite");
+            if let Ok(conn) = open_ro_sqlite(&db_path) {
+                if let Ok(mut stmt) = conn.prepare("SELECT id, model_provider FROM threads") {
+                    if let Ok(rows) = stmt.query_map([], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    }) {
+                        for row in rows.flatten() {
+                            meta.original_providers.entry(row.0).or_insert(row.1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. 只读当前 state_5.sqlite
+    let state_path = codex_home.join("state_5.sqlite");
+    if let Ok(m) = fs::metadata(&state_path) {
+        let mtime = m
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        meta.state_stamp = Some((m.len(), mtime));
+    }
+    if let Ok(conn) = open_ro_sqlite(&state_path) {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT id, title, first_user_message, cwd, model_provider, thread_source, agent_nickname, agent_role
+               FROM threads",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                let title: String = r.get::<_, Option<String>>(1)?.unwrap_or_default();
+                let first_msg: String = r.get::<_, Option<String>>(2)?.unwrap_or_default();
+                let effective_title = if !title.trim().is_empty() { title } else { first_msg };
+                Ok((
+                    r.get::<_, String>(0)?,
+                    ThreadMeta {
+                        title: effective_title,
+                        cwd: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                        model_provider: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                        thread_source: r.get::<_, Option<String>>(5)?,
+                        agent_nickname: r.get::<_, Option<String>>(6)?,
+                        agent_role: r.get::<_, Option<String>>(7)?,
+                    },
+                ))
+            }) {
+                for row in rows.flatten() {
+                    meta.threads.insert(row.0, row.1);
+                }
+            }
+        }
+        if let Ok(mut stmt) =
+            conn.prepare("SELECT parent_thread_id, child_thread_id FROM thread_spawn_edges")
+        {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            }) {
+                for (parent, child) in rows.flatten() {
+                    meta.spawn_parents.insert(child, parent);
+                }
+            }
+        }
+    }
+
+    meta
+}
+
+fn open_ro_sqlite(path: &Path) -> rusqlite::Result<Connection> {
+    if !path.exists() {
+        return Err(rusqlite::Error::InvalidPath(path.to_path_buf()));
+    }
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    Connection::open_with_flags(path, flags)
+}
+
+/// 流式解析单个 Codex rollout 文件（支持 `.jsonl` 与多帧 `.jsonl.zst`）。
+fn parse_rollout_file(file: &RolloutFile, state_meta: &StateMeta) -> ParsedFile {
+    let empty_skip = |sid: Option<String>| ParsedFile {
+        canonical: file.canonical.clone(),
+        size: file.size,
+        mtime: file.mtime,
+        session_id: sid,
+        skipped: true,
+        session: None,
+        models: Vec::new(),
+        tools: Vec::new(),
+    };
+
+    let Ok(fh) = File::open(&file.path) else {
+        return empty_skip(None);
+    };
+
+    if file.is_zst {
+        match zstd::stream::read::Decoder::new(BufReader::with_capacity(64 * 1024, fh)) {
+            Ok(dec) => parse_reader(BufReader::with_capacity(64 * 1024, dec), file, state_meta),
+            Err(_) => empty_skip(None),
+        }
+    } else {
+        parse_reader(BufReader::with_capacity(64 * 1024, fh), file, state_meta)
+    }
+}
+
+fn parse_reader<R: BufRead>(
+    mut reader: R,
+    file: &RolloutFile,
+    state_meta: &StateMeta,
+) -> ParsedFile {
+    let file_tag = file_stem_tag(&file.path);
+
+    let mut session_id: Option<String> = None;
+    let mut session_id_ms: Option<i64> = None;
+    let mut meta_line_ts_ms: Option<i64> = None;
+    let mut file_provider: Option<String> = None;
+    let mut file_cwd: String = String::new();
+    let mut forked_from: Option<String> = None;
+    let mut source_parent_id: Option<String> = None;
+    let mut is_subagent = false;
+    let mut is_guardian = false;
+    let mut agent_label: Option<String> = None;
+    let mut provider_decided = false;
+
+    let mut cur_model: Option<String> = None;
+    let mut cur_turn_ms: Option<i64> = None;
+    let mut saw_post_fork_gap = false;
+
+    // 去重状态
+    let mut prev_total_tuple: Option<(i64, i64, i64, i64, i64, i64)> = None;
+    let mut last_tur_usage: Option<(i64, i64, i64, i64, i64)> = None;
+    let mut call_seq: usize = 0;
+
+    // 耗时近似锚点：旧版 token_count 常在 function_call_output 之后才落盘，
+    // 因此当本步已有 LLM 输出但尚未记录用量时，工具回包先暂存进 pending_next_start_ms，
+    // 待本步用量结算完毕再推进到下一步起点，避免被工具执行时间污染。
+    let mut step_start_ms: Option<i64> = None;
+    let mut pending_next_start_ms: Option<i64> = None;
+    let mut last_llm_out_ms: Option<i64> = None;
+    let mut last_reasoning_ms: Option<i64> = None;
+    let mut last_visible_ms: Option<i64> = None;
+
+    // 待配对工具调用：call_id -> (tool_name, started_at_ms)
+    let mut pending_tools: HashMap<String, (String, i64)> = HashMap::new();
+
+    let mut models: Vec<ModelRow> = Vec::new();
+    let mut tools: Vec<ToolRow> = Vec::new();
+
+    let mut buf: Vec<u8> = Vec::with_capacity(16 * 1024);
+
+    loop {
+        buf.clear();
+        let n = match reader.read_until(b'\n', &mut buf) {
+            Ok(n) => n,
+            Err(_) => break,
+        };
+        if n == 0 {
+            break;
+        }
+        // 去掉末尾换行与空白
+        while matches!(buf.last(), Some(b'\n' | b'\r' | b' ')) {
+            buf.pop();
+        }
+        if buf.is_empty() {
+            continue;
+        }
+
+        let head_len = buf.len().min(FAST_EDGE_BYTES);
+        let head = &buf[..head_len];
+
+        // 1) session_meta（始终在第 0 行附近）
+        if contains_bytes(head, b"\"type\":\"session_meta\"") {
+            if let Ok(v) = serde_json::from_slice::<Value>(&buf) {
+                if v.get("type").and_then(|t| t.as_str()) == Some("session_meta") {
+                    meta_line_ts_ms = v
+                        .get("timestamp")
+                        .and_then(|s| s.as_str())
+                        .and_then(parse_iso_ms);
+                    if let Some(pl) = v.get("payload") {
+                        let sid = pl
+                            .get("id")
+                            .or_else(|| pl.get("session_id"))
+                            .and_then(|s| s.as_str())
+                            .map(|s| s.to_string());
+                        if let Some(ref s) = sid {
+                            session_id_ms = uuidv7_ms(s);
+                            session_id = Some(s.clone());
+                        }
+                        file_provider = pl
+                            .get("model_provider")
+                            .and_then(|s| s.as_str())
+                            .map(|s| s.to_string());
+                        if let Some(cwd) = pl.get("cwd").and_then(|s| s.as_str()) {
+                            file_cwd = cwd.to_string();
+                        }
+                        forked_from = pl
+                            .get("forked_from_id")
+                            .and_then(|s| s.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.to_string());
+                        let ts_kind = pl.get("thread_source").and_then(|s| s.as_str());
+                        if ts_kind == Some("subagent") {
+                            is_subagent = true;
+                        } else if ts_kind == Some("guardian_review") {
+                            is_guardian = true;
+                        }
+                        if let Some(src) = pl.get("source").and_then(|s| s.as_object()) {
+                            if let Some(sub) = src.get("subagent").and_then(|s| s.as_object()) {
+                                is_subagent = true;
+                                if let Some(sp) = sub.get("thread_spawn").and_then(|s| s.as_object()) {
+                                    if let Some(pid) = sp.get("parent_thread_id").and_then(|s| s.as_str()) {
+                                        source_parent_id = Some(pid.to_string());
+                                    }
+                                    if let Some(role) = sp.get("agent_role").and_then(|s| s.as_str()) {
+                                        if !role.is_empty() {
+                                            agent_label = Some(role.to_string());
+                                        }
+                                    }
+                                }
+                                if sub.get("other").and_then(|s| s.as_str()) == Some("guardian") {
+                                    is_guardian = true;
+                                }
+                            }
+                        }
+
+                        // 立即判定是否属于官方 OpenAI 流量：非 openai 立刻早退，省去解压剩余内容
+                        let sid_str = session_id.as_deref().unwrap_or("");
+                        let eff = state_meta.effective_provider(sid_str, file_provider.as_deref());
+                        provider_decided = true;
+                        if eff != Some("openai") {
+                            return ParsedFile {
+                                canonical: file.canonical.clone(),
+                                size: file.size,
+                                mtime: file.mtime,
+                                session_id,
+                                skipped: true,
+                                session: None,
+                                models: Vec::new(),
+                                tools: Vec::new(),
+                            };
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        // 若尚未见过 session_meta 但文件不是 openai，保持解析直到看见；已判定为 openai 才走下面快路径
+        let ts_ms = extract_json_str(head, b"\"timestamp\":\"").and_then(parse_iso_ms);
+
+        // 2) turn_context：记录模型名、turn_id（用于 fork 重放判定）与 cwd
+        if contains_bytes(head, b"\"type\":\"turn_context\"") {
+            if let Ok(v) = serde_json::from_slice::<Value>(&buf) {
+                if v.get("type").and_then(|t| t.as_str()) == Some("turn_context") {
+                    if let Some(pl) = v.get("payload") {
+                        if let Some(m) = pl.get("model").and_then(|s| s.as_str()) {
+                            let trimmed = m.trim();
+                            if !trimmed.is_empty() {
+                                cur_model = Some(trimmed.to_string());
+                            }
+                        }
+                        if let Some(tid) = pl.get("turn_id").and_then(|s| s.as_str()) {
+                            cur_turn_ms = uuidv7_ms(tid);
+                            if let (Some(tm), Some(sm)) = (cur_turn_ms, session_id_ms) {
+                                if tm >= sm {
+                                    saw_post_fork_gap = true;
+                                }
+                            }
+                        }
+                        if file_cwd.is_empty() {
+                            if let Some(cwd) = pl.get("cwd").and_then(|s| s.as_str()) {
+                                file_cwd = cwd.to_string();
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        // 3) 明确可跳过的高频大体积类型
+        if contains_bytes(head, b"\"type\":\"world_state\"")
+            || contains_bytes(head, b"\"type\":\"compacted\"")
+            || contains_bytes(head, b"\"type\":\"item_completed\"")
+            || contains_bytes(head, b"\"type\":\"thread_settings_applied\"")
+        {
+            continue;
+        }
+
+        // 4) token_usage_record（新版精确逐次记录，带 response_id，落盘早于工具执行）
+        if contains_bytes(head, b"\"type\":\"token_usage_record\"") {
+            if let Ok(v) = serde_json::from_slice::<Value>(&buf) {
+                if v.get("type").and_then(|t| t.as_str()) == Some("token_usage_record") {
+                    let event_ts = v
+                        .get("timestamp")
+                        .and_then(|s| s.as_str())
+                        .and_then(parse_iso_ms)
+                        .or(ts_ms)
+                        .unwrap_or(0);
+                    let replay = is_fork_replay(
+                        forked_from.is_some(),
+                        cur_turn_ms,
+                        session_id_ms,
+                        meta_line_ts_ms,
+                        event_ts,
+                        &mut saw_post_fork_gap,
+                    );
+                    if !replay {
+                        if let Some(pl) = v.get("payload") {
+                            if let Some(u) = pl.get("usage") {
+                                let (inp, cached, cwrite, out, reason) = extract_usage_fields(u);
+                                // 同步记住这笔 usage，防止紧随其后的 event_msg/token_count 重复入账
+                                last_tur_usage = Some((inp, cached, cwrite, out, reason));
+                                if let (Some(model), Some(sid)) =
+                                    (cur_model.as_ref(), session_id.as_ref())
+                                {
+                                    call_seq += 1;
+                                    let resp_id = pl
+                                        .get("response_id")
+                                        .and_then(|s| s.as_str())
+                                        .filter(|s| !s.is_empty());
+                                    let row_id = match resp_id {
+                                        Some(rid) => format!("{file_tag}:{rid}"),
+                                        None => format!("{file_tag}:tur:{call_seq}"),
+                                    };
+                                    let (started_at, duration_ms) =
+                                        compute_step_timing(step_start_ms, event_ts);
+                                    let ttft_ms = compute_step_ttft_ms(
+                                        duration_ms,
+                                        last_reasoning_ms,
+                                        last_visible_ms,
+                                        out,
+                                        reason,
+                                    );
+                                    models.push(ModelRow {
+                                        id: row_id,
+                                        file_path: file.canonical.clone(),
+                                        session_id: sid.clone(),
+                                        model_id: model.clone(),
+                                        provider_id: "openai".to_string(),
+                                        agent: resolve_agent(
+                                            sid,
+                                            is_subagent,
+                                            is_guardian,
+                                            agent_label.as_deref(),
+                                            state_meta,
+                                        ),
+                                        status: "completed".to_string(),
+                                        started_at,
+                                        duration_ms,
+                                        ttft_ms,
+                                        input_tokens: inp,
+                                        output_tokens: out,
+                                        reasoning_tokens: Some(reason),
+                                        cache_read_tokens: cached,
+                                        cache_write_tokens: cwrite,
+                                        cancelled_by_user: 0,
+                                        error_type: None,
+                                        error_message: None,
+                                    });
+                                    // 本步 LLM 已完成，推进起点避免下一个工具完成前的孤立事件串台
+                                    step_start_ms = pending_next_start_ms.take().or(Some(event_ts));
+                                    last_llm_out_ms = None;
+                                    last_reasoning_ms = None;
+                                    last_visible_ms = None;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        // 5) event_msg 子类型
+        if contains_bytes(head, b"\"type\":\"event_msg\"") {
+            if contains_bytes(head, b"\"type\":\"task_started\"") {
+                if let Some(t) = ts_ms {
+                    step_start_ms = Some(t);
+                    pending_next_start_ms = None;
+                    last_llm_out_ms = None;
+                    last_reasoning_ms = None;
+                    last_visible_ms = None;
+                }
+                continue;
+            }
+            if contains_bytes(head, b"\"type\":\"token_count\"") {
+                if let Ok(v) = serde_json::from_slice::<Value>(&buf) {
+                    if v.get("type").and_then(|t| t.as_str()) == Some("event_msg") {
+                        if let Some(pl) = v.get("payload") {
+                            if pl.get("type").and_then(|t| t.as_str()) == Some("token_count") {
+                                let Some(info) = pl.get("info").filter(|i| i.is_object()) else {
+                                    continue;
+                                };
+                                let tot = info.get("total_token_usage").unwrap_or(&Value::Null);
+                                let tot_tuple = (
+                                    i64_field(tot, "input_tokens"),
+                                    i64_field(tot, "cached_input_tokens"),
+                                    i64_field(tot, "cache_write_input_tokens"),
+                                    i64_field(tot, "output_tokens"),
+                                    i64_field(tot, "reasoning_output_tokens"),
+                                    i64_field(tot, "total_tokens"),
+                                );
+                                // 过滤 rate_limits 刷新导致的完全重复 token_count 帧
+                                if prev_total_tuple == Some(tot_tuple) {
+                                    continue;
+                                }
+                                prev_total_tuple = Some(tot_tuple);
+
+                                let event_ts = v
+                                    .get("timestamp")
+                                    .and_then(|s| s.as_str())
+                                    .and_then(parse_iso_ms)
+                                    .or(ts_ms)
+                                    .unwrap_or(0);
+                                let replay = is_fork_replay(
+                                    forked_from.is_some(),
+                                    cur_turn_ms,
+                                    session_id_ms,
+                                    meta_line_ts_ms,
+                                    event_ts,
+                                    &mut saw_post_fork_gap,
+                                );
+                                if replay {
+                                    continue;
+                                }
+
+                                let last = info.get("last_token_usage").unwrap_or(&Value::Null);
+                                let (inp, cached, cwrite, out, reason) = extract_usage_fields(last);
+
+                                // 若本步刚通过 token_usage_record 入过账，跳过配套的 token_count
+                                if last_tur_usage == Some((inp, cached, cwrite, out, reason)) {
+                                    last_tur_usage = None;
+                                    continue;
+                                }
+                                last_tur_usage = None;
+
+                                // 剔除无模型名调用（产品明确要求）
+                                let (Some(model), Some(sid)) =
+                                    (cur_model.as_ref(), session_id.as_ref())
+                                else {
+                                    continue;
+                                };
+
+                                // 跳过全 0 的空占位 token_count
+                                if inp == 0 && out == 0 {
+                                    continue;
+                                }
+
+                                call_seq += 1;
+                                // 优先用同轮末条 reasoning/tool_call/assistant 的时间戳作终点，避开工具执行污染
+                                let end_ms = match (step_start_ms, last_llm_out_ms) {
+                                    (Some(s), Some(lo)) if lo >= s && lo <= event_ts => lo,
+                                    (None, Some(lo)) if lo <= event_ts => lo,
+                                    _ => event_ts,
+                                };
+                                let (started_at, duration_ms) =
+                                    compute_step_timing(step_start_ms, end_ms);
+                                let ttft_ms = compute_step_ttft_ms(
+                                    duration_ms,
+                                    last_reasoning_ms,
+                                    last_visible_ms,
+                                    out,
+                                    reason,
+                                );
+                                models.push(ModelRow {
+                                    id: format!("{file_tag}:tc:{call_seq}"),
+                                    file_path: file.canonical.clone(),
+                                    session_id: sid.clone(),
+                                    model_id: model.clone(),
+                                    provider_id: "openai".to_string(),
+                                    agent: resolve_agent(
+                                        sid,
+                                        is_subagent,
+                                        is_guardian,
+                                        agent_label.as_deref(),
+                                        state_meta,
+                                    ),
+                                    status: "completed".to_string(),
+                                    started_at,
+                                    duration_ms,
+                                    ttft_ms,
+                                    input_tokens: inp,
+                                    output_tokens: out,
+                                    reasoning_tokens: Some(reason),
+                                    cache_read_tokens: cached,
+                                    cache_write_tokens: cwrite,
+                                    cancelled_by_user: 0,
+                                    error_type: None,
+                                    error_message: None,
+                                });
+                                step_start_ms = pending_next_start_ms.take().or(Some(event_ts));
+                                last_llm_out_ms = None;
+                                last_reasoning_ms = None;
+                                last_visible_ms = None;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if contains_bytes(head, b"\"type\":\"task_complete\"") {
+                // 只在包含非 null error 字段时才反序列化整行
+                if contains_bytes(&buf, b"\"error\":{") {
+                    if let Ok(v) = serde_json::from_slice::<Value>(&buf) {
+                        if let Some(err) = v.pointer("/payload/error").filter(|e| !e.is_null()) {
+                            let event_ts = ts_ms.unwrap_or(0);
+                            let replay = is_fork_replay(
+                                forked_from.is_some(),
+                                cur_turn_ms,
+                                session_id_ms,
+                                meta_line_ts_ms,
+                                event_ts,
+                                &mut saw_post_fork_gap,
+                            );
+                            if !replay {
+                                if let (Some(model), Some(sid)) =
+                                    (cur_model.as_ref(), session_id.as_ref())
+                                {
+                                    call_seq += 1;
+                                    let msg = err
+                                        .get("message")
+                                        .and_then(|s| s.as_str())
+                                        .unwrap_or("Codex task error")
+                                        .chars()
+                                        .take(300)
+                                        .collect::<String>();
+                                    let etype = err
+                                        .get("codexErrorInfo")
+                                        .and_then(|s| s.as_str())
+                                        .unwrap_or("codex_error")
+                                        .to_string();
+                                    models.push(ModelRow {
+                                        id: format!("{file_tag}:err:{call_seq}"),
+                                        file_path: file.canonical.clone(),
+                                        session_id: sid.clone(),
+                                        model_id: model.clone(),
+                                        provider_id: "openai".to_string(),
+                                        agent: resolve_agent(
+                                            sid,
+                                            is_subagent,
+                                            is_guardian,
+                                            agent_label.as_deref(),
+                                            state_meta,
+                                        ),
+                                        status: "error".to_string(),
+                                        started_at: event_ts,
+                                        duration_ms: None,
+                                        ttft_ms: None,
+                                        input_tokens: 0,
+                                        output_tokens: 0,
+                                        reasoning_tokens: None,
+                                        cache_read_tokens: 0,
+                                        cache_write_tokens: 0,
+                                        cancelled_by_user: 0,
+                                        error_type: Some(etype),
+                                        error_message: Some(msg),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if contains_bytes(head, b"\"type\":\"turn_aborted\"") {
+                let event_ts = ts_ms.unwrap_or(0);
+                let replay = is_fork_replay(
+                    forked_from.is_some(),
+                    cur_turn_ms,
+                    session_id_ms,
+                    meta_line_ts_ms,
+                    event_ts,
+                    &mut saw_post_fork_gap,
+                );
+                if !replay {
+                    if let (Some(model), Some(sid)) = (cur_model.as_ref(), session_id.as_ref()) {
+                        call_seq += 1;
+                        models.push(ModelRow {
+                            id: format!("{file_tag}:abort:{call_seq}"),
+                            file_path: file.canonical.clone(),
+                            session_id: sid.clone(),
+                            model_id: model.clone(),
+                            provider_id: "openai".to_string(),
+                            agent: resolve_agent(
+                                sid,
+                                is_subagent,
+                                is_guardian,
+                                agent_label.as_deref(),
+                                state_meta,
+                            ),
+                            status: "cancelled".to_string(),
+                            started_at: event_ts,
+                            duration_ms: None,
+                            ttft_ms: None,
+                            input_tokens: 0,
+                            output_tokens: 0,
+                            reasoning_tokens: None,
+                            cache_read_tokens: 0,
+                            cache_write_tokens: 0,
+                            cancelled_by_user: 1,
+                            error_type: None,
+                            error_message: None,
+                        });
+                    }
+                }
+                continue;
+            }
+            continue;
+        }
+
+        // 6) response_item：纯字节头尾提取，绝不反序列化数 MB base64 截图 / 工具输出
+        if contains_bytes(head, b"\"type\":\"response_item\"") {
+            let Some(t) = ts_ms else { continue };
+            if contains_bytes(head, b"\"type\":\"custom_tool_call_output\"")
+                || contains_bytes(head, b"\"type\":\"function_call_output\"")
+            {
+                if last_llm_out_ms.is_some() {
+                    pending_next_start_ms = Some(t);
+                } else {
+                    step_start_ms = Some(t);
+                }
+                let replay = is_fork_replay(
+                    forked_from.is_some(),
+                    cur_turn_ms,
+                    session_id_ms,
+                    meta_line_ts_ms,
+                    t,
+                    &mut saw_post_fork_gap,
+                );
+                if !replay {
+                    if let Some(call_id) = extract_call_id(&buf) {
+                        if let Some((tool_name, start_ms)) = pending_tools.remove(call_id) {
+                            if let Some(sid) = session_id.as_ref() {
+                                let dur = (t - start_ms)
+                                    .clamp(0, MAX_TOOL_DURATION_MS);
+                                let status = if detect_tool_output_error(&buf) {
+                                    "error"
+                                } else {
+                                    "completed"
+                                };
+                                tools.push(ToolRow {
+                                    file_path: file.canonical.clone(),
+                                    session_id: sid.clone(),
+                                    tool_name,
+                                    status: status.to_string(),
+                                    started_at: start_ms,
+                                    duration_ms: Some(dur),
+                                });
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if contains_bytes(head, b"\"type\":\"custom_tool_call\"")
+                || contains_bytes(head, b"\"type\":\"function_call\"")
+            {
+                last_llm_out_ms = Some(t);
+                last_visible_ms = Some(t);
+                let replay = is_fork_replay(
+                    forked_from.is_some(),
+                    cur_turn_ms,
+                    session_id_ms,
+                    meta_line_ts_ms,
+                    t,
+                    &mut saw_post_fork_gap,
+                );
+                if !replay {
+                    if let (Some(name), Some(call_id)) =
+                        (extract_json_str(head, b"\"name\":\""), extract_call_id(&buf))
+                    {
+                        pending_tools.insert(call_id.to_string(), (name.to_string(), t));
+                    }
+                }
+                continue;
+            }
+            if contains_bytes(head, b"\"type\":\"reasoning\"") {
+                last_llm_out_ms = Some(t);
+                last_reasoning_ms = Some(t);
+                continue;
+            }
+            if contains_bytes(head, b"\"type\":\"message\"") {
+                if contains_bytes(head, b"\"role\":\"assistant\"") {
+                    last_llm_out_ms = Some(t);
+                    last_visible_ms = Some(t);
+                } else if contains_bytes(head, b"\"role\":\"user\"") {
+                    step_start_ms = Some(t);
+                    pending_next_start_ms = None;
+                    last_llm_out_ms = None;
+                    last_reasoning_ms = None;
+                    last_visible_ms = None;
+                }
+                continue;
+            }
+        }
+    }
+
+    // 未见过 session_meta 或没有 session_id 视为无效/跳过
+    let Some(sid) = session_id else {
+        return ParsedFile {
+            canonical: file.canonical.clone(),
+            size: file.size,
+            mtime: file.mtime,
+            session_id: None,
+            skipped: true,
+            session: None,
+            models: Vec::new(),
+            tools: Vec::new(),
+        };
+    };
+
+    if !provider_decided
+        && state_meta.effective_provider(&sid, file_provider.as_deref()) != Some("openai")
+    {
+        return ParsedFile {
+            canonical: file.canonical.clone(),
+            size: file.size,
+            mtime: file.mtime,
+            session_id: Some(sid),
+            skipped: true,
+            session: None,
+            models: Vec::new(),
+            tools: Vec::new(),
+        };
+    }
+
+    // 拼装会话元数据
+    let tm = state_meta.threads.get(&sid);
+    let parent_id = state_meta
+        .spawn_parents
+        .get(&sid)
+        .cloned()
+        .or(source_parent_id)
+        // 只挂接到同样是官方 OpenAI 的父会话，避免指向已被剔除的自定义中转父会话
+        .filter(|pid| state_meta.effective_provider(pid, Some("openai")) == Some("openai"));
+    let directory = tm
+        .map(|t| t.cwd.clone())
+        .filter(|d| !d.is_empty())
+        .unwrap_or(file_cwd);
+    let title = tm.and_then(|t| normalize_title(&t.title));
+    let task_type = if parent_id.is_some() || is_subagent {
+        "subagent_child".to_string()
+    } else if is_guardian {
+        "review".to_string()
+    } else {
+        "interactive".to_string()
+    };
+
+    ParsedFile {
+        canonical: file.canonical.clone(),
+        size: file.size,
+        mtime: file.mtime,
+        session_id: Some(sid.clone()),
+        skipped: false,
+        session: Some(SessionRow {
+            id: sid,
+            parent_id,
+            directory,
+            title,
+            task_type,
+        }),
+        models,
+        tools,
+    }
+}
+
+fn resolve_agent(
+    sid: &str,
+    is_subagent: bool,
+    is_guardian: bool,
+    file_agent_role: Option<&str>,
+    state_meta: &StateMeta,
+) -> Option<String> {
+    if is_guardian {
+        return Some("guardian-review".to_string());
+    }
+    if let Some(role) = file_agent_role.filter(|s| !s.is_empty()) {
+        return Some(role.to_string());
+    }
+    if let Some(tm) = state_meta.threads.get(sid) {
+        if let Some(role) = tm.agent_role.as_deref().filter(|s| !s.is_empty()) {
+            return Some(role.to_string());
+        }
+        if is_subagent || tm.thread_source.as_deref() == Some("subagent") {
+            return Some(
+                tm.agent_nickname
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(|_| "subagent".to_string())
+                    .unwrap_or_else(|| "subagent".to_string()),
+            );
+        }
+    }
+    if is_subagent {
+        Some("subagent".to_string())
+    } else {
+        Some("main".to_string())
+    }
+}
+
+/// 判定当前事件是否属于 fork 线程复制的父会话历史回放前缀：
+/// 1) 有 UUIDv7 `turn_id` 且早于本会话创建时间 → 必为父会话回放；
+/// 2) 无 `turn_id`（老版本）时，尚未出现超过 2 秒的真实新活动且时间戳紧贴建文件时刻 → 视为回放。
+fn is_fork_replay(
+    is_forked: bool,
+    cur_turn_ms: Option<i64>,
+    session_id_ms: Option<i64>,
+    meta_line_ts_ms: Option<i64>,
+    event_ts_ms: i64,
+    saw_post_fork_gap: &mut bool,
+) -> bool {
+    if !is_forked {
+        return false;
+    }
+    if let (Some(tm), Some(sm)) = (cur_turn_ms, session_id_ms) {
+        if tm < sm {
+            return true;
+        }
+        *saw_post_fork_gap = true;
+        return false;
+    }
+    if *saw_post_fork_gap {
+        return false;
+    }
+    if let Some(mt) = meta_line_ts_ms {
+        if (event_ts_ms - mt).abs() <= FORK_REPLAY_WINDOW_MS {
+            return true;
+        }
+        *saw_post_fork_gap = true;
+    }
+    false
+}
+
+/// 提取 OpenAI Responses usage，并对偶发脏行（cached > input / reasoning > output）做钳制。
+fn extract_usage_fields(u: &Value) -> (i64, i64, i64, i64, i64) {
+    let inp = i64_field(u, "input_tokens").max(0);
+    let cached = i64_field(u, "cached_input_tokens").max(0).min(inp);
+    let cwrite = i64_field(u, "cache_write_input_tokens").max(0);
+    let out = i64_field(u, "output_tokens").max(0);
+    let reason = i64_field(u, "reasoning_output_tokens").max(0).min(out);
+    (inp, cached, cwrite, out, reason)
+}
+
+fn i64_field(v: &Value, key: &str) -> i64 {
+    v.get(key).and_then(|x| x.as_i64()).unwrap_or(0)
+}
+
+fn compute_step_timing(step_start_ms: Option<i64>, end_ms: i64) -> (i64, Option<i64>) {
+    if let Some(start) = step_start_ms {
+        let dur = end_ms - start;
+        if dur > 0 && dur <= MAX_LLM_DURATION_MS {
+            return (start, Some(dur));
+        }
+    }
+    (end_ms, None)
+}
+
+/// 方案 A2：用「末条思考项 → 末条正文/工具项」的实测可见段速率反推等效首 token 耗时。
+///
+/// 设可见输出 `vis_tok = output - reasoning`，可见段耗时 `vis_dt = visible_end - reasoning_end`，
+/// 实测可见解码速率 `v = vis_tok / (vis_dt / 1000)`；按同速折算整段输出解码耗时
+/// `decode_ms = round(output / v * 1000)`，则 `ttft_ms = duration_ms - decode_ms`。
+/// 代入 `queries.rs` 的 `output / (duration_ms - ttft_ms)` 时，解码速度严格等于真实可见段速率 `v`，
+/// 避免把思考时长直接塞进 `ttft_ms` 导致的 2–4 倍虚高。
+fn compute_step_ttft_ms(
+    duration_ms: Option<i64>,
+    last_reasoning_ms: Option<i64>,
+    last_visible_ms: Option<i64>,
+    output_tokens: i64,
+    reasoning_tokens: i64,
+) -> Option<i64> {
+    let dur = duration_ms?;
+    if dur <= 0 || output_tokens <= 0 {
+        return None;
+    }
+    let r_end = last_reasoning_ms?;
+    let v_end = last_visible_ms?;
+    let vis_dt = v_end - r_end;
+    let vis_tok = (output_tokens - reasoning_tokens).max(0);
+    if vis_dt < MIN_VIS_DECODE_MS || vis_tok < MIN_VIS_DECODE_TOKENS {
+        return None;
+    }
+    let vis_speed = (vis_tok as f64) / (vis_dt as f64 / 1000.0);
+    if !(MIN_VIS_SPEED_TPS..=MAX_VIS_SPEED_TPS).contains(&vis_speed) {
+        return None;
+    }
+    // 保证 decode_ms >= output_tokens，避免在 vis_speed≈1000 边界被 queries.rs 的流式门禁舍弃
+    let est_decode_ms = (((output_tokens as f64) / vis_speed) * 1000.0)
+        .round()
+        .max(output_tokens as f64) as i64;
+    let est_ttft = dur - est_decode_ms;
+    if est_ttft > 0 && est_ttft < dur {
+        Some(est_ttft)
+    } else {
+        None
+    }
+}
+
+/// 从行首 512 字节或行尾 512 字节提取 `call_id`（`function_call` 的 `call_id` 位于 `arguments` 之后）。
+fn extract_call_id(line: &[u8]) -> Option<&str> {
+    let head = &line[..line.len().min(FAST_EDGE_BYTES)];
+    if let Some(id) = extract_json_str(head, b"\"call_id\":\"") {
+        return Some(id);
+    }
+    if line.len() > FAST_EDGE_BYTES {
+        let tail = &line[line.len().saturating_sub(FAST_EDGE_BYTES)..];
+        return extract_json_str(tail, b"\"call_id\":\"");
+    }
+    None
+}
+
+/// 轻量检测工具输出是否失败（只在首 1 KB 中扫描退出码，避免扫整条 base64）。
+fn detect_tool_output_error(line: &[u8]) -> bool {
+    let probe = &line[..line.len().min(1024)];
+    if let Some(pos) = find_bytes(probe, b"Process exited with code ") {
+        let rest = &probe[pos + b"Process exited with code ".len()..];
+        let digits_len = rest
+            .iter()
+            .take_while(|b| b.is_ascii_digit() || **b == b'-')
+            .count();
+        if digits_len > 0 {
+            if let Ok(s) = std::str::from_utf8(&rest[..digits_len]) {
+                if let Ok(code) = s.parse::<i64>() {
+                    return code != 0;
+                }
+            }
+        }
+    }
+    contains_bytes(probe, b"\"is_error\":true")
+}
+
+/// 从字节片里提取简单 JSON 字符串值（不含转义引号的短字段：timestamp / name / call_id）。
+fn extract_json_str<'a>(haystack: &'a [u8], needle: &[u8]) -> Option<&'a str> {
+    let pos = find_bytes(haystack, needle)?;
+    let rest = &haystack[pos + needle.len()..];
+    let end = rest.iter().position(|&b| b == b'"')?;
+    std::str::from_utf8(&rest[..end]).ok()
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    find_bytes(haystack, needle).is_some()
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    let first = needle[0];
+    let limit = haystack.len() - needle.len();
+    let mut i = 0;
+    while i <= limit {
+        if haystack[i] == first && &haystack[i..i + needle.len()] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_iso_ms(s: &str) -> Option<i64> {
+    DateTime::parse_from_rfc3339(s)
+        .ok()
+        .map(|dt| dt.timestamp_millis())
+}
+
+/// 解码 UUIDv7 前 48 位 Unix 毫秒时间戳。
+fn uuidv7_ms(u: &str) -> Option<i64> {
+    let bytes = u.as_bytes();
+    if bytes.len() != 36 {
+        return None;
+    }
+    // 标准格式 8-4-4-4-12，第 14 索引位为版本号 '7'
+    if bytes[8] != b'-' || bytes[13] != b'-' || bytes[14] != b'7' {
+        return None;
+    }
+    let mut hex12 = [0u8; 12];
+    hex12[..8].copy_from_slice(&bytes[0..8]);
+    hex12[8..12].copy_from_slice(&bytes[9..13]);
+    let s = std::str::from_utf8(&hex12).ok()?;
+    i64::from_str_radix(s, 16).ok()
+}
+
+fn file_stem_tag(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let trimmed = name
+        .strip_suffix(".jsonl.zst")
+        .or_else(|| name.strip_suffix(".jsonl"))
+        .unwrap_or(&name);
+    trimmed
+        .strip_prefix("rollout-")
+        .unwrap_or(trimmed)
+        .to_string()
+}
+
+fn normalize_title(raw: &str) -> Option<String> {
+    let first_line = raw
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())?;
+    let clean: String = first_line.chars().take(120).collect();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean)
+    }
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "codex-indexer-test-{tag}-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_zst(path: &Path, lines: &[&str]) {
+        if let Some(p) = path.parent() {
+            fs::create_dir_all(p).unwrap();
+        }
+        let body = lines.join("\n") + "\n";
+        let compressed = zstd::stream::encode_all(body.as_bytes(), 3).unwrap();
+        fs::write(path, compressed).unwrap();
+    }
+
+    fn write_jsonl(path: &Path, lines: &[&str]) {
+        if let Some(p) = path.parent() {
+            fs::create_dir_all(p).unwrap();
+        }
+        let body = lines.join("\n") + "\n";
+        fs::write(path, body).unwrap();
+    }
+
+    fn make_state_db(path: &Path, sql: &str) {
+        if let Some(p) = path.parent() {
+            fs::create_dir_all(p).unwrap();
+        }
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE threads(
+                id TEXT PRIMARY KEY,
+                title TEXT,
+                first_user_message TEXT,
+                cwd TEXT,
+                model_provider TEXT,
+                thread_source TEXT,
+                agent_nickname TEXT,
+                agent_role TEXT
+             );
+             CREATE TABLE thread_spawn_edges(
+                parent_thread_id TEXT NOT NULL,
+                child_thread_id TEXT NOT NULL PRIMARY KEY,
+                status TEXT NOT NULL DEFAULT 'open'
+             );",
+        )
+        .unwrap();
+        conn.execute_batch(sql).unwrap();
+    }
+
+    #[test]
+    fn filters_custom_recovers_provider_sync_and_includes_archived() {
+        let dir = temp_dir("provider-sync");
+        let codex_home = dir.join(".codex");
+        let index_db = dir.join("index.sqlite");
+
+        // 1) 历史官方会话：当前被 Codex++ 改成了 custom，但在 provider-sync 备份里是 openai
+        let sid_recovered = "019f79a0-ee76-7981-a351-e92701051d8c";
+        // 2) 真正的自定义中转会话：备份与当前都是 custom → 必须彻底剔除
+        let sid_custom = "01a09c64-c703-7691-8315-8f0fcab52415";
+        // 3) 归档的官方会话 → 必须纳入
+        let sid_archived = "019f5ae5-3adf-7722-95ac-3e94d76a54da";
+
+        make_state_db(
+            &codex_home
+                .join("backups_state/provider-sync/20261008043323/db/state_5.sqlite"),
+            &format!(
+                "INSERT INTO threads VALUES('{sid_recovered}','官方主会话','','C:\\proj','openai','user',NULL,NULL);
+                 INSERT INTO threads VALUES('{sid_custom}','中转会话','','C:\\proj','custom','user',NULL,NULL);
+                 INSERT INTO threads VALUES('{sid_archived}','归档官方','','C:\\proj','openai','user',NULL,NULL);"
+            ),
+        );
+        make_state_db(
+            &codex_home.join("state_5.sqlite"),
+            &format!(
+                "INSERT INTO threads VALUES('{sid_recovered}','官方主会话','','C:\\proj','custom','user',NULL,NULL);
+                 INSERT INTO threads VALUES('{sid_custom}','中转会话','','C:\\proj','custom','user',NULL,NULL);
+                 INSERT INTO threads VALUES('{sid_archived}','归档官方','','C:\\proj','custom','user',NULL,NULL);"
+            ),
+        );
+
+        write_zst(
+            &codex_home.join(format!("sessions/2026/07/19/rollout-2026-07-19-{sid_recovered}.jsonl.zst")),
+            &[
+                &format!(r#"{{"timestamp":"2026-07-19T09:00:00.000Z","type":"session_meta","payload":{{"id":"{sid_recovered}","model_provider":"custom","cwd":"C:\\proj","thread_source":"user"}}}}"#),
+                // 无模型名调用 → 必须剔除
+                r#"{"timestamp":"2026-07-19T09:00:01.000Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":10,"reasoning_output_tokens":0,"total_tokens":110},"last_token_usage":{"input_tokens":100,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":10,"reasoning_output_tokens":0,"total_tokens":110}}}}"#,
+                r#"{"timestamp":"2026-07-19T09:00:02.000Z","type":"event_msg","payload":{"type":"task_started"}}"#,
+                r#"{"timestamp":"2026-07-19T09:00:02.001Z","type":"turn_context","payload":{"turn_id":"019f79a0-f32a-77f0-9bef-bf49f1849673","model":"gpt-5.6-luna"}}"#,
+                r#"{"timestamp":"2026-07-19T09:00:05.000Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{}","call_id":"call_1"}}"#,
+                // 工具跑了 10 秒，随后 token_count 才到达；LLM 耗时应为 3000ms 而非 13000ms
+                r#"{"timestamp":"2026-07-19T09:00:15.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_1","output":"Process exited with code 0\nok"}}"#,
+                r#"{"timestamp":"2026-07-19T09:00:15.000Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1100,"cached_input_tokens":800,"cache_write_input_tokens":0,"output_tokens":210,"reasoning_output_tokens":90,"total_tokens":1310},"last_token_usage":{"input_tokens":1000,"cached_input_tokens":800,"cache_write_input_tokens":0,"output_tokens":200,"reasoning_output_tokens":90,"total_tokens":1200}}}}"#,
+                // 重复的 rate_limit 刷新帧 → 必须去重
+                r#"{"timestamp":"2026-07-19T09:00:16.000Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1100,"cached_input_tokens":800,"cache_write_input_tokens":0,"output_tokens":210,"reasoning_output_tokens":90,"total_tokens":1310},"last_token_usage":{"input_tokens":1000,"cached_input_tokens":800,"cache_write_input_tokens":0,"output_tokens":200,"reasoning_output_tokens":90,"total_tokens":1200}}}}"#,
+            ],
+        );
+
+        write_zst(
+            &codex_home.join(format!("sessions/2026/09/14/rollout-2026-09-14-{sid_custom}.jsonl.zst")),
+            &[
+                &format!(r#"{{"timestamp":"2026-09-14T04:10:00.000Z","type":"session_meta","payload":{{"id":"{sid_custom}","model_provider":"custom","cwd":"C:\\proj"}}}}"#),
+                r#"{"timestamp":"2026-09-14T04:10:01.000Z","type":"turn_context","payload":{"model":"gpt-6-astra"}}"#,
+                r#"{"timestamp":"2026-09-14T04:10:05.000Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":99999,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":999,"reasoning_output_tokens":0,"total_tokens":100998},"last_token_usage":{"input_tokens":99999,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":999,"reasoning_output_tokens":0,"total_tokens":100998}}}}"#,
+            ],
+        );
+
+        write_zst(
+            &codex_home.join(format!("archived_sessions/rollout-2026-07-13-{sid_archived}.jsonl.zst")),
+            &[
+                &format!(r#"{{"timestamp":"2026-07-13T10:00:00.000Z","type":"session_meta","payload":{{"id":"{sid_archived}","model_provider":"custom","cwd":"C:\\proj"}}}}"#),
+                r#"{"timestamp":"2026-07-13T10:00:01.000Z","type":"turn_context","payload":{"model":"gpt-5.6-terra"}}"#,
+                r#"{"timestamp":"2026-07-13T10:00:04.000Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":500,"cached_input_tokens":200,"cache_write_input_tokens":0,"output_tokens":50,"reasoning_output_tokens":10,"total_tokens":550},"last_token_usage":{"input_tokens":500,"cached_input_tokens":200,"cache_write_input_tokens":0,"output_tokens":50,"reasoning_output_tokens":10,"total_tokens":550}}}}"#,
+            ],
+        );
+
+        let mut indexer = CodexIndexer::new(codex_home, index_db.clone());
+        let stats = indexer.ensure_fresh(true).unwrap();
+        assert!(stats.available);
+        assert_eq!(stats.sessions, 2); // recovered + archived; custom excluded
+        assert_eq!(stats.requests, 2); // 1 in recovered (no-model + dup skipped), 1 in archived
+        assert_eq!(stats.tools, 1);
+
+        let conn = Connection::open(&index_db).unwrap();
+        let (dur, inp, cached, out, reason): (Option<i64>, i64, i64, i64, Option<i64>) = conn
+            .query_row(
+                "SELECT duration_ms, input_tokens, cache_read_input_tokens, output_tokens, reasoning_tokens
+                   FROM codex_model_usage WHERE session_id = ?1",
+                [sid_recovered],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(dur, Some(3000));
+        assert_eq!((inp, cached, out, reason), (1000, 800, 200, Some(90)));
+
+        let (tname, tstatus, tdur): (String, String, Option<i64>) = conn
+            .query_row(
+                "SELECT tool_name, status, duration_ms FROM codex_tool_usage",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((tname.as_str(), tstatus.as_str(), tdur), ("exec_command", "completed", Some(10_000)));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn skips_fork_replay_and_preserves_paginated_segments_and_tur_dedup() {
+        let dir = temp_dir("fork-and-segments");
+        let codex_home = dir.join(".codex");
+        let index_db = dir.join("index.sqlite");
+
+        let parent_sid = "019f79a0-ee76-7981-a351-e92701051d8c";
+        let child_sid = "019f79a4-a91e-7983-9490-83628606df62";
+
+        // Forked 子会话：前一条 turn_id 早于 child_sid 应被跳过，后一条为真实新增
+        write_jsonl(
+            &codex_home.join(format!("sessions/2026/07/19/rollout-2026-07-19-{child_sid}.jsonl")),
+            &[
+                &format!(r#"{{"timestamp":"2026-07-19T09:11:02.266Z","type":"session_meta","payload":{{"id":"{child_sid}","forked_from_id":"{parent_sid}","model_provider":"openai","cwd":"C:\\proj","thread_source":"subagent","source":{{"subagent":{{"thread_spawn":{{"parent_thread_id":"{parent_sid}"}}}}}}}}}}"#),
+                r#"{"timestamp":"2026-07-19T09:11:02.266Z","type":"turn_context","payload":{"turn_id":"019f79a0-f32a-77f0-9bef-bf49f1849673","model":"gpt-5.6-luna"}}"#,
+                r#"{"timestamp":"2026-07-19T09:11:02.266Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":16000,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":240,"reasoning_output_tokens":0,"total_tokens":16240},"last_token_usage":{"input_tokens":16000,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":240,"reasoning_output_tokens":0,"total_tokens":16240}}}}"#,
+                r#"{"timestamp":"2026-07-19T09:11:02.951Z","type":"turn_context","payload":{"turn_id":"019f79a4-a98d-7052-ac37-3c11100dd10d","model":"gpt-5.6-luna"}}"#,
+                // token_usage_record + 同值 token_count → 只计 1 次
+                r#"{"timestamp":"2026-07-19T09:11:14.090Z","type":"token_usage_record","payload":{"response_id":"resp_abc","usage":{"input_tokens":2000,"cached_input_tokens":1500,"cache_write_input_tokens":0,"output_tokens":300,"reasoning_output_tokens":120,"total_tokens":2300}}}"#,
+                r#"{"timestamp":"2026-07-19T09:11:14.200Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":18000,"cached_input_tokens":1500,"cache_write_input_tokens":0,"output_tokens":540,"reasoning_output_tokens":120,"total_tokens":18540},"last_token_usage":{"input_tokens":2000,"cached_input_tokens":1500,"cache_write_input_tokens":0,"output_tokens":300,"reasoning_output_tokens":120,"total_tokens":2300}}}}"#,
+            ],
+        );
+
+        // 分页续写双段共享同一个 parent_sid
+        write_zst(
+            &codex_home.join(format!("sessions/2026/07/19/rollout-2026-07-19-{parent_sid}.jsonl.zst")),
+            &[
+                &format!(r#"{{"timestamp":"2026-07-19T09:00:00.000Z","type":"session_meta","payload":{{"id":"{parent_sid}","model_provider":"openai","cwd":"C:\\proj"}}}}"#),
+                r#"{"timestamp":"2026-07-19T09:00:01.000Z","type":"turn_context","payload":{"model":"gpt-5.6-luna"}}"#,
+                r#"{"timestamp":"2026-07-19T09:00:05.000Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":100,"reasoning_output_tokens":0,"total_tokens":1100},"last_token_usage":{"input_tokens":1000,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":100,"reasoning_output_tokens":0,"total_tokens":1100}}}}"#,
+            ],
+        );
+        write_zst(
+            &codex_home.join(format!("sessions/2026/07/19/rollout-2026-07-19-{parent_sid}_019f79a5-0000-7000-8000-000000000001.jsonl.zst")),
+            &[
+                &format!(r#"{{"timestamp":"2026-07-19T09:20:00.000Z","type":"session_meta","payload":{{"id":"{parent_sid}","model_provider":"openai","cwd":"C:\\proj"}}}}"#),
+                r#"{"timestamp":"2026-07-19T09:20:01.000Z","type":"turn_context","payload":{"model":"gpt-5.6-luna"}}"#,
+                r#"{"timestamp":"2026-07-19T09:20:05.000Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":2000,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":200,"reasoning_output_tokens":0,"total_tokens":2200},"last_token_usage":{"input_tokens":2000,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":200,"reasoning_output_tokens":0,"total_tokens":2200}}}}"#,
+            ],
+        );
+
+        let mut indexer = CodexIndexer::new(codex_home, index_db.clone());
+        let stats = indexer.ensure_fresh(true).unwrap();
+        assert_eq!(stats.sessions, 2);
+        assert_eq!(stats.requests, 3); // 1 real child call + 2 paginated parent segment calls
+
+        let conn = Connection::open(&index_db).unwrap();
+        let child_sum: i64 = conn
+            .query_row(
+                "SELECT SUM(input_tokens + output_tokens) FROM codex_model_usage WHERE session_id = ?1",
+                [child_sid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(child_sum, 2300);
+
+        let parent_sum: i64 = conn
+            .query_row(
+                "SELECT SUM(input_tokens + output_tokens) FROM codex_model_usage WHERE session_id = ?1",
+                [parent_sid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(parent_sum, 3300);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn computes_a2_ttft_and_decode_speed_without_inflation() {
+        let dir = temp_dir("a2-decode-ttft");
+        let codex_home = dir.join(".codex");
+        let index_db = dir.join("index.sqlite");
+        let pricing_path = dir.join("pricing.json");
+        crate::pricing::ensure_migrated(&pricing_path);
+
+        let sid = "019f79a0-ee76-7981-a351-e92701051d8c";
+        // task_started=09:00:02.000Z, reasoning=09:00:04.000Z, assistant=09:00:05.000Z
+        // dur=3000ms, vis_dt=1000ms, out=200, reason=120 => vis_tok=80 => vis_speed=80 tok/s
+        // est_decode_ms = 200 / 80 * 1000 = 2500ms => ttft_ms = 500ms
+        // 查询层解码速度 = 200 / (3.0 - 0.5) = 80.0 tok/s（绝不虚高为 200 tok/s）
+        write_jsonl(
+            &codex_home.join(format!("sessions/2026/07/19/rollout-2026-07-19-{sid}.jsonl")),
+            &[
+                &format!(r#"{{"timestamp":"2026-07-19T09:00:00.000Z","type":"session_meta","payload":{{"id":"{sid}","model_provider":"openai","cwd":"C:\\proj"}}}}"#),
+                r#"{"timestamp":"2026-07-19T09:00:02.000Z","type":"event_msg","payload":{"type":"task_started"}}"#,
+                r#"{"timestamp":"2026-07-19T09:00:02.001Z","type":"turn_context","payload":{"model":"gpt-5.6-luna"}}"#,
+                r#"{"timestamp":"2026-07-19T09:00:04.000Z","type":"response_item","payload":{"type":"reasoning","id":"r1"}}"#,
+                r#"{"timestamp":"2026-07-19T09:00:05.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[]}}"#,
+                r#"{"timestamp":"2026-07-19T09:00:05.010Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000,"cached_input_tokens":800,"cache_write_input_tokens":0,"output_tokens":200,"reasoning_output_tokens":120,"total_tokens":1200},"last_token_usage":{"input_tokens":1000,"cached_input_tokens":800,"cache_write_input_tokens":0,"output_tokens":200,"reasoning_output_tokens":120,"total_tokens":1200}}}}"#,
+            ],
+        );
+
+        let mut indexer = CodexIndexer::new(codex_home, index_db.clone());
+        indexer.ensure_fresh(true).unwrap();
+
+        let qconn = crate::unified::open_query(
+            &index_db,
+            &dir.join("no-zcode.sqlite"),
+            crate::sources::SourceFilter::Codex,
+        )
+        .unwrap();
+        let range = crate::types::Range { from: None, to: None };
+        let summary = crate::queries::get_summary(&qconn, &range, &pricing_path).unwrap();
+        let models = crate::queries::get_model_stats(&qconn, &range, &pricing_path).unwrap();
+        assert_eq!(models.len(), 1);
+        assert!((summary.decode_tokens_per_sec.unwrap() - 80.0).abs() < 1e-6);
+        assert!((models[0].decode_tokens_per_sec.unwrap() - 80.0).abs() < 1e-6);
+        assert_eq!(models[0].avg_ttft_ms, Some(500));
+
+        // 噪声门槛：可见 token < 20 或可见时长 < 200ms 时不生成 ttft
+        assert_eq!(compute_step_ttft_ms(Some(3000), Some(4000), Some(4100), 200, 120), None);
+        assert_eq!(compute_step_ttft_ms(Some(3000), Some(4000), Some(5000), 130, 120), None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "reads real ~/.codex into temp db for manual verification"]
+    fn real_codex_index_and_query_smoke() {
+        let dir = temp_dir("real-codex-smoke");
+        let index_db = dir.join("codex-smoke.sqlite");
+        let pricing_path = dir.join("pricing.json");
+        crate::pricing::ensure_migrated(&pricing_path);
+
+        let t0 = Instant::now();
+        let mut indexer = CodexIndexer::new(default_codex_home(), index_db.clone());
+        let stats = indexer.ensure_fresh(true).unwrap();
+        let cold_ms = t0.elapsed().as_millis();
+
+        // 强制过节流窗口测试增量空转耗时
+        indexer.last_check = None;
+        let t1 = Instant::now();
+        let inc = indexer.ensure_fresh(false).unwrap();
+        let inc_ms = t1.elapsed().as_millis();
+
+        let qconn = crate::unified::open_query(
+            &index_db,
+            &dir.join("no-zcode.sqlite"),
+            crate::sources::SourceFilter::Codex,
+        )
+        .unwrap();
+        let range = crate::types::Range { from: None, to: None };
+        let summary = crate::queries::get_summary(&qconn, &range, &pricing_path).unwrap();
+        let models = crate::queries::get_model_stats(&qconn, &range, &pricing_path).unwrap();
+        let latency = crate::queries::get_latency_stats(&qconn, &range).unwrap();
+        let ttft_rows: i64 = qconn
+            .query_row(
+                "SELECT COUNT(*) FROM model_usage WHERE status='completed' AND time_to_first_token_ms IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let providers = crate::queries::get_provider_stats(
+            &qconn,
+            &range,
+            &pricing_path,
+            &HashMap::from([("cx:openai".to_string(), "OpenAI".to_string())]),
+        )
+        .unwrap();
+
+        println!(
+            "REAL CODEX SMOKE: cold={}ms inc={}ms files={} sessions={} requests={} tools={} ttft_cov={}/{} ({:.1}%)",
+            cold_ms,
+            inc_ms,
+            stats.files,
+            stats.sessions,
+            stats.requests,
+            stats.tools,
+            ttft_rows,
+            summary.requests,
+            (ttft_rows as f64) * 100.0 / (summary.requests.max(1) as f64)
+        );
+        println!(
+            "  SUMMARY: req={} sess={} in={} out={} cache_read={} reason={} tps={:?} decode={:?} cost=${:.2} unpriced={:?}",
+            summary.requests,
+            summary.sessions,
+            summary.input_tokens,
+            summary.output_tokens,
+            summary.cache_read_tokens,
+            summary.reasoning_tokens,
+            summary.tokens_per_sec,
+            summary.decode_tokens_per_sec,
+            summary.cost,
+            summary.unpriced_models
+        );
+        for m in &models {
+            println!(
+                "  MODEL {:22} req={:>6} tps={:>6} decode={:>6} ttft={:>7} cost=${:.2}",
+                m.model_id,
+                m.requests,
+                m.tokens_per_sec.map(|v| format!("{v:.1}")).unwrap_or("-".into()),
+                m.decode_tokens_per_sec.map(|v| format!("{v:.1}")).unwrap_or("-".into()),
+                m.avg_ttft_ms.map(|v| format!("{:.2}s", (v as f64) / 1000.0)).unwrap_or("-".into()),
+                m.cost
+            );
+        }
+        for l in &latency {
+            println!(
+                "  LATENCY {:20} p50={:?}ms p95={:?}ms ttftP50={:?}ms ttftP95={:?}ms",
+                l.model_id, l.p50_ms, l.p95_ms, l.ttft_p50_ms, l.ttft_p95_ms
+            );
+        }
+        for p in &providers {
+            println!("  PROVIDER {} ({}) req={} cost=${:.2}", p.name, p.provider_id, p.requests, p.cost);
+        }
+
+        assert!(stats.available);
+        assert_eq!(inc.parsed_files, 0);
+        assert!(summary.unpriced_models.is_empty(), "unpriced={:?}", summary.unpriced_models);
+        assert!(models.iter().all(|m| !m.model_id.contains("gemini") && !m.model_id.contains("deepseek")));
+        assert!(summary.decode_tokens_per_sec.is_some());
+        assert!(ttft_rows > 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

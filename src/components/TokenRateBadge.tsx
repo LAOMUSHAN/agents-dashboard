@@ -274,7 +274,7 @@ export function TokenRateBadge({
   return (
     // 大卡片用不透明底：HintCard 默认的半透明 + 毛玻璃会让底下的图表文字透出来
     <Hint
-      className="w-[432px] bg-popover p-4"
+      className={cn(sourceRows.length >= 5 ? "w-[496px]" : "w-[432px]", "bg-popover p-4")}
       content={
         <div className="text-popover-foreground">
           {/* 标题行：名称 + 采样状态 */}

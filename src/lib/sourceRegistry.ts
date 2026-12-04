@@ -1,7 +1,7 @@
 import type { SourceFilter, SourceId } from "../../shared/types";
 import type { ResolvedTheme } from "../theme";
 
-export type SourceBadgeTone = "claude" | "dsh" | "ag" | "zcode";
+export type SourceBadgeTone = "claude" | "dsh" | "ag" | "zcode" | "codex";
 
 export interface SourceMeta {
   id: SourceId;
@@ -21,8 +21,8 @@ export interface SourceMeta {
   partialNote: string;
 }
 
-/** 固定展示与堆叠顺序：zcode → DSH → Claude → Antigravity */
-export const SOURCE_ORDER: readonly SourceId[] = ["zcode", "dsh", "claude", "antigravity"] as const;
+/** 固定展示与堆叠顺序：zcode → Codex → DSH → Claude → Antigravity（黑白 → 翡翠青 → 钴蓝 → 琥珀橙 → 珊瑚红） */
+export const SOURCE_ORDER: readonly SourceId[] = ["zcode", "codex", "dsh", "claude", "antigravity"] as const;
 
 export const SOURCE_REGISTRY: Record<SourceId, SourceMeta> = {
   zcode: {
@@ -38,6 +38,20 @@ export const SOURCE_REGISTRY: Record<SourceId, SourceMeta> = {
     borderVar: "var(--src-zcode-border)",
     hex: { dark: "#ecebe6", light: "#2c2d31" },
     partialNote: "（仅 zcode）",
+  },
+  codex: {
+    id: "codex",
+    label: "Codex",
+    shortLabel: "CX",
+    description: "来自 Codex 官方会话日志",
+    indexed: true,
+    tone: "codex",
+    colorVar: "var(--src-codex)",
+    textVar: "var(--src-codex-text)",
+    softVar: "var(--src-codex-soft)",
+    borderVar: "var(--src-codex-border)",
+    hex: { dark: "#2ec29b", light: "#138a6d" },
+    partialNote: "（Codex 未提供）",
   },
   dsh: {
     id: "dsh",

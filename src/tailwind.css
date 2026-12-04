@@ -120,6 +120,11 @@
   --color-src-zcode-soft: var(--src-zcode-soft);
   --color-src-zcode-border: var(--src-zcode-border);
 
+  --color-src-codex: var(--src-codex);
+  --color-src-codex-text: var(--src-codex-text);
+  --color-src-codex-soft: var(--src-codex-soft);
+  --color-src-codex-border: var(--src-codex-border);
+
   /* 兼容旧工具类名 */
   --color-dsh: var(--src-dsh);
   --color-dsh-text: var(--src-dsh-text);
@@ -173,13 +178,14 @@
   }
 }
 
-/* 四色融合圆点（「全部」聚合源标识） */
+/* 五色融合圆点（「全部」聚合源标识） */
 .source-dot-all {
   background: conic-gradient(
     from 210deg,
     var(--src-claude),
     var(--src-antigravity),
     var(--src-dsh),
+    var(--src-codex),
     var(--src-zcode),
     var(--src-claude)
   );

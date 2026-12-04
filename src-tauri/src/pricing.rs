@@ -58,7 +58,74 @@ pub fn default_pricing() -> PricingMap {
     for (id, entry) in antigravity_default_pricing() {
         m.entry(id.to_string()).or_insert(entry);
     }
+    for (id, entry) in codex_default_pricing() {
+        m.entry(id.to_string()).or_insert(entry);
+    }
     m
+}
+
+/// OpenAI / Codex 官方模型参考单价（美元/百万 token，取自 OpenAI API Standard 短上下文官方价）。
+pub fn codex_default_pricing() -> Vec<(&'static str, PriceEntry)> {
+    let entry = |input: f64, output: f64, cache_read: f64, cache_write: f64| PriceEntry {
+        input,
+        output,
+        cache_read,
+        cache_write,
+        currency: None,
+        peak: None,
+        long_context: None,
+    };
+    vec![
+        ("gpt-6.2-astra", entry(8.0, 40.0, 0.4, 10.0)),
+        ("gpt-6.2-sol", entry(2.0, 10.0, 0.1, 2.5)),
+        ("gpt-6-astra", entry(10.0, 50.0, 1.0, 12.5)),
+        ("gpt-6.1-sol", entry(2.0, 10.0, 0.1, 2.5)),
+        ("gpt-6.1-terra", entry(1.0, 5.0, 0.05, 1.25)),
+        ("gpt-6-sol", entry(2.0, 10.0, 0.2, 2.5)),
+        ("gpt-6-luna", entry(0.1, 0.5, 0.01, 0.125)),
+        ("gpt-5.6-sol", entry(5.0, 30.0, 0.5, 6.25)),
+        ("gpt-5.6-terra", entry(2.0, 12.0, 0.2, 2.5)),
+        ("gpt-5.6-luna", entry(0.2, 1.2, 0.02, 0.25)),
+        ("gpt-5.5", entry(5.0, 30.0, 0.5, 0.0)),
+        ("gpt-5.5-pro", entry(30.0, 180.0, 0.0, 0.0)),
+        ("gpt-5.4", entry(2.5, 15.0, 0.25, 0.0)),
+        ("gpt-5.4-mini", entry(0.75, 4.5, 0.075, 0.0)),
+        ("gpt-5.4-nano", entry(0.2, 1.25, 0.02, 0.0)),
+        ("gpt-5.3-codex", entry(1.75, 14.0, 0.175, 0.0)),
+        ("gpt-5.2", entry(1.75, 14.0, 0.175, 0.0)),
+        ("gpt-5.1", entry(1.25, 10.0, 0.125, 0.0)),
+        ("gpt-5", entry(1.25, 10.0, 0.125, 0.0)),
+        ("gpt-5-mini", entry(0.25, 2.0, 0.025, 0.0)),
+        ("gpt-5-nano", entry(0.05, 0.4, 0.005, 0.0)),
+        ("codex-auto-review", entry(2.5, 15.0, 0.25, 0.0)),
+    ]
+}
+
+/// 已有 pricing.json 的一次性 Codex 官方模型单价种子迁移：只补缺失或全 0 占位条目，不动用户改过的价。
+pub fn ensure_codex_seeded(path: &Path) {
+    const SEED: &str = "codex-v1";
+    let mut cfg = load_uncached(path);
+    if cfg.seeded_sources.iter().any(|s| s == SEED) {
+        return;
+    }
+    for (id, price) in codex_default_pricing() {
+        match cfg.models.get_mut(id) {
+            Some(existing)
+                if existing.input == 0.0
+                    && existing.output == 0.0
+                    && existing.cache_read == 0.0
+                    && existing.cache_write == 0.0 =>
+            {
+                *existing = price;
+            }
+            Some(_) => {}
+            None => {
+                cfg.models.insert(id.to_string(), price);
+            }
+        }
+    }
+    cfg.seeded_sources.push(SEED.to_string());
+    let _ = save(path, &cfg);
 }
 
 /// Antigravity 常见模型参考单价（美元/百万 token，参考标准 API 折算）。
@@ -621,6 +688,34 @@ mod tests {
         // 用户自己改过的 9/9/9/9 保持不动
         assert_eq!(migrated.models["claude-haiku-5-5"].input, 9.0);
         assert!(migrated.seeded_sources.iter().any(|s| s == "claude-v2"));
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn seeds_codex_official_prices_without_overwriting_custom() {
+        let p = std::env::temp_dir().join(format!(
+            "agents-dashboard-test-codex-seed-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&p);
+        let mut cfg = PricingConfig::default();
+        cfg.models.insert("gpt-5.6-luna".into(), entry(0.0, 0.0, 0.0));
+        cfg.models.insert("gpt-5.6-terra".into(), entry(9.0, 9.0, 9.0));
+        save(&p, &cfg).unwrap();
+
+        ensure_codex_seeded(&p);
+        let migrated = load(&p);
+        // 全 0 占位被补成官方价
+        assert!((migrated.models["gpt-5.6-luna"].input - 0.2).abs() < 1e-9);
+        assert!((migrated.models["gpt-5.6-luna"].output - 1.2).abs() < 1e-9);
+        assert!((migrated.models["gpt-5.6-luna"].cache_read - 0.02).abs() < 1e-9);
+        // 缺失模型被补齐
+        assert!((migrated.models["gpt-5.6-sol"].input - 5.0).abs() < 1e-9);
+        assert!((migrated.models["gpt-6-astra"].output - 50.0).abs() < 1e-9);
+        assert!((migrated.models["codex-auto-review"].input - 2.5).abs() < 1e-9);
+        // 用户自定义价不动
+        assert!((migrated.models["gpt-5.6-terra"].input - 9.0).abs() < 1e-9);
+        assert!(migrated.seeded_sources.iter().any(|s| s == "codex-v1"));
         let _ = std::fs::remove_file(&p);
     }
 }

@@ -273,8 +273,8 @@ export interface RequestLogResponse {
   pageSize: number;
 }
 
-/** 数据源：zcode / DSH / Claude Code / Antigravity；"all" 是查询范围而不是一个源 */
-export type SourceId = "zcode" | "dsh" | "claude" | "antigravity";
+/** 数据源：zcode / Codex / DSH / Claude Code / Antigravity；"all" 是查询范围而不是一个源 */
+export type SourceId = "zcode" | "codex" | "dsh" | "claude" | "antigravity";
 export type SourceFilter = "all" | SourceId;
 
 /** 各数据源的可用性 / 新鲜度 */

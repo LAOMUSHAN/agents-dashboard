@@ -1,18 +1,19 @@
 //! 数据源范围与状态。
 //!
-//! 查询层把四个源（zcode / DSH / Claude Code / Antigravity）投影成一个带 `source` 列的查询面；
+//! 查询层把五个源（zcode / Codex / DSH / Claude Code / Antigravity）投影成一个带 `source` 列的查询面；
 //! 本模块只定义范围枚举、展示名和路径，不持有任何连接或后台任务。
 
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
-/// 前端传来的数据源范围：全部 / 只看 zcode / 只看 DSH / 只看 Claude Code / 只看 Antigravity。
+/// 前端传来的数据源范围：全部 / 只看 zcode / 只看 Codex / 只看 DSH / 只看 Claude Code / 只看 Antigravity。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum SourceFilter {
     #[default]
     All,
     Zcode,
+    Codex,
     Dsh,
     Claude,
     Antigravity,
@@ -25,6 +26,7 @@ impl SourceFilter {
         match self {
             SourceFilter::All => true,
             SourceFilter::Zcode => id == SourceId::Zcode,
+            SourceFilter::Codex => id == SourceId::Codex,
             SourceFilter::Dsh => id == SourceId::Dsh,
             SourceFilter::Claude => id == SourceId::Claude,
             SourceFilter::Antigravity => id == SourceId::Antigravity,
@@ -35,6 +37,7 @@ impl SourceFilter {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SourceId {
     Zcode,
+    Codex,
     Dsh,
     Claude,
     Antigravity,
@@ -44,6 +47,7 @@ impl SourceId {
     pub fn as_str(self) -> &'static str {
         match self {
             SourceId::Zcode => "zcode",
+            SourceId::Codex => "codex",
             SourceId::Dsh => "dsh",
             SourceId::Claude => "claude",
             SourceId::Antigravity => "antigravity",
@@ -53,6 +57,7 @@ impl SourceId {
     pub fn label(self) -> &'static str {
         match self {
             SourceId::Zcode => "zcode",
+            SourceId::Codex => "Codex",
             SourceId::Dsh => "DSH",
             SourceId::Claude => "Claude",
             SourceId::Antigravity => "Antigravity",
@@ -90,4 +95,8 @@ pub fn claude_projects_root() -> PathBuf {
 
 pub fn antigravity_roots() -> Vec<PathBuf> {
     crate::antigravity::default_roots()
+}
+
+pub fn codex_home() -> PathBuf {
+    crate::codex::default_codex_home()
 }

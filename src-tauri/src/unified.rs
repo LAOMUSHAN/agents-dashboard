@@ -11,6 +11,7 @@
 
 use crate::antigravity;
 use crate::claude;
+use crate::codex;
 use crate::zcode_history;
 use crate::error::AppError;
 use crate::sources::SourceFilter;
@@ -44,6 +45,11 @@ const AG_MODEL: &str = "SELECT 'antigravity', 'ag:' || id, 'ag:' || session_id, 
      input_tokens, output_tokens, reasoning_tokens, cache_read_input_tokens, \
      cache_creation_input_tokens, retry_count, cancelled_by_user, context_exceeded, \
      error_type, error_code, error_message FROM antigravity_model_usage";
+const CX_MODEL: &str = "SELECT 'codex', 'cx:' || id, 'cx:' || session_id, model_id, \
+     'cx:' || provider_id, agent, status, started_at, duration_ms, time_to_first_token_ms, \
+     input_tokens, output_tokens, reasoning_tokens, cache_read_input_tokens, \
+     cache_creation_input_tokens, retry_count, cancelled_by_user, context_exceeded, \
+     error_type, error_code, error_message FROM codex_model_usage";
 
 // session 用 TEMP TABLE 而不是 VIEW：带命名空间前缀的 id 必须是真实列 + 索引，
 /// 否则 model_usage 与 session 的 join 用不上索引，7 万行会退化成几十秒。
@@ -55,6 +61,8 @@ const CLAUDE_SESSION_INSERT: &str = "INSERT INTO session(source,id,parent_id,dir
      SELECT 'claude', 'cc:' || id, 'cc:' || parent_id, directory, title, task_type FROM claude_session";
 const AG_SESSION_INSERT: &str = "INSERT INTO session(source,id,parent_id,directory,title,task_type)
      SELECT 'antigravity', 'ag:' || id, 'ag:' || parent_id, directory, title, task_type FROM antigravity_session";
+const CX_SESSION_INSERT: &str = "INSERT INTO session(source,id,parent_id,directory,title,task_type)
+     SELECT 'codex', 'cx:' || id, 'cx:' || parent_id, directory, title, task_type FROM codex_session";
 
 // ZCode 早期用量（model_usage 表出现之前）：从 message.data / part.data 物化到索引库，
 // 与实时行同属 'zcode' 源、共用 'zc:' 命名空间前缀（session 直接复用 zc.session）。
@@ -69,6 +77,7 @@ const ZC_TOOL: &str = "SELECT 'zcode', tool_name, status, started_at, duration_m
 const DSH_TOOL: &str = "SELECT 'dsh', tool_name, status, started_at, duration_ms FROM dsh_tool_usage";
 const CLAUDE_TOOL: &str = "SELECT 'claude', tool_name, status, started_at, duration_ms FROM claude_tool_usage";
 const AG_TOOL: &str = "SELECT 'antigravity', tool_name, status, started_at, duration_ms FROM antigravity_tool_usage";
+const CX_TOOL: &str = "SELECT 'codex', tool_name, status, started_at, duration_ms FROM codex_tool_usage";
 
 /// zcode 库不存在时用它顶上，让两个分支的视图结构保持一致（空表）。
 const EMPTY_ZCODE_SCHEMA: &str = "
@@ -102,6 +111,7 @@ pub fn open_query(
     claude::ensure_tables(&conn)?;
     zcode_history::ensure_tables(&conn)?;
     antigravity::ensure_tables(&conn)?;
+    codex::ensure_tables(&conn)?;
     attach_zcode(&conn, zcode_path)?;
 
     // session 物化成临时表（约 3 千行）：命名空间 id 作为真实主键，join 才走索引。
@@ -116,9 +126,10 @@ pub fn open_query(
     .map_err(|e| AppError::Unavailable(format!("创建会话查询面失败: {e}")))?;
     match filter {
         SourceFilter::All => conn.execute_batch(&format!(
-            "{ZC_SESSION_INSERT}; {DSH_SESSION_INSERT}; {CLAUDE_SESSION_INSERT}; {AG_SESSION_INSERT};"
+            "{ZC_SESSION_INSERT}; {CX_SESSION_INSERT}; {DSH_SESSION_INSERT}; {CLAUDE_SESSION_INSERT}; {AG_SESSION_INSERT};"
         )),
         SourceFilter::Zcode => conn.execute_batch(ZC_SESSION_INSERT),
+        SourceFilter::Codex => conn.execute_batch(CX_SESSION_INSERT),
         SourceFilter::Dsh => conn.execute_batch(DSH_SESSION_INSERT),
         SourceFilter::Claude => conn.execute_batch(CLAUDE_SESSION_INSERT),
         SourceFilter::Antigravity => conn.execute_batch(AG_SESSION_INSERT),
@@ -130,10 +141,11 @@ pub fn open_query(
     let zc_tool = format!("{ZC_TOOL} UNION ALL {ZH_TOOL}");
     let (model, tool) = match filter {
         SourceFilter::All => (
-            format!("{zc_model} UNION ALL {DSH_MODEL} UNION ALL {CLAUDE_MODEL} UNION ALL {AG_MODEL}"),
-            format!("{zc_tool} UNION ALL {DSH_TOOL} UNION ALL {CLAUDE_TOOL} UNION ALL {AG_TOOL}"),
+            format!("{zc_model} UNION ALL {CX_MODEL} UNION ALL {DSH_MODEL} UNION ALL {CLAUDE_MODEL} UNION ALL {AG_MODEL}"),
+            format!("{zc_tool} UNION ALL {CX_TOOL} UNION ALL {DSH_TOOL} UNION ALL {CLAUDE_TOOL} UNION ALL {AG_TOOL}"),
         ),
         SourceFilter::Zcode => (zc_model, zc_tool),
+        SourceFilter::Codex => (CX_MODEL.to_string(), CX_TOOL.to_string()),
         SourceFilter::Dsh => (DSH_MODEL.to_string(), DSH_TOOL.to_string()),
         SourceFilter::Claude => (CLAUDE_MODEL.to_string(), CLAUDE_TOOL.to_string()),
         SourceFilter::Antigravity => (AG_MODEL.to_string(), AG_TOOL.to_string()),
@@ -298,6 +310,46 @@ mod tests {
             .collect::<rusqlite::Result<Vec<_>>>()
             .unwrap();
         assert_eq!(rows, vec![("dsh".to_string(), 1)]);
+
+        // 写入 Codex 索引行并验证 All 与 SourceFilter::Codex 筛选
+        {
+            let idx_conn = Connection::open(&index).unwrap();
+            crate::codex::ensure_tables(&idx_conn).unwrap();
+            idx_conn
+                .execute_batch(
+                    "INSERT INTO codex_session VALUES('s-cx', NULL, 'C:\\proj', 'codex title', 'interactive');
+                     INSERT INTO codex_model_usage VALUES('u-cx','/f','s-cx','gpt-5.6-luna','openai','main','completed',
+                        3000,500,NULL,200,40,10,150,0,0,0,0,NULL,NULL,NULL);
+                     INSERT INTO codex_tool_usage VALUES('/f','s-cx','exec','completed',3000,12);",
+                )
+                .unwrap();
+        }
+        let cx_only = open_query(&index, &zcode, SourceFilter::Codex).unwrap();
+        let cx_cnt: i64 = cx_only
+            .query_row("SELECT COUNT(*) FROM model_usage WHERE source = 'codex'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cx_cnt, 1);
+        let cx_prov: String = cx_only
+            .query_row("SELECT provider_id FROM model_usage", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cx_prov, "cx:openai");
+
+        let all_with_cx = open_query(&index, &zcode, SourceFilter::All).unwrap();
+        let all_sources: Vec<(String, i64)> = all_with_cx
+            .prepare("SELECT source, COUNT(*) FROM model_usage GROUP BY source ORDER BY source")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            all_sources,
+            vec![
+                ("codex".to_string(), 1),
+                ("dsh".to_string(), 1),
+                ("zcode".to_string(), 1),
+            ]
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

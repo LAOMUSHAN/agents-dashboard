@@ -2,7 +2,7 @@
    CDS 设计令牌（双层色彩解耦架构）
    1) 固定身份色层（--src-*）：各 Agent 数据源的恒定品牌色，切源永不串台；
    2) 动态全局主题层（--accent-*，并桥接至 --cds-clay / --brand）：随
-      html[data-source="all|claude|dsh|antigravity|zcode"] 平滑切换全站强调色。
+      html[data-source="all|claude|dsh|antigravity|zcode|codex"] 平滑切换全站强调色。
    主题约定：:root = 浅色，.dark = 深色（theme.ts 同步写 data-theme 与 .dark）。
    ========================================================================== */
 
@@ -95,6 +95,11 @@
   --src-zcode-text: #1f2024;
   --src-zcode-soft: rgba(44, 45, 49, 0.10);
   --src-zcode-border: rgba(44, 45, 49, 0.32);
+
+  --src-codex: #138a6d;
+  --src-codex-text: #0e6f57;
+  --src-codex-soft: rgba(19, 138, 109, 0.12);
+  --src-codex-border: rgba(19, 138, 109, 0.36);
 
   /* 旧名兼容别名（指向固定身份层） */
   --cds-dsh: var(--src-dsh);
@@ -267,6 +272,17 @@
   --accent-glow: rgba(36, 37, 41, 0.22);
 }
 
+:root[data-source="codex"] {
+  --accent-brand: #138a6d;
+  --accent-hover: #0e735a;
+  --accent-text: #0e6f57;
+  --accent-light: #edf9f5;
+  --accent-soft: rgba(19, 138, 109, 0.12);
+  --accent-border: rgba(19, 138, 109, 0.36);
+  --accent-contrast: #ffffff;
+  --accent-glow: rgba(19, 138, 109, 0.24);
+}
+
 /* ==========================================================================
    深色模式：CDS 等距灰阶，表面逐级 +2 HEX
    ========================================================================== */
@@ -299,6 +315,11 @@
   --src-zcode-text: #f2f1ec;
   --src-zcode-soft: rgba(236, 235, 230, 0.14);
   --src-zcode-border: rgba(236, 235, 230, 0.36);
+
+  --src-codex: #2ec29b;
+  --src-codex-text: #4ad6b0;
+  --src-codex-soft: rgba(46, 194, 155, 0.17);
+  --src-codex-border: rgba(46, 194, 155, 0.44);
 
   /* 深色默认「全部」= 柔和暖钛灰，与 zcode 高亮珍珠白清晰区分 */
   --accent-brand: #9e9b93;
@@ -402,6 +423,17 @@
   --accent-border: rgba(236, 235, 230, 0.36);
   --accent-contrast: #141413;
   --accent-glow: rgba(236, 235, 230, 0.28);
+}
+
+.dark[data-source="codex"] {
+  --accent-brand: #2ec29b;
+  --accent-hover: #42d4ad;
+  --accent-text: #4ad6b0;
+  --accent-light: rgba(46, 194, 155, 0.16);
+  --accent-soft: rgba(46, 194, 155, 0.17);
+  --accent-border: rgba(46, 194, 155, 0.44);
+  --accent-contrast: #0b1a16;
+  --accent-glow: rgba(46, 194, 155, 0.34);
 }
 
 /* 高分屏发丝细线补偿 */
