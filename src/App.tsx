@@ -12,10 +12,14 @@ import { Dropdown, type DropdownOption } from "./components/Dropdown";
 import { ErrorPanel } from "./components/ErrorPanel";
 import { InsightCard } from "./components/InsightCard";
 import { LatencyPanel } from "./components/LatencyPanel";
-import { ModelTrendChart } from "./components/ModelTrendChart";
+import { ModelTrendChart, type ModelGroupingMode } from "./components/ModelTrendChart";
 import { OverviewModulesPanel } from "./components/OverviewModulesPanel";
 import { PricingPanel } from "./components/PricingPanel";
-import { ProviderTable } from "./components/ProviderTable";
+import {
+  ProviderTable,
+  type BreakdownModelMode,
+  type BreakdownProviderMode,
+} from "./components/ProviderTable";
 import { ProviderTrendChart } from "./components/ProviderTrendChart";
 import { RequestLog } from "./components/RequestLog";
 import { Sidebar, type SidebarGroup } from "./components/Sidebar";
@@ -88,10 +92,17 @@ function getRefreshSec(): number {
 
 // 数据源范围：全部 / zcode / DSH / Claude / Antigravity；落盘 ui-prefs.json，localStorage 只作即时缓存
 const SOURCE_KEY = "sourceScope";
+const MODEL_TREND_GROUP_KEY = "modelTrendGrouping";
+const BREAKDOWN_MODEL_GROUP_KEY = "breakdownModelGrouping";
+const BREAKDOWN_PROVIDER_GROUP_KEY = "breakdownProviderGrouping";
 
 function getInitialSource(): SourceFilter {
   const v = localStorage.getItem(SOURCE_KEY);
   return isSourceFilter(v) ? v : "all";
+}
+
+function parseBinaryGrouping(v: unknown): "raw" | "grouped" | null {
+  return v === "raw" || v === "grouped" ? v : null;
 }
 
 // 内容分区:面板较多,按主题拆成标签页避免整页无限滚动。
@@ -152,6 +163,16 @@ export default function App() {
   const [navCollapsedPref, setNavCollapsedPref] = useState<boolean | undefined>(undefined);
   // 总览模块的顺序与显隐；旧版的「展开更多分析」折叠按钮由设置页取代
   const [overviewLayout, setOverviewLayout] = useState<OverviewLayout>(() => defaultOverviewLayout());
+  const [modelTrendGrouping, setModelTrendGroupingState] = useState<ModelGroupingMode>(
+    () => parseBinaryGrouping(localStorage.getItem(MODEL_TREND_GROUP_KEY)) ?? "grouped",
+  );
+  const [breakdownModelGrouping, setBreakdownModelGroupingState] = useState<BreakdownModelMode>(
+    () => parseBinaryGrouping(localStorage.getItem(BREAKDOWN_MODEL_GROUP_KEY)) ?? "grouped",
+  );
+  const [breakdownProviderGrouping, setBreakdownProviderGroupingState] =
+    useState<BreakdownProviderMode>(
+      () => parseBinaryGrouping(localStorage.getItem(BREAKDOWN_PROVIDER_GROUP_KEY)) ?? "grouped",
+    );
   const queryClient = useQueryClient();
   // 内容列滚动容器：切页复位与顶栏发丝线都读它，不再依赖 window.scrollTo
   const mainRef = useRef<HTMLElement>(null);
@@ -280,6 +301,24 @@ export default function App() {
     savePrefs({ overviewModules: next });
   };
 
+  const setModelTrendGrouping = (next: ModelGroupingMode) => {
+    localStorage.setItem(MODEL_TREND_GROUP_KEY, next);
+    setModelTrendGroupingState(next);
+    savePrefs({ modelTrendGrouping: next });
+  };
+
+  const setBreakdownModelGrouping = (next: BreakdownModelMode) => {
+    localStorage.setItem(BREAKDOWN_MODEL_GROUP_KEY, next);
+    setBreakdownModelGroupingState(next);
+    savePrefs({ breakdownModelGrouping: next });
+  };
+
+  const setBreakdownProviderGrouping = (next: BreakdownProviderMode) => {
+    localStorage.setItem(BREAKDOWN_PROVIDER_GROUP_KEY, next);
+    setBreakdownProviderGroupingState(next);
+    savePrefs({ breakdownProviderGrouping: next });
+  };
+
   // 全部界面偏好统一以 ui-prefs.json 为准（localStorage 只作首屏即时缓存），
   // 防止 WebView 存储被清理或 dev/release 换源后重启丢失主题、范围、侧栏与标签页
   useEffect(() => {
@@ -327,6 +366,21 @@ export default function App() {
           hydrateRange(prefs.rangePreset, custom);
         }
         setOverviewLayout(normalizeOverviewLayout(prefs.overviewModules));
+        const mtg = parseBinaryGrouping(prefs.modelTrendGrouping);
+        if (mtg) {
+          localStorage.setItem(MODEL_TREND_GROUP_KEY, mtg);
+          setModelTrendGroupingState(mtg);
+        }
+        const bmg = parseBinaryGrouping(prefs.breakdownModelGrouping);
+        if (bmg) {
+          localStorage.setItem(BREAKDOWN_MODEL_GROUP_KEY, bmg);
+          setBreakdownModelGroupingState(bmg);
+        }
+        const bpg = parseBinaryGrouping(prefs.breakdownProviderGrouping);
+        if (bpg) {
+          localStorage.setItem(BREAKDOWN_PROVIDER_GROUP_KEY, bpg);
+          setBreakdownProviderGroupingState(bpg);
+        }
       })
       .catch(() => undefined)
       .finally(() => setPrefsReady(true));
@@ -579,6 +633,8 @@ export default function App() {
                             models={models}
                             request={snapshot?.request ?? request}
                             dataUpdatedAt={dashboard.dataUpdatedAt}
+                            grouping={modelTrendGrouping}
+                            onGroupingChange={setModelTrendGrouping}
                           />
                         );
                         break;
@@ -651,6 +707,10 @@ export default function App() {
                   models={models}
                   projects={projects}
                   source={committedSource}
+                  modelGrouping={breakdownModelGrouping}
+                  onModelGroupingChange={setBreakdownModelGrouping}
+                  providerGrouping={breakdownProviderGrouping}
+                  onProviderGroupingChange={setBreakdownProviderGrouping}
                 />
               )}
 

@@ -148,6 +148,57 @@ function ign(x: number, y: number): number {
   return v - Math.floor(v);
 }
 
+/** Abramowitz & Stegun 7.1.26 误差函数近似（最大误差 < 1.5e-7），用于一维高斯段积分 */
+function erf(x: number): number {
+  const sign = x < 0 ? -1 : 1;
+  const ax = Math.abs(x);
+  const t = 1 / (1 + 0.3275911 * ax);
+  const y =
+    1 -
+    (((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) *
+      t) *
+      Math.exp(-(ax * ax));
+  return sign * y;
+}
+
+function formatStopPct(t: number): string {
+  const pct = Math.round(t * 1000) / 10;
+  return Number.isInteger(pct) ? `${pct}%` : `${pct.toFixed(1)}%`;
+}
+
+/**
+ * 彩度守护：OKLab 线性插值在互补色（如蓝/红）相遇时会相互抵消彩度导致发灰，
+ * 将混合彩度按 guardStrength 温和回拉向各来源的期望彩度均值。
+ */
+function applyChromaGuard(
+  L: number,
+  A: number,
+  B: number,
+  labs: ReadonlyArray<Lab>,
+  weights: ArrayLike<number>,
+  count: number,
+  guardStrength: number,
+): [number, number, number, number] {
+  let maxP = 0;
+  let expectedC = 0;
+  for (let k = 0; k < count; k++) {
+    const p = weights[k];
+    if (p > maxP) maxP = p;
+    expectedC += p * Math.hypot(labs[k][1], labs[k][2]);
+  }
+  const mixC = Math.hypot(A, B);
+  let nA = A;
+  let nB = B;
+  if (guardStrength > 0 && mixC > 0.008 && expectedC > mixC) {
+    const targetC = mixC + guardStrength * (expectedC - mixC);
+    const gain = Math.min(1.85, targetC / mixC);
+    nA *= gain;
+    nB *= gain;
+  }
+  const entropy = Math.max(0, 1 - maxP);
+  return [L, nA, nB, entropy];
+}
+
 function hashStr(str: string): number {
   let h = 2166136261;
   for (let i = 0; i < str.length; i++) {
@@ -456,10 +507,11 @@ export function paintFrostedGlassBar(
   const sum = active.reduce((a, b) => a + b.share, 0);
   const segs: Array<{ id: string; frac: number; v0: number; v1: number; lab: Lab }> = [];
   let cursor = 1.0;
-  for (const s of active) {
+  for (let i = 0; i < active.length; i++) {
+    const s = active[i];
     const frac = s.share / sum;
     const v1 = cursor;
-    const v0 = Math.max(0, cursor - frac);
+    const v0 = i === active.length - 1 ? 0 : Math.max(0, cursor - frac);
     segs.push({
       id: s.id,
       frac,
@@ -475,7 +527,7 @@ export function paintFrostedGlassBar(
     opts.highlightSeriesId && !segs.some((s) => s.id === opts.highlightSeriesId),
   );
 
-  // 1) 离屏 OKLab 像素级 IGN 磨砂微粒柔焦基底
+  // 1) 离屏 OKLab 像素级 IGN 磨砂微粒柔焦基底（2 源用宽松高斯卷积，3+ 源用 2D 错位极光色团 + 彩度守护）
   const pw = Math.max(3, Math.min(96, Math.round(bw)));
   const ph = Math.max(6, Math.min(360, Math.round(bh)));
   const scratch = getScratch(pw, ph);
@@ -491,10 +543,29 @@ export function paintFrostedGlassBar(
   const xBase = Math.round(x);
   const yBase = Math.round(by);
   const segCount = segs.length;
+  const segLabs = segs.map((s) => s.lab);
+  // bounds 按从底到顶单调递减 [1, ..., 0]，使每段积分 w_k = cdf[k] - cdf[k + 1] 望远镜求和精确闭合
+  const bounds = segCount > 1 ? new Float64Array(segCount + 1) : null;
+  const cdfs = segCount > 1 ? new Float64Array(segCount + 1) : null;
   const ws = segCount > 1 ? new Float64Array(segCount) : null;
-  const sigma = 0.125;
-  const invSigma2 = 1 / (sigma * sigma);
-  const invSigmaDiff2 = 1 / (sigma * 0.92 * (sigma * 0.92));
+  const meshU = segCount >= 3 ? new Float64Array(segCount) : null;
+  const meshVMid = segCount >= 3 ? new Float64Array(segCount) : null;
+  const meshSqrtFrac = segCount >= 3 ? new Float64Array(segCount) : null;
+  if (bounds) {
+    bounds[0] = 1;
+    for (let k = 0; k < segCount; k++) bounds[k + 1] = segs[k].v0;
+    bounds[segCount] = 0;
+  }
+  if (meshU && meshVMid && meshSqrtFrac) {
+    for (let k = 0; k < segCount; k++) {
+      meshU[k] = k % 3 === 0 ? 0.24 : k % 3 === 1 ? 0.8 : 0.42;
+      meshVMid[k] = (segs[k].v0 + segs[k].v1) * 0.5;
+      meshSqrtFrac[k] = Math.sqrt(segs[k].frac);
+    }
+  }
+  const sigma = 0.11;
+  const invRt2Sigma = 1 / (Math.SQRT2 * sigma);
+  const invRt2SigmaDiff = 1 / (Math.SQRT2 * sigma * 0.92);
 
   for (let py = 0; py < ph; py++) {
     const v = (py + 0.5) / ph;
@@ -514,52 +585,77 @@ export function paintFrostedGlassBar(
         L = lab[0];
         A = lab[1];
         B = lab[2];
-      } else if (ws) {
-        const vBase = v + gentleArc;
+      } else if (segCount >= 3 && ws && meshU && meshVMid && meshSqrtFrac) {
+        // 3+ 源：2D 错位极光色团，水平错开各源重心避免中间源被两侧压平
+        const vBaseRaw = v + gentleArc * 0.65;
+        const vBase = vBaseRaw < 0 ? 0 : vBaseRaw > 1 ? 1 : vBaseRaw;
+        const vDiffRaw = vBase + noise * 0.085;
+        const vDiff = vDiffRaw < 0 ? 0 : vDiffRaw > 1 ? 1 : vDiffRaw;
         let wSum = 0;
-        let maxP = 0;
         for (let k = 0; k < segCount; k++) {
           const seg = segs[k];
-          const dv = vBase < seg.v0 ? seg.v0 - vBase : vBase > seg.v1 ? vBase - seg.v1 : 0;
-          const wk = Math.exp(-(dv * dv) * invSigma2) + 1e-6;
+          const vInt = Math.max(
+            0,
+            erf((seg.v1 - vDiff) * invRt2Sigma) - erf((seg.v0 - vDiff) * invRt2Sigma),
+          );
+          const duC = u - meshU[k];
+          const horizBias = 0.55 + 0.85 * Math.exp(-(duC * duC) / 0.28);
+          const dvC = (vDiff - meshVMid[k]) / Math.max(0.14, seg.frac * 0.72);
+          const blob =
+            meshSqrtFrac[k] * 0.32 * Math.exp(-0.5 * (dvC * dvC + (duC * duC) / 0.34));
+          const wk = vInt * horizBias + blob + 1e-6;
           ws[k] = wk;
           wSum += wk;
         }
         for (let k = 0; k < segCount; k++) {
           const p = ws[k] / wSum;
-          if (p > maxP) maxP = p;
-        }
-        const roughEnt = Math.max(0, 1 - maxP);
-
-        const vDiffused = vBase + noise * (0.022 + roughEnt * 0.145);
-        wSum = 0;
-        maxP = 0;
-        for (let k = 0; k < segCount; k++) {
-          const seg = segs[k];
-          const dv = vDiffused < seg.v0 ? seg.v0 - vDiffused : vDiffused > seg.v1 ? vDiffused - seg.v1 : 0;
-          const wk = Math.exp(-(dv * dv) * invSigmaDiff2) + 1e-6;
-          ws[k] = wk;
-          wSum += wk;
-        }
-        for (let k = 0; k < segCount; k++) {
-          const p = ws[k] / wSum;
-          if (p > maxP) maxP = p;
-          const lab = segs[k].lab;
+          ws[k] = p;
+          const lab = segLabs[k];
           L += p * lab[0];
           A += p * lab[1];
           B += p * lab[2];
         }
-        entropy = Math.max(0, 1 - maxP);
+        [L, A, B, entropy] = applyChromaGuard(L, A, B, segLabs, ws, segCount, 0.55);
+      } else if (bounds && cdfs && ws) {
+        // 2 源：大半径柔焦一维高斯卷积 + IGN 磨砂微粒扩散
+        const vBase = v + gentleArc;
+        const vClamped = vBase < 0 ? 0 : vBase > 1 ? 1 : vBase;
+        for (let b = 0; b <= segCount; b++) {
+          cdfs[b] = erf((bounds[b] - vClamped) * invRt2Sigma);
+        }
+        const wSum1 = Math.max(1e-9, cdfs[0] - cdfs[segCount]);
+        let maxP = 0;
+        for (let k = 0; k < segCount; k++) {
+          const p = (cdfs[k] - cdfs[k + 1]) / wSum1;
+          if (p > maxP) maxP = p;
+        }
+        const roughEnt = Math.max(0, 1 - maxP);
+
+        const vDiffRaw = vBase + noise * (0.015 + roughEnt * 0.12);
+        const vDiff = vDiffRaw < 0 ? 0 : vDiffRaw > 1 ? 1 : vDiffRaw;
+        for (let b = 0; b <= segCount; b++) {
+          cdfs[b] = erf((bounds[b] - vDiff) * invRt2SigmaDiff);
+        }
+        const wSum2 = Math.max(1e-9, cdfs[0] - cdfs[segCount]);
+        for (let k = 0; k < segCount; k++) {
+          const p = Math.max(0, (cdfs[k] - cdfs[k + 1]) / wSum2);
+          ws[k] = p;
+          const lab = segLabs[k];
+          L += p * lab[0];
+          A += p * lab[1];
+          B += p * lab[2];
+        }
+        [L, A, B, entropy] = applyChromaGuard(L, A, B, segLabs, ws, segCount, 0.42);
       }
 
       const du = (u - 0.36) / 0.36;
       const cylLight = Math.exp(-(du * du)) * 0.058;
       const edgeRoll = Math.pow(Math.abs(u - 0.5) * 2, 2.4) * (dark ? 0.062 : 0.038);
-      const seamLift = entropy * (dark ? 0.042 : 0.036);
+      const seamLift = entropy * (dark ? 0.018 : 0.014);
       const frostGrain = noise * 0.02;
 
       L = Math.max(0.08, Math.min(0.95, L + vertGrad + cylLight - edgeRoll + seamLift + frostGrain));
-      const cMul = satFactor * (1 + entropy * 0.16);
+      const cMul = satFactor * (1 + entropy * 0.14);
       A *= cMul;
       B *= cMul;
 
@@ -736,8 +832,95 @@ function paintFrostedStackedBar(
 }
 
 // =========================================================================
-// 6. 轻量 OKLab CSS 渐变（高密度 15×18px 热力矩阵格 & 6px 分布条专用）
+// 6. 轻量 OKLab CSS 极光融合（2D 错角光晕用于热力格 & 合计柱，一维柔焦用于横向分布条）
 // =========================================================================
+
+/** 3+ 来源 2D 极光错角锚点（左下 / 右下 / 左上 / 右上 / 中下 / 中上），避免任何来源被夹心压平 */
+const AURORA_ANCHORS: ReadonlyArray<readonly [number, number]> = [
+  [14, 92],
+  [88, 86],
+  [14, 14],
+  [88, 14],
+  [50, 92],
+  [50, 14],
+];
+
+function buildLinearErfCss(
+  effective: Array<{ share: number; lab: Lab }>,
+  opts: {
+    direction: string;
+    alpha: number;
+    dark: boolean;
+    sigma: number;
+    chromaGuard: number;
+    seamLift: number;
+  },
+): string {
+  const segs: Array<{ v0: number; v1: number; lab: Lab }> = [];
+  const bounds: number[] = [0];
+  let cursor = 0;
+  for (let i = 0; i < effective.length; i++) {
+    const v0 = cursor;
+    const v1 = i === effective.length - 1 ? 1 : Math.min(1, cursor + effective[i].share);
+    segs.push({ v0, v1, lab: effective[i].lab });
+    bounds.push(v1);
+    cursor = v1;
+  }
+
+  const { sigma, alpha, dark, chromaGuard, seamLift } = opts;
+  const invRt2Sigma = 1 / (Math.SQRT2 * sigma);
+  const rawTs: number[] = [0, 1];
+  for (const seg of segs) {
+    rawTs.push((seg.v0 + seg.v1) * 0.5);
+  }
+  for (let bi = 1; bi < bounds.length - 1; bi++) {
+    const b = bounds[bi];
+    rawTs.push(
+      Math.max(0, b - 1.5 * sigma),
+      Math.max(0, b - 0.7 * sigma),
+      b,
+      Math.min(1, b + 0.7 * sigma),
+      Math.min(1, b + 1.5 * sigma),
+    );
+  }
+  rawTs.sort((a, b) => a - b);
+  const ts: number[] = [];
+  for (const t of rawTs) {
+    if (ts.length === 0 || t - ts[ts.length - 1] > 0.012) {
+      ts.push(t);
+    }
+  }
+  if (ts[ts.length - 1] < 1) ts[ts.length - 1] = 1;
+
+  const labs = segs.map((s) => s.lab);
+  const cdfs = new Float64Array(bounds.length);
+  const ws = new Float64Array(segs.length);
+  const stops: string[] = [];
+  const alphaStr = alpha >= 0.999 ? null : alpha.toFixed(3);
+  for (const t of ts) {
+    for (let bi = 0; bi < bounds.length; bi++) {
+      cdfs[bi] = erf((bounds[bi] - t) * invRt2Sigma);
+    }
+    const wSum = Math.max(1e-9, cdfs[bounds.length - 1] - cdfs[0]);
+    let L = 0;
+    let A = 0;
+    let B = 0;
+    for (let k = 0; k < segs.length; k++) {
+      const p = Math.max(0, (cdfs[k + 1] - cdfs[k]) / wSum);
+      ws[k] = p;
+      L += p * labs[k][0];
+      A += p * labs[k][1];
+      B += p * labs[k][2];
+    }
+    const [gL, gA, gB, entropy] = applyChromaGuard(L, A, B, labs, ws, segs.length, chromaGuard);
+    const nL = Math.min(0.95, gL + entropy * (dark ? seamLift : seamLift * 0.65));
+    const cMul = 1 + entropy * 0.1;
+    const [r, g, b] = oklabToRgb255(nL, gA * cMul, gB * cMul);
+    const color = alphaStr ? `rgba(${r},${g},${b},${alphaStr})` : `rgb(${r},${g},${b})`;
+    stops.push(`${color} ${formatStopPct(t)}`);
+  }
+  return `linear-gradient(${opts.direction}, ${stops.join(", ")})`;
+}
 
 export function buildOklabCssGradient(
   bySource: Record<string, number> | undefined,
@@ -754,53 +937,69 @@ export function buildOklabCssGradient(
   const alpha = Math.max(0.05, Math.min(1, opts?.alpha ?? 1));
   const dark = theme === "dark";
 
-  if (shares.length === 1) {
-    const lab = hexToOklab(shares[0].hex);
-    const [r, g, b] = oklabToRgb255(lab[0], lab[1], lab[2]);
-    return `rgba(${r},${g},${b},${alpha.toFixed(3)})`;
+  const active = shares.filter((s) => s.share > 0.001);
+  const chosen = active.length > 0 ? active : shares;
+  const sum = chosen.reduce((acc, s) => acc + s.share, 0);
+  const effective = chosen.map((s) => ({
+    id: s.id,
+    share: s.share / sum,
+    lab: hexToOklab(s.hex),
+  }));
+
+  if (effective.length === 1) {
+    const [r, g, b] = oklabToRgb255(effective[0].lab[0], effective[0].lab[1], effective[0].lab[2]);
+    return alpha >= 0.999 ? `rgb(${r},${g},${b})` : `rgba(${r},${g},${b},${alpha.toFixed(3)})`;
   }
 
-  const segs: Array<{ v0: number; v1: number; lab: Lab }> = [];
-  let cursor = 0;
-  for (const s of shares) {
-    const v0 = cursor;
-    const v1 = Math.min(1, cursor + s.share);
-    segs.push({ v0, v1, lab: hexToOklab(s.hex) });
-    cursor = v1;
-  }
-
-  const sigma = 0.14;
-  const invSigma2 = 1 / (sigma * sigma);
-  const stops: string[] = [];
-  const SAMPLES = 6;
-  for (let i = 0; i <= SAMPLES; i++) {
-    const t = i / SAMPLES;
-    let wSum = 0;
-    let maxP = 0;
-    const ws = segs.map((seg) => {
-      const dv = t < seg.v0 ? seg.v0 - t : t > seg.v1 ? t - seg.v1 : 0;
-      const w = Math.exp(-(dv * dv) * invSigma2) + 1e-6;
-      wSum += w;
-      return w;
+  // 横向分布条（6px 细条）：走大半径一维柔焦 + 彩度守护
+  if (opts?.direction === "to right") {
+    return buildLinearErfCss(effective, {
+      direction: "to right",
+      alpha,
+      dark,
+      sigma: 0.095,
+      chromaGuard: 0.65,
+      seamLift: 0.012,
     });
-    let L = 0;
-    let A = 0;
-    let B = 0;
-    for (let k = 0; k < segs.length; k++) {
-      const p = ws[k] / wSum;
-      if (p > maxP) maxP = p;
-      L += p * segs[k].lab[0];
-      A += p * segs[k].lab[1];
-      B += p * segs[k].lab[2];
-    }
-    const entropy = Math.max(0, 1 - maxP);
-    L = Math.min(0.95, L + entropy * (dark ? 0.036 : 0.02));
-    const cMul = 1 + entropy * 0.12;
-    const [r, g, b] = oklabToRgb255(L, A * cMul, B * cMul);
-    stops.push(`rgba(${r},${g},${b},${alpha.toFixed(3)}) ${Math.round(t * 100)}%`);
   }
-  const dir = opts?.direction ?? "to top";
-  return `linear-gradient(${dir}, ${stops.join(", ")})`;
+
+  // 2 源小格：自下而上大半径柔焦，与合计小柱/Canvas 融合柱保持方向统一且整行扫视更稳
+  if (effective.length === 2) {
+    return buildLinearErfCss(effective, {
+      direction: "to top",
+      alpha,
+      dark,
+      sigma: 0.125,
+      chromaGuard: 0.42,
+      seamLift: 0.016,
+    });
+  }
+
+  // 3+ 源小格：2D 极光错角晕染（主色铺底，其余来源按 SOURCE_ORDER 锚定对角做平滑高斯光晕）
+  // 提示：调用方应传 alpha=1 并在填充层外用 CSS opacity 控制档位明暗，避免多层径向叠加抬高不透明度
+  const sortedByShare = [...effective].sort((a, b) => b.share - a.share);
+  const base = sortedByShare[0];
+  const [br, bg, bb] = oklabToRgb255(base.lab[0], base.lab[1], base.lab[2]);
+  const orderIndex = (id: string) => {
+    const idx = SOURCE_ORDER.indexOf(id as SourceId);
+    return idx >= 0 ? idx : SOURCE_ORDER.length;
+  };
+  const minors = sortedByShare.slice(1).sort((a, b) => orderIndex(a.id) - orderIndex(b.id));
+  const layers: string[] = [];
+  for (let i = 0; i < minors.length && i < AURORA_ANCHORS.length; i++) {
+    const m = minors[i];
+    const [ax, ay] = AURORA_ANCHORS[i];
+    const [r, g, b] = oklabToRgb255(m.lab[0], m.lab[1], m.lab[2]);
+    const scale = Math.max(0.48, Math.min(1.16, 0.32 + Math.sqrt(m.share) * 1.18));
+    const rx = Math.round(90 * scale);
+    const ry = Math.round(86 * scale);
+    const peakA = Math.min(0.96, 0.52 + Math.sqrt(m.share) * 0.82) * alpha;
+    layers.push(
+      `radial-gradient(ellipse ${rx}% ${ry}% at ${ax}% ${ay}%, rgba(${r},${g},${b},${peakA.toFixed(3)}) 0%, rgba(${r},${g},${b},${(peakA * 0.82).toFixed(3)}) 26%, rgba(${r},${g},${b},${(peakA * 0.42).toFixed(3)}) 52%, rgba(${r},${g},${b},${(peakA * 0.12).toFixed(3)}) 76%, rgba(${r},${g},${b},0) 96%)`,
+    );
+  }
+  layers.push(alpha >= 0.999 ? `rgb(${br},${bg},${bb})` : `rgba(${br},${bg},${bb},${alpha.toFixed(3)})`);
+  return layers.join(", ");
 }
 
 // =========================================================================

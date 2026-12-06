@@ -1099,7 +1099,9 @@ pub fn get_model_stats(conn: &Connection, range: &Range, pricing_path: &std::pat
                     SUM(mu.cache_creation_input_tokens) AS cacheCreateTokens,
                     {SPEED_SUMS},
                     {DECODE_SUMS},
-                    AVG(mu.time_to_first_token_ms) AS avgTtftMs
+                    AVG(mu.time_to_first_token_ms) AS avgTtftMs,
+                    COALESCE(SUM(mu.time_to_first_token_ms), 0) AS ttftSumMs,
+                    COUNT(mu.time_to_first_token_ms) AS ttftCount
              {FROM_CLAUSE} {where_sql}
              GROUP BY mu.source, mu.model_id
              ORDER BY requests DESC"
@@ -1109,6 +1111,8 @@ pub fn get_model_stats(conn: &Connection, range: &Range, pricing_path: &std::pat
             let output_tokens = r.get::<_, Option<i64>>(5)?.unwrap_or(0);
             let speed_duration_ms = r.get::<_, Option<i64>>(8)?.unwrap_or(0);
             let speed_output_tokens = r.get::<_, Option<i64>>(9)?.unwrap_or(0);
+            let decode_duration_ms = r.get::<_, i64>(10)?;
+            let decode_output_tokens = r.get::<_, i64>(11)?;
             Ok(ModelStat {
                 source: r.get(0)?,
                 model_id: r.get(1)?,
@@ -1120,14 +1124,20 @@ pub fn get_model_stats(conn: &Connection, range: &Range, pricing_path: &std::pat
                 cache_create_tokens: r.get::<_, Option<i64>>(7)?.unwrap_or(0),
                 tokens_per_sec: weighted_tokens_per_sec(speed_output_tokens, Some(speed_duration_ms)),
                 decode_tokens_per_sec: weighted_tokens_per_sec(
-                    r.get::<_, i64>(11)?,
-                    Some(r.get::<_, i64>(10)?),
+                    decode_output_tokens,
+                    Some(decode_duration_ms),
                 ),
                 avg_ttft_ms: r.get::<_, Option<f64>>(12)?.map(|v| v.round() as i64),
                 cost: 0.0,
                 currency: None,
                 priced: false,
                 errors: 0,
+                speed_output_tokens,
+                speed_duration_ms,
+                decode_output_tokens,
+                decode_duration_ms,
+                ttft_sum_ms: r.get::<_, i64>(13)?,
+                ttft_count: r.get::<_, i64>(14)?,
             })
         },
     )?;
@@ -1375,11 +1385,37 @@ pub fn get_project_stats(conn: &Connection, range: &Range, pricing_path: &std::p
         }
     }
 
+    let model_rows = query_rows(
+        conn,
+        &format!(
+            "SELECT {PROJECT_DIR} AS directory,
+                    mu.model_id AS modelId,
+                    SUM(COALESCE(mu.input_tokens, 0) + COALESCE(mu.output_tokens, 0)) AS tokens
+             {FROM_CLAUSE} {where_sql}
+             GROUP BY {PROJECT_DIR}, mu.model_id"
+        ),
+        &params,
+        |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<i64>>(2)?.unwrap_or(0),
+            ))
+        },
+    )?;
+    let mut model_by_dir: HashMap<String, BTreeMap<String, i64>> = HashMap::new();
+    for (dir, model_id, tokens) in model_rows {
+        if tokens > 0 {
+            *model_by_dir.entry(dir).or_default().entry(model_id).or_insert(0) += tokens;
+        }
+    }
+
     Ok(rows
         .into_iter()
         .map(|(directory, requests, sessions, input_tokens, output_tokens, cache_read_tokens, cache_create_tokens, total_tokens, speed_duration_ms, speed_output_tokens, decode_duration_ms, decode_output_tokens, avg_ttft_ms)| {
             let (cost_usd, cost_cny) = agg.split(&directory, rate);
             let by_source = source_by_dir.remove(&directory).unwrap_or_default();
+            let by_model = model_by_dir.remove(&directory).unwrap_or_default();
             let mut s = ProjectStat {
                 name: base_name(&directory),
                 cost: cost_usd + cost_cny / rate,
@@ -1398,6 +1434,7 @@ pub fn get_project_stats(conn: &Connection, range: &Range, pricing_path: &std::p
                 avg_ttft_ms,
                 errors: 0,
                 by_source,
+                by_model,
             };
             s.tokens_per_sec = weighted_tokens_per_sec(speed_output_tokens, Some(speed_duration_ms));
             s.decode_tokens_per_sec = weighted_tokens_per_sec(decode_output_tokens, Some(decode_duration_ms));
@@ -1425,6 +1462,8 @@ pub fn get_provider_stats(
         speed_duration_ms: i64,
         speed_output_tokens: i64,
         avg_ttft_ms: Option<i64>,
+        ttft_sum_ms: i64,
+        ttft_count: i64,
     }
     let rows = query_rows(
         conn,
@@ -1439,7 +1478,9 @@ pub fn get_provider_stats(
                     SUM(mu.cache_creation_input_tokens) AS cacheCreateTokens,
                     {SPEED_SUMS},
                     {DECODE_SUMS},
-                    AVG(mu.time_to_first_token_ms) AS avgTtftMs
+                    AVG(mu.time_to_first_token_ms) AS avgTtftMs,
+                    COALESCE(SUM(mu.time_to_first_token_ms), 0) AS ttftSumMs,
+                    COUNT(mu.time_to_first_token_ms) AS ttftCount
              {FROM_CLAUSE} {where_sql}
              GROUP BY mu.source, mu.provider_id"
         ),
@@ -1458,14 +1499,17 @@ pub fn get_provider_stats(
                     speed_duration_ms: r.get::<_, Option<i64>>(8)?.unwrap_or(0),
                     speed_output_tokens: r.get::<_, Option<i64>>(9)?.unwrap_or(0),
                     avg_ttft_ms: r.get::<_, Option<f64>>(12)?.map(|v| v.round() as i64),
+                    ttft_sum_ms: r.get::<_, i64>(13)?,
+                    ttft_count: r.get::<_, i64>(14)?,
                 },
                 (r.get::<_, i64>(10)?, r.get::<_, i64>(11)?),
             ))
         },
     )?;
 
-    // 供应商 × 模型分组:费用折算和展开行的模型明细都用它
+    // 来源 × 供应商 × 模型分组:费用折算和展开行的模型明细都用它（避免不同源同名 provider_id 串行）
     struct PerModel {
+        source: String,
         provider_id: String,
         model_id: String,
         requests: i64,
@@ -1479,11 +1523,14 @@ pub fn get_provider_stats(
         decode_duration_ms: i64,
         decode_output_tokens: i64,
         avg_ttft_ms: Option<i64>,
+        ttft_sum_ms: i64,
+        ttft_count: i64,
     }
     let per_model = query_rows(
         conn,
         &format!(
-            "SELECT mu.provider_id AS providerId,
+            "SELECT mu.source AS source,
+                    mu.provider_id AS providerId,
                     mu.model_id AS modelId,
                     COALESCE(SUM(mu.call_count), 0) AS requests,
                     COUNT(DISTINCT {SESSION_KEY}) AS sessions,
@@ -1493,31 +1540,36 @@ pub fn get_provider_stats(
                     SUM(mu.cache_creation_input_tokens) AS cacheCreateTokens,
                     {SPEED_SUMS},
                     {DECODE_SUMS},
-                    AVG(mu.time_to_first_token_ms) AS avgTtftMs
+                    AVG(mu.time_to_first_token_ms) AS avgTtftMs,
+                    COALESCE(SUM(mu.time_to_first_token_ms), 0) AS ttftSumMs,
+                    COUNT(mu.time_to_first_token_ms) AS ttftCount
              {FROM_CLAUSE} {where_sql}
-             GROUP BY mu.provider_id, mu.model_id"
+             GROUP BY mu.source, mu.provider_id, mu.model_id"
         ),
         &params,
         |r| {
             Ok(PerModel {
-                provider_id: r.get(0)?,
-                model_id: r.get(1)?,
-                requests: r.get(2)?,
-                sessions: r.get(3)?,
-                input_tokens: r.get::<_, Option<i64>>(4)?.unwrap_or(0),
-                output_tokens: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
-                cache_read_tokens: r.get::<_, Option<i64>>(6)?.unwrap_or(0),
-                cache_create_tokens: r.get::<_, Option<i64>>(7)?.unwrap_or(0),
-                speed_duration_ms: r.get::<_, Option<i64>>(8)?.unwrap_or(0),
-                speed_output_tokens: r.get::<_, Option<i64>>(9)?.unwrap_or(0),
-                decode_duration_ms: r.get::<_, i64>(10)?,
-                decode_output_tokens: r.get::<_, i64>(11)?,
-                avg_ttft_ms: r.get::<_, Option<f64>>(12)?.map(|v| v.round() as i64),
+                source: r.get(0)?,
+                provider_id: r.get(1)?,
+                model_id: r.get(2)?,
+                requests: r.get(3)?,
+                sessions: r.get(4)?,
+                input_tokens: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
+                output_tokens: r.get::<_, Option<i64>>(6)?.unwrap_or(0),
+                cache_read_tokens: r.get::<_, Option<i64>>(7)?.unwrap_or(0),
+                cache_create_tokens: r.get::<_, Option<i64>>(8)?.unwrap_or(0),
+                speed_duration_ms: r.get::<_, Option<i64>>(9)?.unwrap_or(0),
+                speed_output_tokens: r.get::<_, Option<i64>>(10)?.unwrap_or(0),
+                decode_duration_ms: r.get::<_, i64>(11)?,
+                decode_output_tokens: r.get::<_, i64>(12)?,
+                avg_ttft_ms: r.get::<_, Option<f64>>(13)?.map(|v| v.round() as i64),
+                ttft_sum_ms: r.get::<_, i64>(14)?,
+                ttft_count: r.get::<_, i64>(15)?,
             })
         },
     )?;
 
-    // 错误数不过滤状态单独统计(与错误分析面板口径一致)：同时按供应商与「供应商 × 模型」统计
+    // 错误数不过滤状态单独统计(与错误分析面板口径一致)：同时按「来源 × 供应商」与「来源 × 供应商 × 模型」统计
     let (conds, err_params) = range_conds("mu.started_at", range);
     let err_where = if conds.is_empty() {
         String::new()
@@ -1527,36 +1579,43 @@ pub fn get_provider_stats(
     let pm_err_rows = query_rows(
         conn,
         &format!(
-            "SELECT mu.provider_id || char(31) || mu.model_id AS k,
+            "SELECT mu.source || char(31) || mu.provider_id || char(31) || mu.model_id AS k,
                     SUM(mu.status = 'error') AS errors
              FROM model_usage mu {err_where}
-             GROUP BY mu.provider_id, mu.model_id"
+             GROUP BY mu.source, mu.provider_id, mu.model_id"
         ),
         &err_params,
         |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0))),
     )?;
     let errors_by_pm: HashMap<String, i64> = pm_err_rows.into_iter().collect();
 
-    // 逐请求计价后按「供应商 × 模型」聚合(供应商总额 = 其下模型之和);
+    // 逐请求计价后按「来源 × 供应商 × 模型」聚合(供应商总额 = 其下模型之和);
     // 同时留一份按供应商的人民币金额,供应商可能同时挂两种币种定价的模型
     let cfg = pricing::load(pricing_path);
-    let agg = cost_rows(conn, range, &cfg, "mu.provider_id || char(31) || mu.model_id", false)?;
+    let agg = cost_rows(
+        conn,
+        range,
+        &cfg,
+        "mu.source || char(31) || mu.provider_id || char(31) || mu.model_id",
+        false,
+    )?;
     let cost_by_pm = &agg.cost;
     let rate = cfg.usd_cny_rate;
-    let mut cost_by_provider: HashMap<String, f64> = HashMap::new();
+    let mut cost_by_provider: HashMap<(String, String), f64> = HashMap::new();
     // 供应商侧的人民币金额(美元口径):一个供应商可能同时挂两种币种定价的模型
-    let mut cost_cny_by_provider: HashMap<String, f64> = HashMap::new();
-    let mut models_by_provider: HashMap<String, Vec<ProviderModelStat>> = HashMap::new();
+    let mut cost_cny_by_provider: HashMap<(String, String), f64> = HashMap::new();
+    let mut models_by_provider: HashMap<(String, String), Vec<ProviderModelStat>> = HashMap::new();
     for r in &per_model {
-        let pm_key = format!("{}{}{}", r.provider_id, KEY_SEP, r.model_id);
+        let pm_key = format!("{}{}{}{}{}", r.source, KEY_SEP, r.provider_id, KEY_SEP, r.model_id);
+        let sp_key = (r.source.clone(), r.provider_id.clone());
         let cost = *cost_by_pm.get(&pm_key).unwrap_or(&0.0);
         // 币种由模型的价格条目决定:供应商 × 模型 这一格必然单币种,供应商整体可能混用
         let currency = cfg.models.get(&r.model_id).and_then(|e| e.currency.clone());
-        *cost_by_provider.entry(r.provider_id.clone()).or_insert(0.0) += cost;
+        *cost_by_provider.entry(sp_key.clone()).or_insert(0.0) += cost;
         if pricing::is_cny_currency(currency.as_deref()) {
-            *cost_cny_by_provider.entry(r.provider_id.clone()).or_insert(0.0) += cost;
+            *cost_cny_by_provider.entry(sp_key.clone()).or_insert(0.0) += cost;
         }
-        models_by_provider.entry(r.provider_id.clone()).or_default().push(ProviderModelStat {
+        models_by_provider.entry(sp_key).or_default().push(ProviderModelStat {
             model_id: r.model_id.clone(),
             requests: r.requests,
             sessions: r.sessions,
@@ -1575,19 +1634,25 @@ pub fn get_provider_stats(
             currency,
             priced: !agg.unpriced.contains(&r.model_id),
             errors: errors_by_pm.get(&pm_key).copied().unwrap_or(0),
+            speed_output_tokens: r.speed_output_tokens,
+            speed_duration_ms: r.speed_duration_ms,
+            decode_output_tokens: r.decode_output_tokens,
+            decode_duration_ms: r.decode_duration_ms,
+            ttft_sum_ms: r.ttft_sum_ms,
+            ttft_count: r.ttft_count,
         });
     }
     for models in models_by_provider.values_mut() {
-        models.sort_by(|a, b| b.total_tokens.cmp(&a.total_tokens));
+        models.sort_by(|a, b| b.total_tokens.cmp(&a.total_tokens).then_with(|| a.model_id.cmp(&b.model_id)));
     }
 
     let err_rows = query_rows(
         conn,
         &format!(
-            "SELECT mu.provider_id AS providerId,
+            "SELECT mu.source || char(31) || mu.provider_id AS k,
                     SUM(mu.status = 'error') AS errors
              FROM model_usage mu {err_where}
-             GROUP BY mu.provider_id"
+             GROUP BY mu.source, mu.provider_id"
         ),
         &err_params,
         |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0))),
@@ -1598,8 +1663,10 @@ pub fn get_provider_stats(
         .into_iter()
         .map(|(source, provider_id, a, (decode_duration_ms, decode_output_tokens))| {
             let total_tokens = a.input_tokens + a.output_tokens;
-            let cost_cny_usd = cost_cny_by_provider.get(&provider_id).copied().unwrap_or(0.0);
-            let cost = cost_by_provider.get(&provider_id).copied().unwrap_or(0.0);
+            let sp_key = (source.clone(), provider_id.clone());
+            let err_key = format!("{}{}{}", source, KEY_SEP, provider_id);
+            let cost_cny_usd = cost_cny_by_provider.get(&sp_key).copied().unwrap_or(0.0);
+            let cost = cost_by_provider.get(&sp_key).copied().unwrap_or(0.0);
             ProviderStat {
                 source,
                 name: names.get(&provider_id).cloned().unwrap_or_else(|| provider_id.clone()),
@@ -1610,8 +1677,8 @@ pub fn get_provider_stats(
                 cost,
                 cost_usd: cost - cost_cny_usd,
                 cost_cny: cost_cny_usd * rate,
-                errors: errors_by_provider.get(&provider_id).copied().unwrap_or(0),
-                models: models_by_provider.get(&provider_id).cloned().unwrap_or_default(),
+                errors: errors_by_provider.get(&err_key).copied().unwrap_or(0),
+                models: models_by_provider.remove(&sp_key).unwrap_or_default(),
                 provider_id,
                 requests: a.requests,
                 sessions: a.sessions,
@@ -1619,10 +1686,21 @@ pub fn get_provider_stats(
                 output_tokens: a.output_tokens,
                 cache_read_tokens: a.cache_read_tokens,
                 cache_create_tokens: a.cache_create_tokens,
+                speed_output_tokens: a.speed_output_tokens,
+                speed_duration_ms: a.speed_duration_ms,
+                decode_output_tokens,
+                decode_duration_ms,
+                ttft_sum_ms: a.ttft_sum_ms,
+                ttft_count: a.ttft_count,
             }
         })
         .collect();
-    result.sort_by(|a, b| b.total_tokens.cmp(&a.total_tokens));
+    result.sort_by(|a, b| {
+        b.total_tokens
+            .cmp(&a.total_tokens)
+            .then_with(|| a.source.cmp(&b.source))
+            .then_with(|| a.provider_id.cmp(&b.provider_id))
+    });
     Ok(result)
 }
 

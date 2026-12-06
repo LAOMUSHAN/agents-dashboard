@@ -130,17 +130,19 @@ export function StackBar({
   className,
   max,
   knee,
+  showTitle = true,
 }: {
   segments: { value: number; color: string }[];
   className?: string;
   max?: number;
   knee?: number;
+  showTitle?: boolean;
 }) {
   const total = segments.reduce((s, x) => s + Math.max(x.value, 0), 0);
   const fill = max && max > 0 ? barScale(total, max, knee) * 100 : 100;
   return (
     <div
-      title="条形按 asinh 压缩，便于比较数量级差异"
+      title={showTitle ? "条形按 asinh 压缩，便于比较数量级差异" : undefined}
       className={cn("h-1 overflow-hidden rounded-full bg-accent/60", className)}
       aria-hidden
     >

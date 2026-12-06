@@ -61,7 +61,22 @@ export function Hint({
         >
           <div
             className="heat-tip-in"
-            style={{ transformOrigin: side === "top" ? "bottom center" : "top center" }}
+            style={{
+              transformOrigin:
+                side === "top"
+                  ? "bottom center"
+                  : side === "left"
+                    ? align === "start"
+                      ? "top right"
+                      : "right center"
+                    : side === "right"
+                      ? align === "start"
+                        ? "top left"
+                        : "left center"
+                      : align === "end"
+                        ? "top right"
+                        : "top left",
+            }}
           >
             <HintCard className={className}>{content}</HintCard>
           </div>

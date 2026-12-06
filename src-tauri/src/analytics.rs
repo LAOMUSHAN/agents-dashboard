@@ -771,12 +771,13 @@ impl AnalyticsEngine {
         // projects: dir -> ProjectAcc
         let mut project_map: HashMap<String, ProjectAcc> = HashMap::new();
         let mut project_err_map: HashMap<String, i64> = HashMap::new();
+        let mut proj_model_map: HashMap<String, BTreeMap<String, i64>> = HashMap::new();
 
-        // providers: (src_idx, provider_id) -> ProviderAcc & (provider_id, model_id) -> ProvModelAcc
+        // providers: (src_idx, provider_id) -> ProviderAcc & (src_idx, provider_id, model_id) -> ProvModelAcc
         let mut provider_map: HashMap<(usize, String), ProviderAcc> = HashMap::new();
-        let mut prov_model_map: HashMap<(String, String), ProvModelAcc> = HashMap::new();
-        let mut prov_err_map: HashMap<String, i64> = HashMap::new();
-        let mut pm_err_map: HashMap<(String, String), i64> = HashMap::new();
+        let mut prov_model_map: HashMap<(usize, String, String), ProvModelAcc> = HashMap::new();
+        let mut prov_err_map: HashMap<(usize, String), i64> = HashMap::new();
+        let mut pm_err_map: HashMap<(usize, String, String), i64> = HashMap::new();
 
         // errors
         let mut err_total = 0i64;
@@ -875,6 +876,7 @@ impl AnalyticsEngine {
             let mut local_agent_errs: Vec<i64> = vec![0; n_agents];
             let mut local_projs: Vec<ProjectAcc> = vec![ProjectAcc::default(); n_projs];
             let mut local_proj_errs: Vec<i64> = vec![0; n_projs];
+            let mut local_proj_models: HashMap<(u32, u16), i64> = HashMap::new();
             let mut local_provs: Vec<ProviderAcc> = vec![ProviderAcc::default(); n_provs];
             let mut local_prov_errs: Vec<i64> = vec![0; n_provs];
             let mut local_pms: HashMap<(u16, u16), ProvModelAcc> = HashMap::new();
@@ -1169,6 +1171,11 @@ impl AnalyticsEngine {
                     pa.cost_cny_usd += rc.cost;
                 }
                 pa.by_source[src_idx] += row_total_tokens;
+                if row_total_tokens > 0 {
+                    *local_proj_models
+                        .entry((r.project_idx, r.model_idx))
+                        .or_insert(0) += row_total_tokens;
+                }
 
                 // providers
                 let pra = &mut local_provs[r.provider_idx as usize];
@@ -1248,6 +1255,15 @@ impl AnalyticsEngine {
                     *project_err_map.entry(part.projects[pi].clone()).or_insert(0) += err_n;
                 }
             }
+            for ((pi, mi), tok) in local_proj_models {
+                if tok > 0 {
+                    *proj_model_map
+                        .entry(part.projects[pi as usize].clone())
+                        .or_default()
+                        .entry(part.models[mi as usize].clone())
+                        .or_insert(0) += tok;
+                }
+            }
             for (pri, acc) in local_provs.into_iter().enumerate() {
                 if acc.requests > 0 {
                     provider_map
@@ -1258,13 +1274,19 @@ impl AnalyticsEngine {
             }
             for (pri, err_n) in local_prov_errs.into_iter().enumerate() {
                 if err_n > 0 {
-                    *prov_err_map.entry(part.providers[pri].clone()).or_insert(0) += err_n;
+                    *prov_err_map
+                        .entry((src_idx, part.providers[pri].clone()))
+                        .or_insert(0) += err_n;
                 }
             }
             for ((pri, mi), acc) in local_pms {
                 if acc.requests > 0 || acc.cost != 0.0 {
                     prov_model_map
-                        .entry((part.providers[pri as usize].clone(), part.models[mi as usize].clone()))
+                        .entry((
+                            src_idx,
+                            part.providers[pri as usize].clone(),
+                            part.models[mi as usize].clone(),
+                        ))
                         .or_default()
                         .merge(acc);
                 }
@@ -1272,7 +1294,11 @@ impl AnalyticsEngine {
             for ((pri, mi), err_n) in local_pm_errs {
                 if err_n > 0 {
                     *pm_err_map
-                        .entry((part.providers[pri as usize].clone(), part.models[mi as usize].clone()))
+                        .entry((
+                            src_idx,
+                            part.providers[pri as usize].clone(),
+                            part.models[mi as usize].clone(),
+                        ))
                         .or_insert(0) += err_n;
                 }
             }
@@ -1549,6 +1575,12 @@ impl AnalyticsEngine {
                     currency,
                     priced,
                     errors,
+                    speed_output_tokens: a.speed_out,
+                    speed_duration_ms: a.speed_dur,
+                    decode_output_tokens: a.decode_out,
+                    decode_duration_ms: a.decode_dur,
+                    ttft_sum_ms: a.ttft_sum,
+                    ttft_count: a.ttft_cnt,
                 }
             })
             .collect();
@@ -1603,6 +1635,7 @@ impl AnalyticsEngine {
                     }
                 }
                 let errors = project_err_map.get(&directory).copied().unwrap_or(0);
+                let by_model = proj_model_map.remove(&directory).unwrap_or_default();
                 ProjectStat {
                     name: base_name(&directory),
                     cost: cost_usd + cost_cny / rate,
@@ -1621,6 +1654,7 @@ impl AnalyticsEngine {
                     avg_ttft_ms: avg_round(a.ttft_sum, a.ttft_cnt),
                     errors,
                     by_source,
+                    by_model,
                 }
             })
             .collect();
@@ -1631,24 +1665,26 @@ impl AnalyticsEngine {
         });
 
         // providers + per-model breakdown
-        let mut cost_by_prov: HashMap<String, f64> = HashMap::new();
-        let mut cost_cny_by_prov: HashMap<String, f64> = HashMap::new();
-        let mut models_by_prov: HashMap<String, Vec<ProviderModelStat>> = HashMap::new();
-        for ((provider_id, model_id), a) in prov_model_map {
+        let mut cost_by_prov: HashMap<(usize, String), f64> = HashMap::new();
+        let mut cost_cny_by_prov: HashMap<(usize, String), f64> = HashMap::new();
+        let mut models_by_prov: HashMap<(usize, String), Vec<ProviderModelStat>> = HashMap::new();
+        for ((sidx, provider_id, model_id), a) in prov_model_map {
+            let sp_key = (sidx, provider_id.clone());
+            // 注意：即使 requests == 0（极端仅 cost 非 0）也要先计入 cost，与 queries::cost_rows 一致
+            let currency = cfg.models.get(&model_id).and_then(|e| e.currency.clone());
+            *cost_by_prov.entry(sp_key.clone()).or_insert(0.0) += a.cost;
+            if pricing::is_cny_currency(currency.as_deref()) {
+                *cost_cny_by_prov.entry(sp_key.clone()).or_insert(0.0) += a.cost;
+            }
             if a.requests <= 0 {
                 continue;
             }
-            let currency = cfg.models.get(&model_id).and_then(|e| e.currency.clone());
-            *cost_by_prov.entry(provider_id.clone()).or_insert(0.0) += a.cost;
-            if pricing::is_cny_currency(currency.as_deref()) {
-                *cost_cny_by_prov.entry(provider_id.clone()).or_insert(0.0) += a.cost;
-            }
             let errors = pm_err_map
-                .get(&(provider_id.clone(), model_id.clone()))
+                .get(&(sidx, provider_id, model_id.clone()))
                 .copied()
                 .unwrap_or(0);
             models_by_prov
-                .entry(provider_id)
+                .entry(sp_key)
                 .or_default()
                 .push(ProviderModelStat {
                     model_id: model_id.clone(),
@@ -1666,6 +1702,12 @@ impl AnalyticsEngine {
                     currency,
                     priced: !unpriced_models.contains(&model_id),
                     errors,
+                    speed_output_tokens: a.speed_out,
+                    speed_duration_ms: a.speed_dur,
+                    decode_output_tokens: a.decode_out,
+                    decode_duration_ms: a.decode_dur,
+                    ttft_sum_ms: a.ttft_sum,
+                    ttft_count: a.ttft_cnt,
                 });
         }
         for ms in models_by_prov.values_mut() {
@@ -1680,10 +1722,11 @@ impl AnalyticsEngine {
             .filter(|(_, a)| a.requests > 0)
             .map(|((sidx, provider_id), a)| {
                 let total_tokens = a.input + a.output;
-                let cost = cost_by_prov.get(&provider_id).copied().unwrap_or(0.0);
-                let cost_cny_usd = cost_cny_by_prov.get(&provider_id).copied().unwrap_or(0.0);
-                let errors = prov_err_map.get(&provider_id).copied().unwrap_or(0);
-                let pm = models_by_prov.remove(&provider_id).unwrap_or_default();
+                let sp_key = (sidx, provider_id.clone());
+                let cost = cost_by_prov.get(&sp_key).copied().unwrap_or(0.0);
+                let cost_cny_usd = cost_cny_by_prov.get(&sp_key).copied().unwrap_or(0.0);
+                let errors = prov_err_map.get(&sp_key).copied().unwrap_or(0);
+                let pm = models_by_prov.remove(&sp_key).unwrap_or_default();
                 ProviderStat {
                     source: source_from_index(sidx).as_str().to_string(),
                     name: provider_names
@@ -1706,12 +1749,19 @@ impl AnalyticsEngine {
                     cost_cny: cost_cny_usd * rate,
                     errors,
                     models: pm,
+                    speed_output_tokens: a.speed_out,
+                    speed_duration_ms: a.speed_dur,
+                    decode_output_tokens: a.decode_out,
+                    decode_duration_ms: a.decode_dur,
+                    ttft_sum_ms: a.ttft_sum,
+                    ttft_count: a.ttft_cnt,
                 }
             })
             .collect();
         providers.sort_by(|a, b| {
             b.total_tokens
                 .cmp(&a.total_tokens)
+                .then_with(|| a.source.cmp(&b.source))
                 .then_with(|| a.provider_id.cmp(&b.provider_id))
         });
 
@@ -3921,18 +3971,19 @@ mod tests {
                 assert!(approx_eq(g.cost_usd, e.cost_usd, 1e-6));
                 assert!(approx_eq(g.cost_cny, e.cost_cny, 1e-6));
                 assert_eq!(g.by_source, e.by_source);
+                assert_eq!(g.by_model, e.by_model);
             }
 
             assert_eq!(got.providers.len(), exp_providers.len(), "{label} providers.len");
-            let exp_pr_map: HashMap<&str, &ProviderStat> = exp_providers
+            let exp_pr_map: HashMap<(&str, &str), &ProviderStat> = exp_providers
                 .iter()
-                .map(|p| (p.provider_id.as_str(), p))
+                .map(|p| ((p.source.as_str(), p.provider_id.as_str()), p))
                 .collect();
             for g in &got.providers {
-                let e = exp_pr_map[g.provider_id.as_str()];
+                let e = exp_pr_map[&(g.source.as_str(), g.provider_id.as_str())];
                 assert_eq!((g.requests, g.sessions, g.total_tokens, g.errors, g.models.len()),
                            (e.requests, e.sessions, e.total_tokens, e.errors, e.models.len()),
-                           "{label} provider {}", g.provider_id);
+                           "{label} provider {}:{}", g.source, g.provider_id);
                 assert!(approx_eq(g.cost, e.cost, 1e-6));
                 assert!(approx_eq(g.cost_usd, e.cost_usd, 1e-6));
                 assert!(approx_eq(g.cost_cny, e.cost_cny, 1e-6));

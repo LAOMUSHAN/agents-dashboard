@@ -274,6 +274,18 @@ pub struct ModelStat {
     pub priced: bool,
     /// 该时间范围内 status='error' 的请求数(含被主统计过滤掉的非 completed 行)
     pub errors: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub speed_output_tokens: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub speed_duration_ms: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub decode_output_tokens: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub decode_duration_ms: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub ttft_sum_ms: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub ttft_count: i64,
 }
 
 /// 按代理(agent 列)汇总的统计;agent 为 None 表示该行未记录代理
@@ -326,6 +338,9 @@ pub struct ProjectStat {
     /// 各来源在该项目下的总 Token（input + output）
     #[serde(default)]
     pub by_source: BTreeMap<String, i64>,
+    /// 各原始模型在该项目下的总 Token（input + output），供前端同名聚合展示
+    #[serde(default)]
+    pub by_model: BTreeMap<String, i64>,
 }
 
 /// 供应商下单个模型的明细(前端展开行用)
@@ -353,6 +368,18 @@ pub struct ProviderModelStat {
     pub priced: bool,
     /// 该供应商下该模型的错误请求数
     pub errors: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub speed_output_tokens: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub speed_duration_ms: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub decode_output_tokens: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub decode_duration_ms: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub ttft_sum_ms: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub ttft_count: i64,
 }
 
 /// 按供应商(provider_id)汇总的统计;name 来自 zcode 配置文件,未收录时等于 provider_id
@@ -384,6 +411,18 @@ pub struct ProviderStat {
     pub errors: i64,
     /// 该供应商下各模型的明细,按总 tokens 降序
     pub models: Vec<ProviderModelStat>,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub speed_output_tokens: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub speed_duration_ms: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub decode_output_tokens: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub decode_duration_ms: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub ttft_sum_ms: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub ttft_count: i64,
 }
 
 #[derive(Debug, Serialize)]

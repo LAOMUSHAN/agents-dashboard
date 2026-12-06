@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
-import { Loader2, X } from "lucide-react";
+import { ChevronUp, Loader2, X } from "lucide-react";
+import { Popover as PopoverPrimitive } from "radix-ui";
 import {
   CartesianGrid,
   ComposedChart,
@@ -16,6 +17,7 @@ import type { DashboardRequest } from "../data/requests";
 import { fmtCostRaw, fmtShare, fmtSpeed, fmtTokens } from "../format";
 import { useChartPalette } from "../hooks/useChartPalette";
 import { deriveSourceShade } from "../lib/fluidBarRenderer";
+import type { MergedModelVariant } from "../lib/modelNormalize";
 import {
   GRANULARITY_SUB_LABEL,
   describeAxisBucket,
@@ -28,8 +30,9 @@ import {
 import { useResolvedTheme } from "../theme";
 import { ChartMetric, ChartMetricsStrip } from "./ui/chart-metrics";
 import { ChartTip } from "./ui/chart-tip";
+import { barScale } from "./ui/data-viz";
 import { FluidBarChart, type FluidBarItem, type FluidBarSegment } from "./ui/fluid-bar-chart";
-import { HintCard } from "./ui/hint";
+import { Hint, HintCard } from "./ui/hint";
 import { Panel } from "./ui/panel";
 import { Segmented } from "./ui/segmented";
 import { cn } from "@/lib/utils";
@@ -38,8 +41,17 @@ type Metric = "tokens" | "cost" | "speed" | "decodeSpeed";
 export type TrendValue = TrendSeriesValue;
 export type TrendDatum = { bucket: string; values: Record<string, TrendValue> };
 
-const TOP_N = 8;
+export interface TransformedTrendData {
+  points: TrendDatum[];
+  labels?: Map<string, string>;
+  variants?: Map<string, MergedModelVariant[]>;
+}
+
+/** 低于 0.5% 的长尾系列统一归入「其他」，点击图例展开完整明细 */
+const OTHER_SHARE_THRESHOLD = 0.005;
+const FALLBACK_TOP_N = 8;
 const OTHER = "其他";
+
 const METRICS: { value: Metric; label: string }[] = [
   { value: "tokens", label: "Token" },
   { value: "cost", label: "费用" },
@@ -47,10 +59,51 @@ const METRICS: { value: Metric; label: string }[] = [
   { value: "decodeSpeed", label: "解码速度" },
 ];
 
+function fmtTinyShare(part: number, total: number): string {
+  if (!(total > 0) || !(part > 0)) return "0%";
+  const pct = (part / total) * 100;
+  if (pct < 0.01) return "<0.01%";
+  return fmtShare(part, total);
+}
+
 function colorOf(palette: ReturnType<typeof useChartPalette>, name: string, i: number): string {
   // 灰色固定给"其他";其余系列按稳定序号循环取色
   if (name === OTHER) return palette.series[palette.series.length - 1];
   return palette.series[i % (palette.series.length - 1)];
+}
+
+type PopupPlacement = {
+  side: "bottom" | "left" | "right";
+  align: "start" | "end";
+};
+
+/**
+ * 底栏图例弹出方位计算：
+ * 1. 底部空间充足时直接向下展开（右侧图例向左下、左侧图例向右下）；
+ * 2. 底部空间不足时采用左/右侧向并顶边对齐（`align="start"`），向左下方或右下方延伸。
+ */
+function resolveLegendPlacement(el: HTMLElement | null, estimatedHeightPx = 220): PopupPlacement {
+  if (!el || typeof window === "undefined") {
+    return { side: "bottom", align: "start" };
+  }
+  const rect = el.getBoundingClientRect();
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const spaceBottom = vh - rect.bottom - 16;
+  if (spaceBottom >= estimatedHeightPx + 28) {
+    return { side: "bottom", align: rect.left > vw * 0.55 ? "end" : "start" };
+  }
+  const spaceRight = vw - rect.right - 16;
+  const spaceLeft = rect.left - 16;
+  if (spaceRight >= 380 && spaceRight >= spaceLeft) {
+    return { side: "right", align: "start" };
+  }
+  if (spaceLeft >= 380) {
+    return { side: "left", align: "start" };
+  }
+  return spaceRight >= spaceLeft
+    ? { side: "right", align: "start" }
+    : { side: "left", align: "start" };
 }
 
 export function TrendBarChart({
@@ -62,6 +115,8 @@ export function TrendBarChart({
   request,
   dataUpdatedAt = 0,
   fetchByGranularity,
+  transformPoints,
+  extraActions,
 }: {
   title: string;
   queryKind: "modelTrend" | "providerTrend";
@@ -72,18 +127,30 @@ export function TrendBarChart({
   request?: DashboardRequest;
   dataUpdatedAt?: number;
   fetchByGranularity?: (request: DashboardRequest, granularity: TrendGranularity) => Promise<TrendDatum[]>;
+  /** 可选前端系列归并转换（如模型同名全聚合），作用于当前激活分桶序列之上 */
+  transformPoints?: (rawPoints: TrendDatum[]) => TransformedTrendData;
+  /** 标题栏右侧附加控件（如「原始 | 聚合」切换器） */
+  extraActions?: ReactNode;
 }) {
   const theme = useResolvedTheme();
   const palette = useChartPalette();
   const [metric, setMetric] = useState<Metric>("tokens");
   const [grainOverride, setGrainOverride] = useState<TrendGranularity | null>(null);
   const [hoveredSeries, setHoveredSeries] = useState<string | null>(null);
+  const [otherOpen, setOtherOpen] = useState(false);
+  const [otherPlacement, setOtherPlacement] = useState<PopupPlacement>({
+    side: "bottom",
+    align: "start",
+  });
+  const [hintPlacements, setHintPlacements] = useState<Record<string, PopupPlacement>>({});
+  const otherBtnRef = useRef<HTMLButtonElement>(null);
   const isBar = metric === "tokens" || metric === "cost";
 
   const rangeKey = request ? dashboardViewKey(request) : "";
   useEffect(() => {
     setGrainOverride(null);
     setHoveredSeries(null);
+    setOtherOpen(false);
   }, [rangeKey]);
 
   const defaultBuckets = useMemo(() => points.map((p) => p.bucket), [points]);
@@ -129,37 +196,85 @@ export function TrendBarChart({
     }
   }, [dataUpdatedAt, needsCustomQuery, customQuery.refetch]);
 
-  const activePoints = localRolledPoints
+  const rawActivePoints = localRolledPoints
     ? localRolledPoints
     : needsCustomQuery && customQuery.data
       ? customQuery.data
       : points;
+
+  const transformed = useMemo<TransformedTrendData>(() => {
+    if (!transformPoints) return { points: rawActivePoints };
+    return transformPoints(rawActivePoints);
+  }, [rawActivePoints, transformPoints]);
+
+  const activePoints = transformed.points;
+  const resolveLabel = useMemo(() => {
+    const map = transformed.labels;
+    if (!map) return nameOf;
+    return (key: string) => (key === OTHER ? OTHER : map.get(key) ?? nameOf(key));
+  }, [transformed.labels, nameOf]);
+
   const activeGrain = useMemo<TrendGranularity>(() => {
     if (activePoints.length > 0) return inferGranularity(activePoints[0].bucket);
     return effectiveGrain;
   }, [activePoints, effectiveGrain]);
 
-  // 按区间内总 token 选前 TOP_N 个系列,其余合并为"其他";
-  // 只在一个时间桶出现的系列即使排不进 TOP_N 也单独保留。
+  // 按当前量纲（柱图取当前指标、速度折线取 Token）筛选占比 ≥ 0.5% 的系列，
+  // 低于 0.5% 的非零长尾系列统一归入「其他」，支持点击弹出完整列表。
   const seriesInfo = useMemo(() => {
+    const measureField: "tokens" | "cost" = metric === "cost" ? "cost" : "tokens";
     const totals = new Map<string, number>();
-    const activeBuckets = new Map<string, number>();
     let grand = 0;
     for (const p of activePoints) {
       for (const [name, v] of Object.entries(p.values)) {
-        totals.set(name, (totals.get(name) ?? 0) + v.tokens);
-        if (v.tokens > 0) activeBuckets.set(name, (activeBuckets.get(name) ?? 0) + 1);
-        grand += v.tokens;
+        const val = v[measureField];
+        if (val > 0) {
+          totals.set(name, (totals.get(name) ?? 0) + val);
+          grand += val;
+        }
       }
     }
-    const sorted = [...totals.entries()].sort((a, b) => b[1] - a[1]).map(([name]) => name);
-    const topN = sorted.slice(0, TOP_N);
-    const singles = sorted.slice(TOP_N).filter((name) => (activeBuckets.get(name) ?? 0) === 1);
-    const list = [...topN, ...singles];
-    if (sorted.length > list.length) list.push(OTHER);
-    const rest = grand - list.filter((name) => name !== OTHER).reduce((s, name) => s + (totals.get(name) ?? 0), 0);
-    return { list, totals, grand, rest };
-  }, [activePoints]);
+
+    // 极端情况下费用全为 0（尚未配单价）时，回退按 Token 选出可见系列以便展示空轴与结构
+    if (grand <= 0 && measureField === "cost") {
+      for (const p of activePoints) {
+        for (const [name, v] of Object.entries(p.values)) {
+          if (v.tokens > 0) {
+            totals.set(name, (totals.get(name) ?? 0) + v.tokens);
+          }
+        }
+      }
+    }
+
+    const sortedEntries = [...totals.entries()].sort((a, b) => b[1] - a[1]);
+    let kept =
+      grand > 0
+        ? sortedEntries
+            .filter(([, val]) => val / grand >= OTHER_SHARE_THRESHOLD)
+            .map(([name]) => name)
+        : sortedEntries.slice(0, FALLBACK_TOP_N).map(([name]) => name);
+
+    if (kept.length === 0 && sortedEntries.length > 0) {
+      kept = sortedEntries.slice(0, FALLBACK_TOP_N).map(([name]) => name);
+    }
+
+    const keptSet = new Set(kept);
+    const otherItems =
+      grand > 0
+        ? sortedEntries
+            .filter(([name, val]) => !keptSet.has(name) && val > 0)
+            .map(([name, val]) => ({
+              id: name,
+              label: resolveLabel(name),
+              value: val,
+              share: val / grand,
+            }))
+        : [];
+
+    const list = otherItems.length > 0 ? [...kept, OTHER] : kept;
+    const rest = otherItems.reduce((s, item) => s + item.value, 0);
+    return { list, totals, grand, rest, otherItems };
+  }, [activePoints, metric, resolveLabel]);
 
   const series = seriesInfo.list;
   const topSet = useMemo(() => new Set(series.filter((name) => name !== OTHER)), [series]);
@@ -185,6 +300,27 @@ export function TrendBarChart({
     }
     return map;
   }, [series, sourceOf, palette, theme]);
+
+  // 为「其他」弹窗内的各个长尾模型分配颜色：有彩色 Agent 归属的沿用 Agent 色系，中性源轮转 CDS 暖调色盘
+  const otherColorMap = useMemo(() => {
+    const map = new Map<string, string>();
+    const perSourceRank = new Map<string, number>();
+    const chromaticFallbacks = palette.series.filter((_, idx) => idx > 0 && idx < palette.series.length - 1);
+    let fallbackIdx = 0;
+    for (const item of seriesInfo.otherItems) {
+      const src = sourceOf?.(item.id);
+      if (src && src !== "zcode") {
+        const rank = perSourceRank.get(src) ?? 0;
+        perSourceRank.set(src, rank + 1);
+        map.set(item.id, deriveSourceShade(src, rank, theme));
+      } else {
+        const pool = chromaticFallbacks.length > 0 ? chromaticFallbacks : palette.series;
+        map.set(item.id, pool[fallbackIdx % pool.length]);
+        fallbackIdx += 1;
+      }
+    }
+    return map;
+  }, [seriesInfo.otherItems, sourceOf, palette, theme]);
 
   const keyOf = (name: string) => (topSet.has(name) ? name : series.includes(OTHER) ? OTHER : null);
   const colorOfName = (name: string) => colorMap.get(name) ?? colorOf(palette, name, 0);
@@ -218,7 +354,10 @@ export function TrendBarChart({
       return {
         fluidItems: [] as FluidBarItem[],
         peakBucket: null as { label: string; total: number } | null,
-        bucketRows: new Map<string, { tipLabel: string; total: number; rows: Array<{ id: string; label: string; value: number; hex: string }> }>(),
+        bucketRows: new Map<
+          string,
+          { tipLabel: string; total: number; rows: Array<{ id: string; label: string; value: number; hex: string }> }
+        >(),
       };
     }
 
@@ -244,7 +383,7 @@ export function TrendBarChart({
         if (val > 0) {
           segments.push({
             id: name,
-            label: nameOf(name),
+            label: resolveLabel(name),
             value: val,
             hex: colorOfName(name),
           });
@@ -279,7 +418,7 @@ export function TrendBarChart({
       peakBucket: bestVal > 0 ? { label: bestLabel, total: bestVal } : null,
       bucketRows: rowMap,
     };
-  }, [isBar, activePoints, stackOrder, metric, nameOf, colorMap, topSet, fmtV]);
+  }, [isBar, activePoints, stackOrder, metric, resolveLabel, colorMap, topSet, fmtV]);
 
   // 速度折线数据
   const lineData = useMemo(() => {
@@ -311,13 +450,13 @@ export function TrendBarChart({
         const v = row[name];
         if (typeof v === "number" && Number.isFinite(v) && v > bestVal) {
           bestVal = v;
-          bestSeries = nameOf(name);
+          bestSeries = resolveLabel(name);
           bestBucket = String(row.tipLabel ?? "");
         }
       }
     }
     return bestVal > 0 ? { value: bestVal, series: bestSeries, bucket: bestBucket } : null;
-  }, [isBar, lineData, series, nameOf]);
+  }, [isBar, lineData, series, resolveLabel]);
 
   const singleVal = (key: string) => lineData.filter((r: any) => r[key] != null).length === 1;
   const dotOf = (color: string, key: string, single: boolean): ((p: any) => any) => (p: any) => {
@@ -331,14 +470,15 @@ export function TrendBarChart({
     const val = metricTotals.get(first) ?? 0;
     if (val <= 0) return null;
     return {
-      name: nameOf(first),
+      name: resolveLabel(first),
       share: fmtShare(val, metricGrand),
     };
-  }, [isBar, stackOrder, metricTotals, metricGrand, nameOf]);
+  }, [isBar, stackOrder, metricTotals, metricGrand, resolveLabel]);
 
   const grainFetching = needsCustomQuery && customQuery.isFetching;
   const maxBarWidth = activeGrain === "month" || activeGrain === "week" ? 50 : 44;
   const leadLabel = queryKind === "modelTrend" ? "主力模型" : "主力供应商";
+  const otherMaxVal = seriesInfo.otherItems[0]?.value ?? 1;
 
   return (
     <Panel
@@ -353,7 +493,8 @@ export function TrendBarChart({
         </span>
       }
       actions={
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {extraActions}
           {granCfg.options.length > 1 && (
             <Segmented
               value={effectiveGrain}
@@ -367,6 +508,7 @@ export function TrendBarChart({
             onChange={(next) => {
               setMetric(next);
               setHoveredSeries(null);
+              setOtherOpen(false);
             }}
           />
         </div>
@@ -564,7 +706,7 @@ export function TrendBarChart({
                       key={name}
                       type="monotone"
                       dataKey={(row: any) => row[name]}
-                      name={nameOf(name)}
+                      name={resolveLabel(name)}
                       stroke={color}
                       strokeWidth={hoveredSeries === name ? 2.4 : 1.6}
                       strokeOpacity={dimmed ? 0.2 : 0.95}
@@ -577,26 +719,199 @@ export function TrendBarChart({
             </ResponsiveContainer>
           )}
 
-          {/* 紧凑交互式底栏图例：悬停任一项即可在柱图或折线中突出该系列 */}
+          {/* 紧凑交互式底栏图例：悬停突出对应系列，点击「其他」弹出收纳的完整明细列表 */}
           <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 px-2 text-[11.5px] text-muted-foreground">
             {stackOrder.map((name) => {
               if (!isBar && name === OTHER) return null;
               const share =
-                metric === "tokens"
-                  ? name === OTHER
-                    ? seriesInfo.rest
-                    : seriesInfo.totals.get(name) ?? 0
-                  : metricTotals.get(name) ?? 0;
-              const shareBase = metric === "tokens" ? seriesInfo.grand : metricGrand;
-              const label = nameOf(name);
-              const active = hoveredSeries === name;
+                name === OTHER
+                  ? seriesInfo.rest
+                  : isBar
+                    ? metricTotals.get(name) ?? 0
+                    : seriesInfo.totals.get(name) ?? 0;
+              const shareBase = isBar ? metricGrand : seriesInfo.grand;
+              const label = resolveLabel(name);
+              const active = hoveredSeries === name || (name === OTHER && otherOpen);
               const dimmed = hoveredSeries != null && !active;
-              return (
+
+              if (name === OTHER && seriesInfo.otherItems.length > 0) {
+                const detailFmt = metric === "cost" ? fmtCostRaw : fmtTokens;
+                return (
+                  <PopoverPrimitive.Root
+                    key={name}
+                    open={otherOpen}
+                    onOpenChange={(next) => {
+                      if (next) {
+                        const estH = Math.min(390, 96 + seriesInfo.otherItems.length * 36);
+                        setOtherPlacement(resolveLegendPlacement(otherBtnRef.current, estH));
+                      }
+                      setOtherOpen(next);
+                    }}
+                  >
+                    <PopoverPrimitive.Trigger asChild>
+                      <button
+                        ref={otherBtnRef}
+                        type="button"
+                        onMouseEnter={(e) => {
+                          setHoveredSeries(name);
+                          const estH = Math.min(390, 96 + seriesInfo.otherItems.length * 36);
+                          setOtherPlacement(resolveLegendPlacement(e.currentTarget, estH));
+                        }}
+                        onMouseLeave={() => setHoveredSeries(null)}
+                        className={cn(
+                          "inline-flex items-center gap-1.5 rounded-full border border-transparent px-1.5 py-0.5 transition-colors hover:border-border/80 hover:bg-accent/50 hover:text-foreground",
+                          dimmed && "opacity-40",
+                          active && "border-border/80 bg-accent/60 text-foreground",
+                        )}
+                      >
+                        <span className="size-2 shrink-0 rounded-full" style={{ background: colorOfName(name) }} />
+                        <span>{label}</span>
+                        <span className="rounded-full bg-accent px-1 py-px text-[10px] tabular-nums text-muted-foreground">
+                          {seriesInfo.otherItems.length}
+                        </span>
+                        {shareBase > 0 && (
+                          <span className="shrink-0 tabular-nums opacity-80">{fmtShare(share, shareBase)}</span>
+                        )}
+                        <ChevronUp
+                          size={11}
+                          className={cn("opacity-60 transition-transform", !otherOpen && "rotate-180")}
+                        />
+                      </button>
+                    </PopoverPrimitive.Trigger>
+                    <PopoverPrimitive.Portal>
+                      <PopoverPrimitive.Content
+                        side={otherPlacement.side}
+                        align={otherPlacement.align}
+                        sideOffset={8}
+                        collisionPadding={12}
+                        className="z-[70] outline-none"
+                      >
+                        <div
+                          className="heat-tip-in"
+                          style={{
+                            transformOrigin:
+                              otherPlacement.side === "left"
+                                ? "top right"
+                                : otherPlacement.side === "right"
+                                  ? "top left"
+                                  : otherPlacement.align === "end"
+                                    ? "top right"
+                                    : "top left",
+                          }}
+                        >
+                          <HintCard className="relative w-max min-w-[380px] max-w-[min(540px,calc(100vw-32px))] bg-popover p-3.5">
+                            <button
+                              type="button"
+                              onClick={() => setOtherOpen(false)}
+                              aria-label="关闭其他明细"
+                              className="absolute right-2 top-2 inline-flex size-5 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                            >
+                              <X size={12} />
+                            </button>
+                            <div className="pr-6 text-[10.5px] font-medium text-muted-foreground">
+                              其他明细 · 收纳 {seriesInfo.otherItems.length} 项（单项占比 &lt; 0.5%）
+                            </div>
+                            <div className="mt-1 flex items-baseline gap-2">
+                              <span className="text-[20px] font-semibold leading-none tabular-nums text-foreground">
+                                {detailFmt(seriesInfo.rest)}
+                              </span>
+                              <span className="text-[10.5px] text-muted-foreground">
+                                {metric === "cost" ? "合计估算费用" : "合计 Token"}
+                              </span>
+                              {seriesInfo.grand > 0 && (
+                                <span className="ml-auto rounded-full bg-accent px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-muted-foreground">
+                                  共占 {fmtTinyShare(seriesInfo.rest, seriesInfo.grand)}
+                                </span>
+                              )}
+                            </div>
+
+                            {seriesInfo.rest > 0 && seriesInfo.otherItems.length > 1 && (
+                              <div className="mt-2.5 flex h-1.5 w-full overflow-hidden rounded-full bg-accent/70">
+                                {seriesInfo.otherItems.slice(0, 20).map((item, idx) => (
+                                  <span
+                                    key={item.id}
+                                    style={{
+                                      width: `${Math.max(1.5, (item.value / seriesInfo.rest) * 100)}%`,
+                                      background:
+                                        otherColorMap.get(item.id) ??
+                                        palette.series[idx % (palette.series.length - 1)],
+                                    }}
+                                  />
+                                ))}
+                              </div>
+                            )}
+
+                            <div className="mt-2.5 max-h-[320px] space-y-1 overflow-y-auto border-t border-border/50 pt-2 pr-1">
+                              {seriesInfo.otherItems.map((item, idx) => {
+                                const pctW = barScale(item.value, otherMaxVal) * 100;
+                                const itemColor =
+                                  otherColorMap.get(item.id) ??
+                                  palette.series[idx % (palette.series.length - 1)];
+                                return (
+                                  <div
+                                    key={item.id}
+                                    className="flex flex-col gap-1 rounded-md px-1.5 py-1 transition-colors hover:bg-accent/50"
+                                  >
+                                    <div className="flex items-center gap-2 text-[11.5px]">
+                                      <span
+                                        className="size-2 shrink-0 rounded-full"
+                                        style={{ background: itemColor }}
+                                      />
+                                      <span className="min-w-0 flex-1 truncate font-mono text-foreground" title={item.label}>
+                                        {item.label}
+                                      </span>
+                                      <span className="shrink-0 font-mono tabular-nums text-foreground">
+                                        {detailFmt(item.value)}
+                                      </span>
+                                      <span className="w-[46px] shrink-0 text-right font-mono text-[10.5px] tabular-nums text-muted-foreground">
+                                        {fmtTinyShare(item.value, seriesInfo.grand)}
+                                      </span>
+                                    </div>
+                                    <div className="h-1 w-full overflow-hidden rounded-full bg-accent/60">
+                                      <div
+                                        className="h-full rounded-full"
+                                        style={{
+                                          width: `${pctW}%`,
+                                          background: itemColor,
+                                        }}
+                                      />
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </HintCard>
+                        </div>
+                      </PopoverPrimitive.Content>
+                    </PopoverPrimitive.Portal>
+                  </PopoverPrimitive.Root>
+                );
+              }
+
+              const rawVariants = transformed.variants?.get(name);
+              const variants = rawVariants?.filter((v) =>
+                metric === "cost" ? v.cost > 0 || v.tokens > 0 : v.tokens > 0,
+              );
+              const hasMergedVariants = Boolean(variants && variants.length > 1);
+              const chipButton = (
                 <button
                   key={name}
                   type="button"
-                  title={label}
-                  onMouseEnter={() => setHoveredSeries(name)}
+                  title={hasMergedVariants ? undefined : label}
+                  onMouseEnter={(e) => {
+                    setHoveredSeries(name);
+                    if (hasMergedVariants && variants) {
+                      const estH = Math.min(340, 76 + variants.length * 34);
+                      const nextPlace = resolveLegendPlacement(e.currentTarget, estH);
+                      setHintPlacements((prev) => {
+                        const cur = prev[name];
+                        if (cur && cur.side === nextPlace.side && cur.align === nextPlace.align) {
+                          return prev;
+                        }
+                        return { ...prev, [name]: nextPlace };
+                      });
+                    }
+                  }}
                   onMouseLeave={() => setHoveredSeries(null)}
                   className={cn(
                     "inline-flex max-w-[230px] items-center gap-1.5 rounded px-1 py-0.5 transition-opacity hover:text-foreground",
@@ -606,11 +921,95 @@ export function TrendBarChart({
                 >
                   <span className="size-2 shrink-0 rounded-full" style={{ background: colorOfName(name) }} />
                   <span className="truncate">{label}</span>
+                  {hasMergedVariants && (
+                    <span className="shrink-0 rounded-full bg-accent px-1 py-px text-[9.5px] tabular-nums text-muted-foreground">
+                      {variants!.length}
+                    </span>
+                  )}
                   {isBar && shareBase > 0 && (
                     <span className="shrink-0 tabular-nums opacity-75">{fmtShare(share, shareBase)}</span>
                   )}
                 </button>
               );
+
+              if (hasMergedVariants && variants) {
+                const variantSum = variants.reduce(
+                  (s, v) => s + (metric === "cost" ? v.cost : v.tokens),
+                  0,
+                );
+                const maxVariantVal = Math.max(
+                  ...variants.map((v) => (metric === "cost" ? v.cost : v.tokens)),
+                  1,
+                );
+                const valFmt = metric === "cost" ? fmtCostRaw : fmtTokens;
+                const seriesHex = colorOfName(name);
+                const placement = hintPlacements[name] ?? { side: "bottom", align: "start" };
+                return (
+                  <Hint
+                    key={name}
+                    side={placement.side}
+                    align={placement.align}
+                    openDelay={220}
+                    className="w-max min-w-[360px] max-w-[min(540px,calc(100vw-32px))]"
+                    content={
+                      <div>
+                        <div className="text-[10px] font-medium text-muted-foreground">
+                          同种模型聚合 · 合并 {variants.length} 个调用名
+                        </div>
+                        <div className="mt-1 flex items-baseline justify-between gap-2">
+                          <span className="inline-flex min-w-0 items-center gap-1.5">
+                            <span
+                              className="size-2 shrink-0 rounded-full"
+                              style={{ background: seriesHex }}
+                            />
+                            <span className="truncate font-mono text-[12px] font-semibold text-foreground">
+                              {label}
+                            </span>
+                          </span>
+                          <span className="shrink-0 font-mono text-[12px] font-semibold tabular-nums text-foreground">
+                            {valFmt(variantSum)}
+                          </span>
+                        </div>
+                        <div className="mt-2 space-y-1.5 border-t border-border/50 pt-2">
+                          {variants.map((v) => {
+                            const mv = metric === "cost" ? v.cost : v.tokens;
+                            return (
+                              <div key={v.modelId} className="space-y-0.5">
+                                <div className="flex items-center gap-2 text-[11.5px]">
+                                  <span className="min-w-0 flex-1 truncate font-mono text-foreground">
+                                    {v.modelId}
+                                  </span>
+                                  <span className="shrink-0 font-mono tabular-nums text-foreground">
+                                    {valFmt(mv)}
+                                  </span>
+                                  {variantSum > 0 && (
+                                    <span className="w-[46px] shrink-0 text-right font-mono text-[10.5px] tabular-nums text-muted-foreground">
+                                      {fmtTinyShare(mv, variantSum)}
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="h-1 w-full overflow-hidden rounded-full bg-accent/60">
+                                  <div
+                                    className="h-full rounded-full"
+                                    style={{
+                                      width: `${barScale(mv, maxVariantVal) * 100}%`,
+                                      background: seriesHex,
+                                    }}
+                                  />
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    }
+                  >
+                    {chipButton}
+                  </Hint>
+                );
+              }
+
+              return chipButton;
             })}
           </div>
         </>

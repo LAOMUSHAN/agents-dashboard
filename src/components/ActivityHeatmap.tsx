@@ -343,9 +343,10 @@ function HeatCellButton({
   onLeave: () => void;
 }) {
   const alpha = (theme === "dark" ? LEVEL_ALPHA_DARK : LEVEL_ALPHA_LIGHT)[levelIdx] ?? 0;
+  // 多层 2D 极光渐变先以满不透明度合成，再由独立填充层统一做 opacity 缩放，避免角部叠加强度漂移
   const bg =
     levelIdx > 0
-      ? buildOklabCssGradient(base.bySource, theme, { alpha, direction: "to top" })
+      ? buildOklabCssGradient(base.bySource, theme, { alpha: 1, direction: "to top" })
       : null;
 
   return (
@@ -355,21 +356,28 @@ function HeatCellButton({
       aria-label={`${base.label} ${base.time}，${fmtTokens(base.tokens)} Token`}
       aria-pressed={pinned}
       className={cn(
-        "heat-cell heat-cell-in relative w-full rounded-[3px] outline-none transition-transform duration-150 hover:z-10 hover:scale-[1.12] focus-visible:z-10 focus-visible:ring-2 focus-visible:ring-clay/50",
+        "heat-cell heat-cell-in relative w-full overflow-hidden rounded-[3px] outline-none transition-transform duration-150 hover:z-10 hover:scale-[1.12] focus-visible:z-10 focus-visible:ring-2 focus-visible:ring-clay/50",
         !bg && LEVELS[levelIdx],
         pinned && "ring-2 ring-clay/70",
       )}
       style={{
         height: rowH,
         animationDelay: `${delay}ms`,
-        ...(bg ? { background: bg } : undefined),
       }}
       onMouseEnter={(e) => onHover(e, base)}
       onMouseLeave={onLeave}
       onFocus={(e) => onHover(e, base)}
       onBlur={onLeave}
       onClick={(e) => onPin(e, base)}
-    />
+    >
+      {bg && (
+        <span
+          aria-hidden
+          className="pointer-events-none absolute inset-0 rounded-[3px]"
+          style={{ background: bg, opacity: alpha }}
+        />
+      )}
+    </button>
   );
 }
 
@@ -1158,10 +1166,11 @@ export function ActivityHeatmap({
                       {agg.hourTotals.map((tokens, hour) => {
                         const base = totalTip(hour, tokens);
                         const h = agg.maxHour > 0 ? Math.max(2, (tokens / agg.maxHour) * 24) : 2;
+                        const barAlpha = hour === agg.peakHour ? 1 : 0.78;
                         const barBg =
                           tokens > 0
                             ? buildOklabCssGradient(agg.hourSources[hour], theme, {
-                                alpha: hour === agg.peakHour ? 1 : 0.78,
+                                alpha: 1,
                                 direction: "to top",
                               })
                             : null;
@@ -1181,15 +1190,20 @@ export function ActivityHeatmap({
                           >
                             <span
                               className={cn(
-                                "w-full rounded-t-[2px] transition-[height,background-color,filter] duration-200 group-hover:brightness-110",
+                                "relative w-full overflow-hidden rounded-t-[2px] transition-[height,background-color,filter] duration-200 group-hover:brightness-110",
                                 !barBg && (tokens === 0 ? "bg-muted/40" : hour === agg.peakHour ? "bg-clay" : "bg-clay/50"),
                                 pinned?.cellKey === base.cellKey && "ring-2 ring-clay/70",
                               )}
-                              style={{
-                                height: `${h}px`,
-                                ...(barBg ? { background: barBg } : undefined),
-                              }}
-                            />
+                              style={{ height: `${h}px` }}
+                            >
+                              {barBg && (
+                                <span
+                                  aria-hidden
+                                  className="pointer-events-none absolute inset-0"
+                                  style={{ background: barBg, opacity: barAlpha }}
+                                />
+                              )}
+                            </span>
                           </button>
                         );
                       })}

@@ -155,6 +155,12 @@ export interface ModelStat {
   priced: boolean;
   /** 该时间范围内 status='error' 的请求数(含被主统计过滤掉的非 completed 行);0 时前端显示 "—" */
   errors: number;
+  speedOutputTokens?: number;
+  speedDurationMs?: number;
+  decodeOutputTokens?: number;
+  decodeDurationMs?: number;
+  ttftSumMs?: number;
+  ttftCount?: number;
 }
 
 export interface ProjectStat {
@@ -182,6 +188,8 @@ export interface ProjectStat {
   errors: number;
   /** 各来源在该项目下的总 Token（input + output） */
   bySource?: Record<string, number>;
+  /** 各原始模型在该项目下的总 Token（input + output） */
+  byModel?: Record<string, number>;
 }
 
 /** 供应商下单个模型的明细(前端展开行用) */
@@ -207,6 +215,12 @@ export interface ProviderModelStat {
   priced: boolean;
   /** 该供应商下该模型的错误请求数 */
   errors: number;
+  speedOutputTokens?: number;
+  speedDurationMs?: number;
+  decodeOutputTokens?: number;
+  decodeDurationMs?: number;
+  ttftSumMs?: number;
+  ttftCount?: number;
 }
 
 /** 按供应商(provider_id)汇总的统计;name 来自 zcode 配置文件,未收录时等于 providerId */
@@ -236,6 +250,12 @@ export interface ProviderStat {
   errors: number;
   /** 该供应商下各模型的明细,按总 tokens 降序 */
   models: ProviderModelStat[];
+  speedOutputTokens?: number;
+  speedDurationMs?: number;
+  decodeOutputTokens?: number;
+  decodeDurationMs?: number;
+  ttftSumMs?: number;
+  ttftCount?: number;
 }
 
 export interface RequestRow {
