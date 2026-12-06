@@ -33,9 +33,11 @@ const STEP_PLANNER_RESPONSE: u64 = 15;
 const STEP_ERROR_MESSAGE: u64 = 17;
 const STEP_CHECKPOINT: u64 = 23;
 
+const STATUS_RUNNING: i64 = 2;
 const STATUS_DONE: i64 = 3;
 const STATUS_CANCELED: i64 = 6;
 const STATUS_ERROR: i64 = 7;
+const STATUS_GENERATING: i64 = 8;
 const STATUS_INTERRUPTED: i64 = 12;
 
 /// 发现本机 Antigravity 根目录列表（桌面端 / CLI / IDE / backup）。
@@ -652,6 +654,12 @@ impl AntigravityIndexer {
                 }
             }
         }
+        // 按最新写入时间（db/wal 较大值）降序排列，确保 250ms 预算下高并发 swarm 活跃会话优先入库
+        out.sort_by(|a, b| {
+            let at = a.mtime.max(a.wal_mtime);
+            let bt = b.mtime.max(b.wal_mtime);
+            bt.cmp(&at).then_with(|| a.canonical.cmp(&b.canonical))
+        });
         out
     }
 
@@ -1375,8 +1383,69 @@ fn index_conversation_db(
             || next_err_msg.is_some()
             || step_err_msg.is_some()
             || (step_usages.is_empty() && gen_err_msg.is_some());
+        let is_in_flight_step = (s.status == STATUS_GENERATING || s.status == STATUS_RUNNING)
+            && !is_canceled
+            && !is_error_step;
 
         if step_usages.is_empty() {
+            // 正在生成的模型步骤（status=8/2，尚未写入 usage）：仅对会话尾部 10 分钟内的新鲜步骤写 running
+            if is_in_flight_step {
+                let has_later_model_step = raw_steps[i + 1..].iter().any(|ns| {
+                    ns.step_type == STEP_PLANNER_RESPONSE || ns.step_type == STEP_CHECKPOINT
+                });
+                let parse_now = now_ms();
+                if !has_later_model_step
+                    && created_ms.is_some()
+                    && parse_now >= started_at
+                    && parse_now - started_at <= 600_000
+                {
+                    let eff_enum = [
+                        step_model_enum,
+                        mi_enum,
+                        model_gen.map(|g| g.model_enum).unwrap_or(0),
+                    ]
+                    .into_iter()
+                    .find(|&e| e > 0)
+                    .unwrap_or(0);
+                    let model_id = resolve_model_id(
+                        &[
+                            model_gen.map(|g| g.response_model.as_str()).unwrap_or(""),
+                            mi_slug.as_str(),
+                            mi_name.as_str(),
+                            model_gen.map(|g| g.model_display_name.as_str()).unwrap_or(""),
+                            model_gen.map(|g| g.enum_name.as_str()).unwrap_or(""),
+                        ],
+                        eff_enum,
+                        learned_models,
+                    );
+                    model_rows.push(ModelRow {
+                        id: format!("{}:step:{}", file.session_id, s.idx),
+                        session_id: file.session_id.clone(),
+                        turn: turn_num,
+                        step: s.idx,
+                        model_id,
+                        provider_id: "google-gemini".to_string(),
+                        agent: session_agent.clone(),
+                        status: "running".to_string(),
+                        started_at,
+                        completed_at: None,
+                        duration_ms: None,
+                        ttft_ms: None,
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        cache_read_tokens: 0,
+                        cache_write_tokens: 0,
+                        reasoning_tokens: None,
+                        retry_count: 0,
+                        cancelled_by_user: 0,
+                        context_exceeded: 0,
+                        error_type: None,
+                        error_code: None,
+                        error_message: None,
+                    });
+                }
+                continue;
+            }
             // 无 usage 的失败/取消调用也要入库，保证健康页的错误/取消率准确
             if is_canceled || is_error_step {
                 let raw_err = next_err_msg.or(step_err_msg).or(gen_err_msg);
@@ -1713,7 +1782,8 @@ pub fn model_id_from_enum(id: u64) -> Option<&'static str> {
         1403..=1405 => Some("claude-sonnet-5-5"),
         1417..=1419 => Some("gemini-4-argon"),
         1427 | 1437 | 1438 => Some("gemini-4-carbon"),
-        1525..=1528 => Some("gemini-4-hydrogen"),
+        1525..=1528 | 1530 => Some("gemini-4-hydrogen"),
+        1535 => Some("gemini-4-neon"),
         1667 => Some("gemini-pro-orchestrator"),
         1669 => Some("gemini-flash-worker-agy"),
         1681 => Some("gemini-pro-orchestrator-argon"),
@@ -2884,6 +2954,55 @@ mod tests {
         );
 
         drop(qconn);
+        drop(idx);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn indexes_fresh_generating_step_as_running() {
+        let dir = temp_dir("in-flight");
+        let conv_dir = dir.join("conversations");
+        fs::create_dir_all(&conv_dir).unwrap();
+        let db_path = conv_dir.join("sess-live.db");
+        let src = Connection::open(&db_path).unwrap();
+        src.execute_batch(
+            "CREATE TABLE steps (
+                idx INTEGER PRIMARY KEY,
+                step_type INTEGER NOT NULL,
+                status INTEGER NOT NULL,
+                metadata BLOB,
+                error_details BLOB,
+                step_payload BLOB
+             );",
+        )
+        .unwrap();
+        let recent_sec = (now_ms() / 1000).saturating_sub(20) as u64;
+        let meta = [pb_bytes(1, &pb_ts(recent_sec, 0)), pb_varint(11, 1535)].concat();
+        src.execute(
+            "INSERT INTO steps(idx, step_type, status, metadata, error_details, step_payload)
+             VALUES(1, ?1, ?2, ?3, NULL, NULL)",
+            params![STEP_PLANNER_RESPONSE as i64, STATUS_GENERATING, meta],
+        )
+        .unwrap();
+        drop(src);
+
+        let idx_path = dir.join("index.sqlite");
+        let mut indexer = AntigravityIndexer::new(vec![dir.clone()], idx_path.clone());
+        let st = indexer.ensure_fresh(true).unwrap();
+        assert_eq!(st.requests, 1);
+
+        let idx = Connection::open(&idx_path).unwrap();
+        let (status, model_id, dur): (String, String, Option<i64>) = idx
+            .query_row(
+                "SELECT status, model_id, duration_ms FROM antigravity_model_usage WHERE session_id='sess-live'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "running");
+        assert_eq!(model_id, "gemini-4-neon");
+        assert_eq!(dur, None);
+
         drop(idx);
         let _ = fs::remove_dir_all(&dir);
     }

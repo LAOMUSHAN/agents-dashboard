@@ -382,8 +382,8 @@ pub fn get_token_rate(
         cache_read_in += row_cache_read_in;
         acc.cache_read_in += row_cache_read_in;
 
-        // 输出：有 TTFT 才摊到解码段；没有 TTFT 的请求只进总速度（忙碌并集），
-        // 不能把整段耗时当解码段，否则「解码速度」会退化成「总速度」。
+        // 输出：有 TTFT 才摊到解码段；没有 TTFT（或 TTFT >= duration）时按 [start, end]
+        // 线性摊分到总速度（避免跨窗口左边界时分子加 0、分母照加），但不计入解码速度。
         if ttft > 0 && duration > ttft {
             let overlap = overlap_ms(decode_start, end, window_from, now);
             let frac = overlap as f64 / (duration - ttft) as f64;
@@ -392,6 +392,12 @@ pub fn get_token_rate(
             acc.output_in += row_output_in;
             decode_output_in += row_output_in;
             decode_ms_total += overlap;
+        } else if duration > 0 {
+            let overlap = overlap_ms(start, end, window_from, now);
+            let frac = overlap as f64 / duration as f64;
+            let row_output_in = output as f64 * frac;
+            output_in += row_output_in;
+            acc.output_in += row_output_in;
         } else if start >= window_from && start < now {
             output_in += output as f64;
             acc.output_in += output as f64;
@@ -487,6 +493,13 @@ pub fn get_token_rate(
         requests,
         sessions: sessions.len() as i64,
         by_source,
+        in_flight_requests: 0,
+        in_flight_oldest_ms: None,
+        in_flight_by_source: Vec::new(),
+        estimated_active_ms: active_ms,
+        estimated_active_tokens_per_sec: None,
+        estimated_in_flight_output: 0,
+        estimated_concurrency: None,
     })
 }
 
@@ -1854,12 +1867,9 @@ pub fn get_error_stats(conn: &Connection, range: &Range) -> rusqlite::Result<Err
         groups: vec![],
     };
 
-    let (conds, params) = range_conds("mu.started_at", range);
-    let where_sql = if conds.is_empty() {
-        String::new()
-    } else {
-        format!("WHERE {}", conds.join(" AND "))
-    };
+    let (mut conds, params) = range_conds("mu.started_at", range);
+    conds.push("mu.status != 'running'".into());
+    let where_sql = format!("WHERE {}", conds.join(" AND "));
     let status_rows = query_rows(
         conn,
         &format!(
@@ -2032,12 +2042,9 @@ pub fn get_latency_stats(conn: &Connection, range: &Range) -> rusqlite::Result<V
 
 /// 活跃热力图:日期 × 小时的总 Token 与各来源拆分(本地时间,含所有状态——反映活跃度而非成功量)
 pub fn get_activity_heatmap(conn: &Connection, range: &Range) -> rusqlite::Result<Vec<HeatCell>> {
-    let (conds, params) = range_conds("mu.started_at", range);
-    let where_sql = if conds.is_empty() {
-        String::new()
-    } else {
-        format!("WHERE {}", conds.join(" AND "))
-    };
+    let (mut conds, params) = range_conds("mu.started_at", range);
+    conds.push("mu.status != 'running'".into());
+    let where_sql = format!("WHERE {}", conds.join(" AND "));
     let rows = query_rows(
         conn,
         &format!(
@@ -2276,6 +2283,36 @@ mod tests {
         assert_eq!(rate.decode_tokens_per_sec, 0.0);
         assert_eq!(rate.concurrency, 0.0);
         assert!(rate.by_source.is_empty());
+    }
+
+    /// 无 TTFT 或 TTFT >= duration 的跨窗口请求应按 [start, end] 线性摊分输出，
+    /// 不得出现「分母计了忙碌时长、分子输出为 0」的稀释，也不得污染解码速度。
+    #[test]
+    fn token_rate_linear_fallback_for_missing_or_capped_ttft() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE model_usage(
+                session_id TEXT, status TEXT, started_at INTEGER, duration_ms INTEGER,
+                time_to_first_token_ms INTEGER, input_tokens INTEGER, output_tokens INTEGER,
+                cache_read_input_tokens INTEGER, source TEXT,
+                call_count INTEGER NOT NULL DEFAULT 1
+            );
+            INSERT INTO model_usage(
+                session_id, status, started_at, duration_ms, time_to_first_token_ms,
+                input_tokens, output_tokens, cache_read_input_tokens, source
+            ) VALUES
+                -- 跨窗口左边界(window=[10000,20000])且 TTFT 为 NULL：[6000,16000] 占窗 6000/10000 = 0.6 -> 600 tok
+                ('s1','completed',6000,10000,NULL,100,1000,0,'claude'),
+                -- 跨窗口左边界且 TTFT == duration：[8000,18000] 占窗 8000/10000 = 0.8 -> 400 tok
+                ('s2','completed',8000,10000,10000,100,500,0,'antigravity');",
+        )
+        .unwrap();
+
+        let rate = get_token_rate(&conn, 10, 20_000).unwrap();
+        assert_eq!(rate.output_tokens, 1000);
+        assert_eq!(rate.active_ms, 8000);
+        assert!((rate.active_tokens_per_sec - 1000.0 / 8.0).abs() < 1e-9);
+        assert_eq!(rate.decode_tokens_per_sec, 0.0);
     }
 
     /// 直连真实库冒烟:model_usage.id 是 TEXT,行映射类型写错会在这里暴露

@@ -553,12 +553,26 @@ pub struct SourceRate {
     pub sessions: i64,
 }
 
+/// 单个来源当前在途（尚未落库）请求的纯事实统计与因果加权估算贡献。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceInFlight {
+    pub source: String,
+    pub requests: i64,
+    /// 该来源最早一条进行中请求已持续的毫秒数
+    pub oldest_ms: i64,
+    /// 窗口内由该来源在途请求贡献的估算输出 tokens（不含已落库实测值）
+    pub estimated_output_tokens: i64,
+    /// 窗口内该来源在途估算速率贡献（tok/s），分母为含在途请求的全体忙碌并集
+    pub estimated_tokens_per_sec: f64,
+}
+
 /// 实时 Token 速度：最近 `window_sec` 秒内，已完成调用的输出按「解码段与窗口的重叠
-/// 比例」摊分，再除以窗口内有调用在跑的墙钟并集。窗口长度等于前端设定的刷新间隔。
+/// 比例」摊分，再除以窗口内有调用在跑的墙钟并集。采样窗口与前端刷新间隔已解耦。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TokenRate {
-    /// 采样窗口长度（秒）
+    /// 实际生效的采样窗口长度（秒）
     pub window_sec: i64,
     /// 窗口起点 / 采样时刻（epoch ms）
     pub window_from: i64,
@@ -575,7 +589,7 @@ pub struct TokenRate {
     /// 窗口内有调用在跑的墙钟并集（毫秒）：从 started_at 到完成，含预填充段
     pub active_ms: i64,
     /// 总速度（tok/s）= 窗口内输出 ÷ 忙碌并集秒数，与总览「总速度」同口径，
-    /// 多会话并行时叠加，是顶栏主数字
+    /// 多会话并行时叠加，是顶栏纯实测主数字
     pub active_tokens_per_sec: f64,
     /// 解码速度 = Σ输出 ÷ Σ解码时长（不含预填充，不叠加并行；DSH 会话底栏同口径）
     pub decode_tokens_per_sec: f64,
@@ -584,9 +598,24 @@ pub struct TokenRate {
     /// 窗口内完成的调用数 / 其中的会话数
     pub requests: i64,
     pub sessions: i64,
-    /// 按来源拆分的贡献；顺序固定为 zcode → DSH → Claude。
+    /// 按来源拆分的贡献；顺序固定为 zcode → Codex → DSH → Claude → Antigravity → Hermes → MiMo。
     /// 没有调用的来源不会出现（前端按数据源范围补 0）。
     pub by_source: Vec<SourceRate>,
+    /// 当前尚未落库的进行中请求总数（纯事实计数，带 10 分钟防僵死守卫）
+    pub in_flight_requests: i64,
+    /// 最早一条进行中请求已持续的毫秒数（纯事实）；无在途请求时为 None
+    pub in_flight_oldest_ms: Option<i64>,
+    /// 按来源拆分的进行中请求明细（仅含 requests > 0 的来源）
+    pub in_flight_by_source: Vec<SourceInFlight>,
+    /// 含在途请求的总体忙碌墙钟并集（毫秒）；无在途请求时等于 `active_ms`
+    pub estimated_active_ms: i64,
+    /// 因果时长加权在途估算总速度（tok/s）= (实测输出 + 在途估算输出) ÷ 含在途忙碌并集；
+    /// 与 `active_tokens_per_sec`（100% 纯实测）严格分列。无在途请求时为 None。
+    pub estimated_active_tokens_per_sec: Option<f64>,
+    /// 窗口内纯粹由在途请求贡献的估算输出 tokens（不含已落库实测值）
+    pub estimated_in_flight_output: i64,
+    /// 含在途请求的平均并发；无在途请求时为 None
+    pub estimated_concurrency: Option<f64>,
 }
 
 /// 单个来源在区间内的总量。**不受当前来源筛选影响**：侧栏用它横向比较各来源，

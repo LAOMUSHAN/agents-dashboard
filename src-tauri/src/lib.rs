@@ -402,6 +402,7 @@ impl Inner {
         range: &types::Range,
         filter: SourceFilter,
         rate_window_sec: Option<i64>,
+        rate_window_auto: bool,
     ) -> Result<types::DashboardPayload, AppError> {
         let (versions, sources) = self.sync_all_sources(false);
         let names = self.provider_names();
@@ -451,13 +452,19 @@ impl Inner {
             .lock()
             .expect("analytics engine mutex poisoned");
         engine.sync_partitions(&self.index_path, versions)?;
+        let effective_rate_window = match rate_window {
+            Some(w) if rate_window_auto => {
+                Some(engine.suggest_rate_window_sec(filter, w.max(30), 180, rate_now))
+            }
+            other => other,
+        };
         Ok(engine.query_dashboard(
             versions,
             range,
             filter,
             &self.pricing_path,
             &names,
-            rate_window,
+            effective_rate_window,
             rate_now,
             sources,
             capabilities,
@@ -466,18 +473,21 @@ impl Inner {
 }
 
 /// 一次刷新只走一个命令：14 个查询在同一个阻塞任务里跑完，避免 14 次 IPC 往返。
-/// `rateWindowSec` 是顶栏实时速度的采样窗口，等于界面上的刷新间隔。
+/// `rateWindowSec` 是顶栏实时速度的采样窗口；`rateWindowAuto=true` 时按近 15 分钟
+/// 已完成请求时长 p90 自动量化到 30/60/120/180s 阶梯（与刷新周期解耦）。
 #[tauri::command]
 async fn get_dashboard(
     state: tauri::State<'_, AppState>,
     range: types::Range,
     source: Option<SourceFilter>,
     rate_window_sec: Option<i64>,
+    rate_window_auto: Option<bool>,
 ) -> Result<types::DashboardPayload, AppError> {
     let inner = state.inner.clone();
     let filter = source.unwrap_or_default();
+    let auto = rate_window_auto.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
-        inner.query_dashboard(&range, filter, rate_window_sec)
+        inner.query_dashboard(&range, filter, rate_window_sec, auto)
     })
     .await
     .map_err(|e| AppError::Task(e.to_string()))?

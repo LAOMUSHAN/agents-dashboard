@@ -180,6 +180,13 @@ struct CompactToolRow {
     has_duration: bool,
 }
 
+#[derive(Clone, Copy)]
+struct InFlightRow {
+    started_at: i64,
+    raw_session_idx: u32,
+    model_idx: u16,
+}
+
 #[derive(Clone)]
 struct ErrorInfo {
     error_type: Option<String>,
@@ -197,6 +204,8 @@ struct PartitionData {
     tool_names: Vec<String>,
     errors: Vec<ErrorInfo>,
     rows: Vec<CompactModelRow>,
+    /// 尚未落库的进行中请求（独立存放，绝不污染 summary / trend / cost / errors / latency / activity）
+    in_flight: Vec<InFlightRow>,
     tools: Vec<CompactToolRow>,
 }
 
@@ -212,6 +221,7 @@ impl PartitionData {
             tool_names: Vec::new(),
             errors: Vec::new(),
             rows: Vec::new(),
+            in_flight: Vec::new(),
             tools: Vec::new(),
         }
     }
@@ -1854,6 +1864,61 @@ impl AnalyticsEngine {
         }
     }
 
+    /// 按近 15 分钟已完成请求时长 p90 自动建议采样窗口（量化到 30/60/120/180s 阶梯）。
+    /// 在调用 `compute_token_rate` 之前执行，避开「当前 30s 窗口内可见请求 p90」的鸡生蛋与幸存者偏差，
+    /// 同时保持 `compute_token_rate` 与 `queries::get_token_rate` 的纯函数对账不变式。
+    pub fn suggest_rate_window_sec(
+        &self,
+        filter: SourceFilter,
+        floor_sec: i64,
+        cap_sec: i64,
+        now: i64,
+    ) -> i64 {
+        const LOOKBACK_MS: i64 = 15 * 60 * 1000;
+        const PRE_MARGIN_MS: i64 = 10 * 60 * 1000;
+        const STEPS: [i64; 4] = [30, 60, 120, 180];
+
+        let cap = cap_sec.clamp(30, 300);
+        let floor = floor_sec.clamp(1, cap);
+        let lookback_from = now - LOOKBACK_MS;
+        let lower = lookback_from - PRE_MARGIN_MS;
+
+        let mut durations: Vec<i64> = Vec::new();
+        for part in &self.partitions {
+            if !filter.includes(part.part_id.source()) || part.rows.is_empty() {
+                continue;
+            }
+            let lo = part.rows.partition_point(|r| r.started_at < lower);
+            let hi = part.rows.partition_point(|r| r.started_at < now);
+            for r in &part.rows[lo..hi] {
+                if r.status != STATUS_COMPLETED || r.call_count != 1 {
+                    continue;
+                }
+                let d = r.duration().unwrap_or(0);
+                if d <= 0 {
+                    continue;
+                }
+                let end = r.started_at + d;
+                if end > lookback_from && end <= now {
+                    durations.push(d);
+                }
+            }
+        }
+        if durations.len() < 5 {
+            return floor;
+        }
+        durations.sort_unstable();
+        let p90_ms = durations[(durations.len() * 9) / 10];
+        let p90_sec = (p90_ms + 999) / 1000;
+        let target = p90_sec.clamp(floor, cap);
+        for s in STEPS {
+            if s >= target && s <= cap {
+                return s;
+            }
+        }
+        cap
+    }
+
     /// 实时 Token 速度（二分定位 24h 窗口，典型耗时 < 0.05 ms）
     pub fn compute_token_rate(&self, filter: SourceFilter, window_sec: i64, now: i64) -> TokenRate {
         let window_sec = window_sec.clamp(1, 86_400);
@@ -1933,6 +1998,14 @@ impl AnalyticsEngine {
                     acc.output_in += row_output_in;
                     decode_output_in += row_output_in;
                     decode_ms_total += overlap;
+                } else if duration > 0 {
+                    // 无 TTFT 或 TTFT >= duration：按整个 [start, end] 线性摊分到总速度，
+                    // 避免跨窗口左边界时分子加 0、分母照加；不写入 decode_* 以免解码速度退化为总速度。
+                    let overlap = overlap_ms(start, end, window_from, now);
+                    let frac = overlap as f64 / duration as f64;
+                    let row_output_in = r.output_tokens as f64 * frac;
+                    output_in += row_output_in;
+                    acc.output_in += row_output_in;
                 } else if start >= window_from && start < now {
                     output_in += r.output_tokens as f64;
                     acc.output_in += r.output_tokens as f64;
@@ -1947,24 +2020,122 @@ impl AnalyticsEngine {
             }
         }
 
-        busy_spans.sort_unstable();
-        let mut active_ms = 0i64;
-        let mut cur: Option<(i64, i64)> = None;
-        for (a, b) in busy_spans {
-            match cur {
-                None => cur = Some((a, b)),
-                Some((ca, cb)) => {
-                    if a <= cb {
-                        cur = Some((ca, cb.max(b)));
-                    } else {
-                        active_ms += cb - ca;
-                        cur = Some((a, b));
-                    }
+        let mut est_busy_spans = busy_spans.clone();
+        let mut est_busy_ms_total = busy_ms_total;
+
+        let active_ms = union_span_ms(&mut busy_spans);
+
+        // Phase 2A + 2B：收集 10 分钟内新鲜在途请求，并按模型近期「时长加权解码速率」做严格因果在途估算
+        const MAX_INFLIGHT_MS: i64 = 10 * 60 * 1000;
+        let mut live_in_flight: Vec<(usize, usize, InFlightRow)> = Vec::new();
+        for (pidx, part) in self.partitions.iter().enumerate() {
+            let src_id = part.part_id.source();
+            if !filter.includes(src_id) || part.in_flight.is_empty() {
+                continue;
+            }
+            let src_idx = part.part_id.source_idx();
+            let hi_now = part.rows.partition_point(|r| r.started_at < now);
+            for &inf in &part.in_flight {
+                if inf.started_at <= 0
+                    || inf.started_at >= now
+                    || now - inf.started_at > MAX_INFLIGHT_MS
+                {
+                    continue;
                 }
+                // 防僵死二次守卫：若同会话已有更晚开始的落库请求，说明该在途记录已被推进覆盖
+                let lo_after = part.rows[..hi_now].partition_point(|r| r.started_at <= inf.started_at);
+                let superseded = part.rows[lo_after..hi_now]
+                    .iter()
+                    .any(|r| r.raw_session_idx == inf.raw_session_idx);
+                if superseded {
+                    continue;
+                }
+                live_in_flight.push((pidx, src_idx, inf));
             }
         }
-        if let Some((ca, cb)) = cur {
-            active_ms += cb - ca;
+
+        let mut in_flight_requests = 0i64;
+        let mut in_flight_oldest_ms: Option<i64> = None;
+        let mut in_flight_by_source: Vec<SourceInFlight> = Vec::new();
+        let mut estimated_active_ms = active_ms;
+        let mut estimated_active_tokens_per_sec: Option<f64> = None;
+        let mut estimated_in_flight_output = 0i64;
+        let mut estimated_concurrency: Option<f64> = None;
+
+        if !live_in_flight.is_empty() {
+            // 仅为存在活跃在途请求的分区构建严格因果的时长加权解码速率表
+            let mut rate_tables: HashMap<usize, (HashMap<u16, (f64, i64)>, (f64, i64))> =
+                HashMap::new();
+            for &(pidx, _, _) in &live_in_flight {
+                rate_tables
+                    .entry(pidx)
+                    .or_insert_with(|| build_causal_model_rates(&self.partitions[pidx], now));
+            }
+
+            #[derive(Default)]
+            struct InFlightAcc {
+                requests: i64,
+                oldest_ms: i64,
+                est_out: f64,
+            }
+            let mut inf_by_src: [Option<InFlightAcc>; 7] = Default::default();
+            let mut est_in_flight_out = 0.0f64;
+
+            for &(pidx, src_idx, inf) in &live_in_flight {
+                let elapsed = (now - inf.started_at).max(0);
+                in_flight_requests += 1;
+                in_flight_oldest_ms = Some(match in_flight_oldest_ms {
+                    Some(cur) => cur.max(elapsed),
+                    None => elapsed,
+                });
+                let ia = inf_by_src[src_idx].get_or_insert_with(InFlightAcc::default);
+                ia.requests += 1;
+                ia.oldest_ms = ia.oldest_ms.max(elapsed);
+
+                let (per_model, fallback_rate) = &rate_tables[&pidx];
+                let (rate_tps, med_ttft_ms) = per_model
+                    .get(&inf.model_idx)
+                    .copied()
+                    .unwrap_or(*fallback_rate);
+                let dec_start = inf.started_at + med_ttft_ms;
+                let ov_dec = overlap_ms(dec_start, now, window_from, now);
+                if ov_dec > 0 && rate_tps > 0.0 {
+                    let est_o = rate_tps * (ov_dec as f64 / 1000.0);
+                    est_in_flight_out += est_o;
+                    ia.est_out += est_o;
+                }
+
+                let bs = inf.started_at.max(window_from);
+                if now > bs {
+                    est_busy_spans.push((bs, now));
+                    est_busy_ms_total += now - bs;
+                }
+            }
+
+            estimated_active_ms = union_span_ms(&mut est_busy_spans);
+            let est_active_secs = estimated_active_ms as f64 / 1000.0;
+            estimated_in_flight_output = est_in_flight_out.round() as i64;
+            if est_active_secs > 0.0 {
+                estimated_active_tokens_per_sec =
+                    Some((output_in + est_in_flight_out) / est_active_secs);
+                estimated_concurrency = Some(est_busy_ms_total as f64 / estimated_active_ms as f64);
+            }
+
+            for (sidx, opt) in inf_by_src.into_iter().enumerate() {
+                if let Some(ia) = opt {
+                    in_flight_by_source.push(SourceInFlight {
+                        source: source_from_index(sidx).as_str().to_string(),
+                        requests: ia.requests,
+                        oldest_ms: ia.oldest_ms,
+                        estimated_output_tokens: ia.est_out.round() as i64,
+                        estimated_tokens_per_sec: if est_active_secs > 0.0 {
+                            ia.est_out / est_active_secs
+                        } else {
+                            0.0
+                        },
+                    });
+                }
+            }
         }
 
         let input_tokens = input_in.round() as i64;
@@ -2023,6 +2194,13 @@ impl AnalyticsEngine {
             requests,
             sessions: sessions.len() as i64,
             by_source: by_source_vec,
+            in_flight_requests,
+            in_flight_oldest_ms,
+            in_flight_by_source,
+            estimated_active_ms,
+            estimated_active_tokens_per_sec,
+            estimated_in_flight_output,
+            estimated_concurrency,
         }
     }
 
@@ -2997,6 +3175,8 @@ fn load_partition(
     part.projects.push(String::new());
 
     let call_col = if has_call_count { "call_count" } else { "1" };
+    // 仅 Claude 分区追踪每会话最新落库 started_at，用于 O(1) 筛出尾部未匹配的 claude_api_request
+    let mut claude_max_mu_start: HashMap<String, i64> = HashMap::new();
     let mu_sql = format!(
         "SELECT session_id, model_id, provider_id, agent, status,
                 started_at, duration_ms, time_to_first_token_ms,
@@ -3027,6 +3207,32 @@ fn load_partition(
             let cancelled_by_user: i64 = r.get::<_, Option<i64>>(14)?.unwrap_or(0);
             let context_exceeded: i64 = r.get::<_, Option<i64>>(15)?.unwrap_or(0);
             let call_count: i64 = r.get::<_, Option<i64>>(19)?.unwrap_or(1);
+
+            if part_id == PartId::Claude {
+                let entry = claude_max_mu_start.entry(sid.clone()).or_insert(0);
+                if started_at > *entry {
+                    *entry = started_at;
+                }
+            }
+
+            if status_str == "running" {
+                let (_, raw_session_idx, _, _) =
+                    sessions.resolve(prefix, &sid, &mut extra_roots, &mut extra_raws);
+                let model_idx = if let Some(&idx) = model_intern.get(&model_id) {
+                    idx
+                } else {
+                    let idx = part.models.len() as u16;
+                    part.models.push(model_id);
+                    model_intern.insert(part.models[idx as usize].clone(), idx);
+                    idx
+                };
+                part.in_flight.push(InFlightRow {
+                    started_at,
+                    raw_session_idx,
+                    model_idx,
+                });
+                continue;
+            }
 
             let status = match status_str.as_str() {
                 "completed" => STATUS_COMPLETED,
@@ -3140,6 +3346,70 @@ fn load_partition(
         }
     }
     part.rows.sort_unstable_by_key(|r| r.started_at);
+
+    // Claude 在途感知：线性扫描 claude_api_request（每会话只留最新一条），仅对晚于最新落库行的极少数候选校验 request_ref
+    if part_id == PartId::Claude {
+        let mut latest_api_by_sess: HashMap<String, (String, i64, String)> = HashMap::new();
+        if let Ok(mut st) = conn.prepare(
+            "SELECT id, session_id, started_at, COALESCE(model, 'unknown') FROM claude_api_request",
+        ) {
+            if let Ok(mut q) = st.query([]) {
+                while let Ok(Some(r)) = q.next() {
+                    let (Ok(id), Ok(sid), Ok(started_at), Ok(model)) = (
+                        r.get::<_, String>(0),
+                        r.get::<_, String>(1),
+                        r.get::<_, i64>(2),
+                        r.get::<_, String>(3),
+                    ) else {
+                        continue;
+                    };
+                    match latest_api_by_sess.get_mut(&sid) {
+                        Some(cur) => {
+                            if started_at >= cur.1 {
+                                *cur = (id, started_at, model);
+                            }
+                        }
+                        None => {
+                            latest_api_by_sess.insert(sid, (id, started_at, model));
+                        }
+                    }
+                }
+            }
+        }
+        if !latest_api_by_sess.is_empty() {
+            let mut check_ref = conn
+                .prepare("SELECT 1 FROM claude_model_usage WHERE request_ref = ?1 LIMIT 1")
+                .ok();
+            for (sid, (req_id, started_at, model_id)) in latest_api_by_sess {
+                let max_mu = claude_max_mu_start.get(&sid).copied().unwrap_or(0);
+                if started_at < max_mu {
+                    continue;
+                }
+                let matched = check_ref
+                    .as_mut()
+                    .and_then(|st| st.query_row([&req_id], |_| Ok(())).ok())
+                    .is_some();
+                if matched {
+                    continue;
+                }
+                let (_, raw_session_idx, _, _) =
+                    sessions.resolve(prefix, &sid, &mut extra_roots, &mut extra_raws);
+                let model_idx = if let Some(&idx) = model_intern.get(&model_id) {
+                    idx
+                } else {
+                    let idx = part.models.len() as u16;
+                    part.models.push(model_id);
+                    model_intern.insert(part.models[idx as usize].clone(), idx);
+                    idx
+                };
+                part.in_flight.push(InFlightRow {
+                    started_at,
+                    raw_session_idx,
+                    model_idx,
+                });
+            }
+        }
+    }
 
     // 加载 tool_usage
     let mut tool_intern: HashMap<String, u16> = HashMap::new();
@@ -3340,6 +3610,106 @@ fn percentile(sorted: &[i64], p: f64) -> Option<i64> {
 #[inline]
 fn overlap_ms(a: i64, b: i64, lo: i64, hi: i64) -> i64 {
     (b.min(hi) - a.max(lo)).max(0)
+}
+
+fn union_span_ms(spans: &mut [(i64, i64)]) -> i64 {
+    if spans.is_empty() {
+        return 0;
+    }
+    spans.sort_unstable();
+    let mut active_ms = 0i64;
+    let mut cur = spans[0];
+    for &(a, b) in &spans[1..] {
+        if a <= cur.1 {
+            cur.1 = cur.1.max(b);
+        } else {
+            active_ms += cur.1 - cur.0;
+            cur = (a, b);
+        }
+    }
+    active_ms + (cur.1 - cur.0)
+}
+
+/// 严格因果（仅使用 completed_at <= now 的已完成行）构建单分区的「时长加权解码速率」表：
+/// 返回 `(model_idx -> (weighted_decode_tps, median_ttft_ms), partition_fallback)`。
+/// 刻意使用时长加权 `Σoutput / Σ(duration - ttft)` 而非未加权均值/中位数，
+/// 避免短请求极短解码段造成 +40%~50% 的系统性高估。
+fn build_causal_model_rates(
+    part: &PartitionData,
+    now: i64,
+) -> (HashMap<u16, (f64, i64)>, (f64, i64)) {
+    const DEFAULT_TPS: f64 = 50.0;
+    const DEFAULT_TTFT_MS: i64 = 3_000;
+    const WINDOW_24H_MS: i64 = 86_400_000;
+
+    let hi = part.rows.partition_point(|r| r.started_at < now);
+    let mut lo = part.rows[..hi].partition_point(|r| r.started_at < now - WINDOW_24H_MS);
+    if hi.saturating_sub(lo) < 5 {
+        lo = hi.saturating_sub(200);
+    }
+
+    #[derive(Default)]
+    struct ModelRateAcc {
+        count: usize,
+        out_sum: i64,
+        dec_ms_sum: i64,
+        ttfts: Vec<i64>,
+    }
+
+    let mut by_model: HashMap<u16, ModelRateAcc> = HashMap::new();
+    let mut part_out = 0i64;
+    let mut part_dec_ms = 0i64;
+    let mut part_ttfts: Vec<i64> = Vec::new();
+
+    for r in &part.rows[lo..hi] {
+        if r.status != STATUS_COMPLETED || r.call_count != 1 || r.output_tokens <= 0 {
+            continue;
+        }
+        let d = r.duration().unwrap_or(0);
+        if d <= 0 || r.started_at + d > now {
+            continue;
+        }
+        let tt = r.ttft().unwrap_or(0);
+        let dec_ms = if tt > 0 && d > tt { d - tt } else { d };
+        let entry = by_model.entry(r.model_idx).or_default();
+        entry.count += 1;
+        entry.out_sum += r.output_tokens;
+        entry.dec_ms_sum += dec_ms;
+        if tt > 0 && d > tt {
+            entry.ttfts.push(tt);
+            part_ttfts.push(tt);
+        }
+        part_out += r.output_tokens;
+        part_dec_ms += dec_ms;
+    }
+
+    let median_tail30 = |v: &[i64]| -> Option<i64> {
+        if v.is_empty() {
+            return None;
+        }
+        let start = v.len().saturating_sub(30);
+        let mut slice: Vec<i64> = v[start..].to_vec();
+        slice.sort_unstable();
+        Some(slice[slice.len() / 2])
+    };
+
+    let part_tps = if part_dec_ms > 0 {
+        part_out as f64 / (part_dec_ms as f64 / 1000.0)
+    } else {
+        DEFAULT_TPS
+    };
+    let part_ttft = median_tail30(&part_ttfts).unwrap_or(DEFAULT_TTFT_MS);
+    let fallback = (part_tps, part_ttft);
+
+    let mut per_model = HashMap::new();
+    for (midx, acc) in by_model {
+        if acc.count >= 3 && acc.dec_ms_sum > 0 {
+            let tps = acc.out_sum as f64 / (acc.dec_ms_sum as f64 / 1000.0);
+            let ttft = median_tail30(&acc.ttfts).unwrap_or(part_ttft);
+            per_model.insert(midx, (tps, ttft));
+        }
+    }
+    (per_model, fallback)
 }
 
 fn hash_provider_names(names: &HashMap<String, String>) -> u64 {
@@ -3633,5 +4003,134 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn make_row(
+        started_at: i64,
+        duration_ms: i64,
+        ttft_ms: Option<i64>,
+        output_tokens: i64,
+        model_idx: u16,
+        raw_session_idx: u32,
+    ) -> CompactModelRow {
+        let mut flags = FLAG_HAS_SESSION | FLAG_HAS_DURATION | FLAG_HAS_OUTPUT;
+        if ttft_ms.is_some() {
+            flags |= FLAG_HAS_TTFT;
+        }
+        CompactModelRow {
+            started_at,
+            duration_ms,
+            ttft_ms: ttft_ms.unwrap_or(0),
+            input_tokens: 100,
+            output_tokens,
+            reasoning_tokens: 0,
+            cache_read: 0,
+            cache_write: 0,
+            call_count: 1,
+            raw_session_idx,
+            root_session_idx: raw_session_idx,
+            project_idx: 0,
+            error_idx: NO_ERROR_IDX,
+            model_idx,
+            provider_idx: 0,
+            agent_idx: 0,
+            status: STATUS_COMPLETED,
+            flags,
+        }
+    }
+
+    /// 验证自动窗口按近 15 分钟已完成请求时长 p90 量化到 [30, 60, 120, 180]s，
+    /// 短请求源不无谓扩窗，长请求 swarm 场景自动放宽且不依赖当前 30s 窗口内是否可见。
+    #[test]
+    fn suggest_rate_window_adapts_by_recent_15m_p90() {
+        let mut engine = AnalyticsEngine::new();
+        let now = 2_000_000i64;
+
+        // DSH: 6 条短请求（5s–12s）-> 自动保持 30s
+        let dsh_part = &mut engine.partitions[PartId::Dsh as usize];
+        dsh_part.models.push("m-fast".into());
+        for i in 0..6 {
+            dsh_part
+                .rows
+                .push(make_row(now - 300_000 + i * 20_000, 5_000 + i * 1_000, Some(1_000), 500, 0, i as u32));
+        }
+        assert_eq!(engine.suggest_rate_window_sec(SourceFilter::Dsh, 30, 180, now), 30);
+
+        // Antigravity: 10 条含长请求的 swarm 历史（p90 = 110s），且最近 30s 内无已完成请求 -> 仍能自动扩至 120s
+        let ag_part = &mut engine.partitions[PartId::Antigravity as usize];
+        ag_part.models.push("gemini-4-neon".into());
+        let durs = [6_000, 8_000, 10_000, 15_000, 20_000, 35_000, 60_000, 80_000, 95_000, 110_000];
+        for (i, &d) in durs.iter().enumerate() {
+            ag_part.rows.push(make_row(
+                now - 500_000 + (i as i64) * 30_000,
+                d,
+                Some(4_000),
+                10_000,
+                0,
+                i as u32,
+            ));
+        }
+        ag_part.rows.sort_unstable_by_key(|r| r.started_at);
+        assert_eq!(engine.suggest_rate_window_sec(SourceFilter::Antigravity, 30, 180, now), 120);
+
+        // 样本不足 5 条时回退 floor_sec
+        assert_eq!(engine.suggest_rate_window_sec(SourceFilter::Claude, 30, 180, now), 30);
+    }
+
+    /// 验证 Phase 2A（纯事实在途计数 + 10min 僵死守卫 + 同会话推进覆写守卫）
+    /// 与 Phase 2B（因果时长加权解码速率估算，且绝不污染纯实测 active_tokens_per_sec）。
+    #[test]
+    fn token_rate_in_flight_factual_and_causal_weighted_estimation() {
+        let mut engine = AnalyticsEngine::new();
+        let now = 5_000_000i64;
+        let ag_part = &mut engine.partitions[PartId::Antigravity as usize];
+        ag_part.models.push("gemini-4-neon".into());
+
+        // 构造历史已完成行：2 条短请求（解码 1s 输出 400 -> 400 tok/s）+ 2 条长请求（解码 100s 输出 10000 -> 100 tok/s）
+        // 若用未加权均值会畸高到 250 tok/s；时长加权应为 (800 + 20000) / (2 + 200) = 102.97 tok/s
+        ag_part.rows.push(make_row(now - 400_000, 5_000, Some(4_000), 400, 0, 1));
+        ag_part.rows.push(make_row(now - 380_000, 5_000, Some(4_000), 400, 0, 2));
+        ag_part.rows.push(make_row(now - 300_000, 105_000, Some(5_000), 10_000, 0, 3));
+        ag_part.rows.push(make_row(now - 250_000, 105_000, Some(5_000), 10_000, 0, 4));
+        // 会话 99 已有一条更新的已完成请求（用于验证同会话推进守卫）
+        ag_part.rows.push(make_row(now - 100_000, 5_000, Some(1_000), 200, 0, 99));
+        ag_part.rows.sort_unstable_by_key(|r| r.started_at);
+
+        // 3 条在途候选：
+        // 1) 活跃在途（会话 10，已跑 60s）-> 应计入
+        ag_part.in_flight.push(InFlightRow {
+            started_at: now - 60_000,
+            raw_session_idx: 10,
+            model_idx: 0,
+        });
+        // 2) 陈旧僵死（已超 10min）-> 应过滤
+        ag_part.in_flight.push(InFlightRow {
+            started_at: now - 700_000,
+            raw_session_idx: 11,
+            model_idx: 0,
+        });
+        // 3) 已被同会话 99 更新请求推进覆盖 -> 应过滤
+        ag_part.in_flight.push(InFlightRow {
+            started_at: now - 120_000,
+            raw_session_idx: 99,
+            model_idx: 0,
+        });
+
+        let rate = engine.compute_token_rate(SourceFilter::Antigravity, 30, now);
+        // 30s 窗口内没有已完成行 -> 纯实测必须严格为 0
+        assert_eq!(rate.active_tokens_per_sec, 0.0);
+        assert_eq!(rate.output_tokens, 0);
+        assert_eq!(rate.requests, 0);
+        // 纯事实在途计数只留 1 条有效在途（60s）
+        assert_eq!(rate.in_flight_requests, 1);
+        assert_eq!(rate.in_flight_oldest_ms, Some(60_000));
+        assert_eq!(rate.in_flight_by_source.len(), 1);
+        assert_eq!(rate.in_flight_by_source[0].source, "antigravity");
+        assert_eq!(rate.in_flight_by_source[0].requests, 1);
+        // 因果时长加权估算：~102.97 tok/s（绝不会被短请求拉偏到 250）
+        let est = rate.estimated_active_tokens_per_sec.expect("should estimate");
+        assert!(est > 95.0 && est < 115.0, "expected duration-weighted ~103 tok/s, got {est}");
+        assert_eq!(rate.estimated_active_ms, 30_000);
+        assert!(rate.estimated_in_flight_output > 2800 && rate.estimated_in_flight_output < 3400);
     }
 }

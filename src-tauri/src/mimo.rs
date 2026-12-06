@@ -649,6 +649,7 @@ fn read_mimo_source(path: &Path) -> Result<(Vec<SessionRow>, Vec<ModelRow>, Vec<
             let completed = v.pointer("/time/completed").and_then(Value::as_i64);
 
             // 状态与错误解析
+            let parse_now = now_ms();
             let (status, cancelled_by_user, error_type, error_code, error_message) =
                 if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
                     let ename = err
@@ -669,6 +670,15 @@ fn read_mimo_source(path: &Path) -> Result<(Vec<SessionRow>, Vec<ModelRow>, Vec<
                         ("cancelled".to_string(), 1, Some(ename), ecode, emsg)
                     } else {
                         ("error".to_string(), 0, Some(ename), ecode, emsg)
+                    }
+                } else if completed.is_none() {
+                    // 未写入完成时间戳：10 分钟内新鲜消息视作进行中（running），避免误混入 completed
+                    if created > 0 && parse_now >= created && parse_now - created <= MAX_LLM_DURATION_MS {
+                        ("running".to_string(), 0, None, None, None)
+                    } else if output == 0 && raw_input == 0 {
+                        continue;
+                    } else {
+                        ("completed".to_string(), 0, None, None, None)
                     }
                 } else {
                     ("completed".to_string(), 0, None, None, None)
@@ -855,5 +865,48 @@ mod tests {
             )
             .unwrap();
         assert_eq!((status.as_str(), cancelled), ("cancelled", 1));
+    }
+
+    #[test]
+    fn marks_fresh_unfinished_message_as_running() {
+        let dir = temp_dir("in-flight");
+        let src = dir.join("mimocode.db");
+        let idx = dir.join("index.sqlite");
+        let conn = Connection::open(&src).unwrap();
+        let recent = now_ms() - 10_000;
+        conn.execute_batch(
+            "CREATE TABLE session(id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT);
+             CREATE TABLE claude_import(source_uuid TEXT PRIMARY KEY, session_id TEXT NOT NULL);
+             CREATE TABLE external_import(source TEXT, source_key TEXT, session_id TEXT NOT NULL);
+             CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
+             CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, data TEXT);
+             INSERT INTO session VALUES('s1', NULL, 'C:\\proj', 'live');",
+        )
+        .unwrap();
+        let msg = format!(
+            r#"{{"role":"assistant","modelID":"mimo-v2.5-pro","providerID":"xiaomi","tokens":{{"input":0,"output":0}},"time":{{"created":{recent}}}}}"#
+        );
+        conn.execute(
+            "INSERT INTO message VALUES('m-live', 's1', ?1, ?2)",
+            params![recent, msg],
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut indexer = MimoIndexer::new(src, idx.clone());
+        indexer.ensure_fresh(true).unwrap();
+
+        let iconn = Connection::open(&idx).unwrap();
+        let (status, dur): (String, Option<i64>) = iconn
+            .query_row(
+                "SELECT status, duration_ms FROM mimo_model_usage WHERE id = 'm-live'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "running");
+        assert_eq!(dur, None);
+        drop(iconn);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

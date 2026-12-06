@@ -42,9 +42,19 @@ function resolveRange(range: Range): { from?: number; to?: number } {
 export const api = {
   // 一次刷新只打一个命令:14 组面板数据在同一个数据库快照里返回
   // source: "all" | "zcode" | "dsh" | "claude"；缺省全部
-  // rateWindowSec: 顶栏实时速度的采样窗口（秒），通常等于刷新间隔
-  dashboard: (range: Range, source: SourceFilter = "all", rateWindowSec?: number) =>
-    invoke<DashboardPayload>("get_dashboard", { range: resolveRange(range), source, rateWindowSec }),
+  // rateWindowSec: 顶栏实时速度的采样窗口（秒）；rateWindowAuto=true 时由后端按近 15m p90 自动适配
+  dashboard: (
+    range: Range,
+    source: SourceFilter = "all",
+    rateWindowSec?: number,
+    rateWindowAuto?: boolean,
+  ) =>
+    invoke<DashboardPayload>("get_dashboard", {
+      range: resolveRange(range),
+      source,
+      rateWindowSec,
+      rateWindowAuto,
+    }),
   summary: (range: Range) => invoke<Summary>("get_summary", { range: resolveRange(range) }),
   trend: (range: Range, source: SourceFilter = "all", granularity?: TrendGranularity) =>
     invoke<TrendPoint[]>("get_trend", { range: resolveRange(range), source, granularity }),

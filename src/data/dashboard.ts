@@ -26,6 +26,7 @@ export const dashboardKeys = {
       request.customFrom,
       request.customTo,
       request.rateWindowSec,
+      request.rateWindowAuto,
     ] as const,
   /** 非默认粒度的按需趋势查询（挂在 "dashboard" 根下，刷新/改价时自动同步失效） */
   trendGrain: (
@@ -70,7 +71,12 @@ export function dashboardQuery(request: DashboardRequest) {
     // 上一个快照（含它自己的 request），视图因此不会拿新范围去套旧数据。
     queryFn: async (): Promise<DashboardSnapshot> => ({
       request,
-      data: await api.dashboard(request.range, request.source, request.rateWindowSec),
+      data: await api.dashboard(
+        request.range,
+        request.source,
+        request.rateWindowSec,
+        request.rateWindowAuto,
+      ),
     }),
     placeholderData: keepPreviousData,
   });

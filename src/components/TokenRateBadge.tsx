@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { SourceFilter, SourceStatus, TokenRate } from "../../shared/types";
+import type { RateWindowMode, SourceFilter, SourceStatus, TokenRate } from "../../shared/types";
 import { fmtTimestamp, fmtTokens } from "../format";
 import { SOURCE_ORDER, SOURCE_REGISTRY } from "@/lib/sourceRegistry";
 import { Hint } from "./ui/hint";
@@ -7,6 +7,14 @@ import { cn } from "@/lib/utils";
 
 const PATH_SCALE = 1000;
 const CLOSE_DURATION_MS = 120; // 数据到达后补满最后一小段至 100% 的闭环时长
+
+const WINDOW_MODE_OPTIONS: { value: RateWindowMode; label: string }[] = [
+  { value: "auto", label: "自动" },
+  { value: 30, label: "30s" },
+  { value: 60, label: "1m" },
+  { value: 120, label: "2m" },
+  { value: 300, label: "5m" },
+];
 
 /**
  * 顶栏实时 Token 速度（总速度口径）+ 描边倒计时进度环。
@@ -42,7 +50,11 @@ const CLOSE_DURATION_MS = 120; // 数据到达后补满最后一小段至 100% �
  */
 export function TokenRateBadge({
   rate,
-  windowSec,
+  refreshSec,
+  rateWindowMode = "auto",
+  onRateWindowModeChange,
+  includeInFlightEst = false,
+  onIncludeInFlightEstChange,
   scope = "all",
   sources = [],
   dataUpdatedAt,
@@ -50,8 +62,14 @@ export function TokenRateBadge({
   pending,
 }: {
   rate: TokenRate | null;
-  /** 采样窗口（秒）= 当前刷新间隔 */
-  windowSec: number;
+  /** 轮询刷新周期（秒）：仅驱动描边进度环与倒计时，与采样窗口彻底解耦 */
+  refreshSec: number;
+  /** 采样窗口模式（自动或固定秒数） */
+  rateWindowMode?: RateWindowMode;
+  onRateWindowModeChange?: (mode: RateWindowMode) => void;
+  /** 是否在 UI 中叠加展示因果时长加权在途估算（默认关，带 ~ 前缀与实测严格区分） */
+  includeInFlightEst?: boolean;
+  onIncludeInFlightEstChange?: (next: boolean) => void;
   /** 当前数据源范围：决定弹窗里列出哪些来源 */
   scope?: SourceFilter;
   /** 各来源可用性；未接入的来源显示「未接入」而不是 0 */
@@ -74,35 +92,72 @@ export function TokenRateBadge({
     }
   }, [rate, displayRate]);
 
-  const speed = displayRate?.activeTokensPerSec ?? 0;
-  const active = speed > 0;
-  const value = displayRate ? fmtSpeed(displayRate.activeTokensPerSec) : pending ? "…" : "—";
-  const activeSecs = (displayRate?.activeMs ?? 0) / 1000;
-  const intervalMs = Math.max(1, windowSec) * 1000;
-  const stateLabel = pending ? "等待数据" : isFetching ? "采样中" : active ? "活跃" : "空闲";
+  const measuredSpeed = displayRate?.activeTokensPerSec ?? 0;
+  const inFlightRequests = displayRate?.inFlightRequests ?? 0;
+  const inFlightOldestMs = displayRate?.inFlightOldestMs ?? null;
+  const estSpeed = displayRate?.estimatedActiveTokensPerSec ?? null;
+  const showEstimated = Boolean(
+    includeInFlightEst && inFlightRequests > 0 && estSpeed !== null && estSpeed > 0,
+  );
+  const speed = showEstimated && estSpeed !== null ? estSpeed : measuredSpeed;
+  const generatingOnly = !showEstimated && measuredSpeed <= 0 && inFlightRequests > 0;
+  const active = speed > 0 || inFlightRequests > 0;
+  const value = displayRate
+    ? showEstimated && estSpeed !== null
+      ? `~${fmtSpeed(estSpeed)}`
+      : fmtSpeed(measuredSpeed)
+    : pending
+      ? "…"
+      : "—";
+  const effectiveWindowSec =
+    displayRate?.windowSec ??
+    (rateWindowMode === "auto" ? Math.max(30, refreshSec) : rateWindowMode);
+  const activeSecs =
+    ((showEstimated ? displayRate?.estimatedActiveMs : displayRate?.activeMs) ?? 0) / 1000;
+  const intervalMs = Math.max(1, refreshSec) * 1000;
+  const stateLabel = pending
+    ? "等待数据"
+    : isFetching
+      ? "采样中"
+      : showEstimated
+        ? "活跃 · 含估算"
+        : speed > 0
+          ? "活跃"
+          : inFlightRequests > 0
+            ? "生成中"
+            : "空闲";
 
-  // 弹窗按当前数据源范围列出所有来源：没有调用的来源补 0，未接入的显示「未接入」。
-  // 顺序固定为 zcode → DSH → Claude → Antigravity，与侧栏数据源顺序一致。
+  // 弹窗按当前数据源范围列出所有来源：没有调用的来源补 0，未接入的显示「未接入」，Hermes 标「小时桶」。
   const sourceRows = useMemo(() => {
     const ids = scope === "all" ? SOURCE_ORDER : [scope];
     const rates = new Map((displayRate?.bySource ?? []).map((s) => [s.source, s]));
+    const inFlights = new Map((displayRate?.inFlightBySource ?? []).map((s) => [s.source, s]));
     const statuses = new Map(sources.map((s) => [s.id, s]));
+    const estActiveSecs = (displayRate?.estimatedActiveMs ?? 0) / 1000;
     return ids.map((id) => {
       const row = rates.get(id);
+      const inf = inFlights.get(id);
       const status = statuses.get(id);
       const meta = SOURCE_REGISTRY[id];
+      const measuredContrib = row?.tokensPerSec ?? 0;
+      const contribution =
+        showEstimated && estActiveSecs > 0
+          ? ((row?.outputTokens ?? 0) + (inf?.estimatedOutputTokens ?? 0)) / estActiveSecs
+          : measuredContrib;
       return {
         id,
         label: status?.label ?? meta?.label ?? id,
         color: meta?.colorVar ?? "var(--cds-text-muted)",
         available: status?.available ?? true,
-        contribution: row?.tokensPerSec ?? 0,
+        contribution,
+        inFlight: inf?.requests ?? 0,
       };
     });
-  }, [displayRate, scope, sources]);
+  }, [displayRate, scope, sources, showEstimated]);
   const hasAgTiming =
     scope === "antigravity" ||
     (displayRate?.bySource ?? []).some((s) => s.source === "antigravity");
+  const hasHermes = sourceRows.some((s) => s.id === "hermes" && s.available);
 
   // 分项分母用分项之和（= 总速度）；用它算占比，堆叠条永远正好铺满
   const compositionTotal = sourceRows.reduce((sum, s) => sum + s.contribution, 0);
@@ -287,7 +342,7 @@ export function TokenRateBadge({
                 className={cn(
                   "size-[5px] rounded-full",
                   active ? "bg-[var(--cds-clay)]" : "bg-muted-foreground/40",
-                  isFetching && "animate-pulse",
+                  (isFetching || generatingOnly) && "animate-pulse",
                 )}
               />
               {stateLabel}
@@ -309,13 +364,39 @@ export function TokenRateBadge({
             </div>
             {displayRate && (
               <div className="pb-0.5 text-right text-[10px] leading-[1.5] text-muted-foreground">
-                <div>最近 {windowSec} 秒</div>
+                <div>
+                  最近 {effectiveWindowSec} 秒{rateWindowMode === "auto" ? "（自动）" : ""}
+                </div>
                 <div>
                   {displayRate.requests} 请求 · {displayRate.sessions} 会话
+                  {inFlightRequests > 0 ? ` · ${inFlightRequests} 在途` : ""}
                 </div>
               </div>
             )}
           </div>
+
+          {displayRate && inFlightRequests > 0 && (
+            <div className="mt-2 flex items-center justify-between gap-2 rounded-md border border-[var(--cds-clay)]/25 bg-[var(--cds-clay)]/8 px-2.5 py-1.5 text-[10px] leading-snug text-popover-foreground/90">
+              <span>
+                {showEstimated && estSpeed !== null ? (
+                  <>
+                    实测 <span className="font-medium tabular-nums">{fmtSpeed(measuredSpeed)}</span>{" "}
+                    tok/s · 在途估算{" "}
+                    <span className="font-medium tabular-nums">
+                      +{fmtTokens(displayRate.estimatedInFlightOutput)}
+                    </span>{" "}
+                    tok（{inFlightRequests} 进行中）
+                  </>
+                ) : (
+                  <>
+                    {inFlightRequests} 个请求正在生成中
+                    {inFlightOldestMs != null ? `（最长 ${fmtElapsedSec(inFlightOldestMs)}）` : ""}
+                    ，落库后计入实测
+                  </>
+                )}
+              </span>
+            </div>
+          )}
 
           {displayRate ? (
             <>
@@ -347,17 +428,27 @@ export function TokenRateBadge({
                 >
                   {sourceRows.map((s, i) => {
                     const share = compositionTotal > 0 ? s.contribution / compositionTotal : 0;
-                    const idle = s.contribution <= 0;
-                    const valueText = s.available
-                      ? s.contribution > 0
-                        ? fmtSpeed(s.contribution)
-                        : "0.0"
-                      : "—";
-                    const shareText = s.available
-                      ? share > 0
-                        ? `${(share * 100).toFixed(1)}%`
-                        : "—"
-                      : "未接入";
+                    const isHermesBucket =
+                      s.id === "hermes" && s.available && s.contribution <= 0 && s.inFlight === 0;
+                    const idle = s.contribution <= 0 && s.inFlight === 0;
+                    const valueText = isHermesBucket
+                      ? "—"
+                      : s.available
+                        ? s.contribution > 0
+                          ? fmtSpeed(s.contribution)
+                          : "0.0"
+                        : "—";
+                    const shareText = isHermesBucket
+                      ? "小时桶"
+                      : !s.available
+                        ? "未接入"
+                        : s.inFlight > 0 && s.contribution <= 0
+                          ? `${s.inFlight} 在途`
+                          : share > 0
+                            ? s.inFlight > 0
+                              ? `${(share * 100).toFixed(0)}% · +${s.inFlight}`
+                              : `${(share * 100).toFixed(1)}%`
+                            : "—";
                     const dot = (
                       <span
                         aria-hidden
@@ -395,7 +486,7 @@ export function TokenRateBadge({
                             >
                               {valueText}
                             </span>
-                            <span className="w-10 text-right text-[10px] leading-none tabular-nums text-muted-foreground">
+                            <span className="min-w-10 shrink-0 whitespace-nowrap text-right text-[10px] leading-none tabular-nums text-muted-foreground">
                               {shareText}
                             </span>
                           </div>
@@ -433,10 +524,22 @@ export function TokenRateBadge({
                 />
                 <StatCell
                   label="并发"
-                  value={`${displayRate.concurrency.toFixed(2)}×`}
+                  value={
+                    showEstimated && displayRate.estimatedConcurrency != null
+                      ? `~${displayRate.estimatedConcurrency.toFixed(2)}×`
+                      : `${displayRate.concurrency.toFixed(2)}×`
+                  }
                   sub={`忙碌 ${activeSecs.toFixed(1)}s`}
                 />
-                <StatCell label="输出" value={fmtTokens(displayRate.outputTokens)} unit="tokens" />
+                <StatCell
+                  label="输出"
+                  value={
+                    showEstimated
+                      ? `~${fmtTokens(displayRate.outputTokens + displayRate.estimatedInFlightOutput)}`
+                      : fmtTokens(displayRate.outputTokens)
+                  }
+                  unit="tokens"
+                />
                 <StatCell
                   label="输入"
                   value={fmtTokens(displayRate.inputTokens)}
@@ -444,12 +547,62 @@ export function TokenRateBadge({
                 />
               </div>
 
+              {/* 采样窗口与在途估算开关（与刷新周期解耦） */}
+              {(onRateWindowModeChange || onIncludeInFlightEstChange) && (
+                <div className="mt-3 flex items-center justify-between gap-2 border-t border-border/50 pt-2.5">
+                  {onRateWindowModeChange && (
+                    <div className="inline-flex items-center gap-0.5 rounded-md bg-[var(--cds-segmented-track)] p-0.5">
+                      {WINDOW_MODE_OPTIONS.map((opt) => {
+                        const selected = rateWindowMode === opt.value;
+                        return (
+                          <button
+                            key={String(opt.value)}
+                            type="button"
+                            onClick={() => onRateWindowModeChange(opt.value)}
+                            className={cn(
+                              "rounded px-1.5 py-0.5 text-[10px] leading-none transition-colors",
+                              selected
+                                ? "bg-popover font-medium text-foreground shadow-xs"
+                                : "text-muted-foreground hover:text-foreground",
+                            )}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                  {onIncludeInFlightEstChange && (
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={includeInFlightEst}
+                      onClick={() => onIncludeInFlightEstChange(!includeInFlightEst)}
+                      className={cn(
+                        "inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-[10px] leading-none transition-colors",
+                        includeInFlightEst
+                          ? "border-[var(--cds-clay)]/50 bg-[var(--cds-clay)]/12 font-medium text-foreground"
+                          : "border-border/60 bg-transparent text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      <span
+                        className={cn(
+                          "size-[5px] rounded-full",
+                          includeInFlightEst ? "bg-[var(--cds-clay)]" : "bg-muted-foreground/40",
+                        )}
+                      />
+                      含在途估算
+                    </button>
+                  )}
+                </div>
+              )}
+
               {/* 刷新进度与采样信息 */}
-              <div className="mt-3 border-t border-border/50 pt-2">
+              <div className="mt-2.5 border-t border-border/50 pt-2">
                 <div className="flex items-baseline justify-between text-[11px] text-muted-foreground">
                   <span>下次刷新</span>
                   <span ref={countdownRef} className="tabular-nums text-popover-foreground">
-                    {windowSec}.0s
+                    {refreshSec}.0s
                   </span>
                 </div>
                 <div
@@ -464,13 +617,17 @@ export function TokenRateBadge({
                 </div>
                 <div className="mt-1.5 flex items-baseline justify-between text-[10px] text-muted-foreground/80">
                   <span>采样 {fmtTimestamp(displayRate.sampledAt)}</span>
-                  <span>窗口 {windowSec}s</span>
+                  <span>
+                    窗口 {effectiveWindowSec}s{rateWindowMode === "auto" ? " · 自动" : ""}
+                  </span>
                 </div>
               </div>
 
               <p className="mt-1.5 text-[10px] leading-relaxed text-muted-foreground/80">
                 分项 = 来源输出 ÷ 全体忙碌并集；合计 = 总速度，输入不计入。
                 {hasAgTiming ? " Antigravity 首 token 含思考阶段，解码速度口径与其他来源不同。" : ""}
+                {hasHermes ? " Hermes 按小时桶归档，不计入实时速度。" : ""}
+                {showEstimated ? " 带 ~ 为因果时长加权在途估算，落库后自动替换为实测值。" : ""}
               </p>
             </>
           ) : (
@@ -484,7 +641,11 @@ export function TokenRateBadge({
       <div
         ref={trackRef}
         role="status"
-        aria-label={`实时 Token 速度 ${displayRate ? `${fmtSpeed(speed)} tok/s` : "未知"}`}
+        aria-label={
+          generatingOnly
+            ? `实时 Token 速度 生成中（${inFlightRequests} 个请求进行中）`
+            : `实时 Token 速度 ${displayRate ? `${value} tok/s` : "未知"}`
+        }
         className={cn(
           "relative flex h-7 select-none items-center gap-1 rounded-full px-2.5",
           "bg-[var(--cds-segmented-track)] transition-colors",
@@ -516,15 +677,27 @@ export function TokenRateBadge({
             />
           </svg>
         )}
-        <span
-          className={cn(
-            "inline-block min-w-[5ch] text-right text-[12px] leading-none font-medium tabular-nums",
-            active ? "text-foreground" : "text-muted-foreground",
-          )}
-        >
-          {value}
-        </span>
-        <span className="text-[10px] leading-none text-muted-foreground">tok/s</span>
+        {generatingOnly ? (
+          <span className="inline-flex items-center gap-1.5 px-0.5 text-[11px] leading-none font-medium text-foreground">
+            <span className="size-[5px] animate-pulse rounded-full bg-[var(--cds-clay)]" />
+            <span>生成中</span>
+            <span className="tabular-nums text-[10px] text-muted-foreground">
+              {inFlightRequests}
+            </span>
+          </span>
+        ) : (
+          <>
+            <span
+              className={cn(
+                "inline-block min-w-[5ch] text-right text-[12px] leading-none font-medium tabular-nums",
+                active ? "text-foreground" : "text-muted-foreground",
+              )}
+            >
+              {value}
+            </span>
+            <span className="text-[10px] leading-none text-muted-foreground">tok/s</span>
+          </>
+        )}
       </div>
     </Hint>
   );
@@ -556,6 +729,14 @@ function buildTopMidPillPath(w: number, h: number, stroke: number): string {
 
 /** 速率：纯数字 + 1 位小数（4 位整数 + 小数点 + 1 位，正好 5 个数字位；不带千分位逗号） */
 const fmtSpeed = (n: number) => n.toFixed(1);
+
+function fmtElapsedSec(ms: number): string {
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return rem > 0 ? `${m}m${rem}s` : `${m}m`;
+}
 
 function StatCell({
   label,

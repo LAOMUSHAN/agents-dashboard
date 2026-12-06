@@ -317,9 +317,21 @@ export interface SourceRate {
   sessions: number;
 }
 
+/** 实时速度采样窗口模式：自动（按近 15m p90 量化阶梯）或固定秒数 */
+export type RateWindowMode = "auto" | 30 | 60 | 120 | 300;
+
+/** 单个来源当前在途（尚未落库）请求的纯事实统计与因果加权估算贡献 */
+export interface SourceInFlight {
+  source: string;
+  requests: number;
+  oldestMs: number;
+  estimatedOutputTokens: number;
+  estimatedTokensPerSec: number;
+}
+
 /**
  * 实时 Token 速度：最近 windowSec 秒内，已完成调用的输出按「解码段与窗口的重叠比例」
- * 摊分，再除以窗口内有调用在跑的墙钟并集。窗口长度等于界面上的刷新间隔。
+ * 摊分，再除以窗口内有调用在跑的墙钟并集。采样窗口与前端刷新间隔已解耦。
  */
 export interface TokenRate {
   windowSec: number;
@@ -337,7 +349,7 @@ export interface TokenRate {
   outputTokensPerSec: number;
   /** 窗口内有调用在跑的墙钟并集（毫秒）：从 started_at 到完成，含预填充段 */
   activeMs: number;
-  /** 总速度（tok/s）= 窗口内输出 ÷ 忙碌并集秒数；多会话并行时叠加，是顶栏主数字 */
+  /** 总速度（tok/s）= 窗口内输出 ÷ 忙碌并集秒数；多会话并行时叠加，是顶栏纯实测主数字 */
   activeTokensPerSec: number;
   /** 解码速度 = Σ输出 ÷ Σ解码时长（不含预填充，不叠加并行；DSH 会话底栏同口径） */
   decodeTokensPerSec: number;
@@ -346,8 +358,22 @@ export interface TokenRate {
   /** 窗口内完成的调用数 / 其中的会话数 */
   requests: number;
   sessions: number;
-  /** 按来源拆分的贡献；顺序固定为 zcode → DSH → Claude，无调用的来源不出现 */
+  /** 按来源拆分的贡献；无调用的来源不出现 */
   bySource: SourceRate[];
+  /** 当前尚未落库的进行中请求总数（纯事实计数，含 10 分钟防僵死守卫） */
+  inFlightRequests: number;
+  /** 最早一条进行中请求已持续的毫秒数（纯事实）；无在途请求时为 null */
+  inFlightOldestMs: number | null;
+  /** 按来源拆分的进行中请求明细 */
+  inFlightBySource: SourceInFlight[];
+  /** 含在途请求的总体忙碌墙钟并集（毫秒） */
+  estimatedActiveMs: number;
+  /** 因果时长加权在途估算总速度（tok/s）；与 activeTokensPerSec 严格分列 */
+  estimatedActiveTokensPerSec: number | null;
+  /** 窗口内纯粹由在途请求贡献的估算输出 tokens */
+  estimatedInFlightOutput: number;
+  /** 含在途请求的平均并发 */
+  estimatedConcurrency: number | null;
 }
 
 /** 单个来源在区间内的总量。不受当前来源筛选影响：侧栏用它横向比较各来源 */

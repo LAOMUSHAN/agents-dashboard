@@ -990,6 +990,8 @@ fn parse_reader<R: BufRead>(
     let mut last_llm_out_ms: Option<i64> = None;
     let mut last_reasoning_ms: Option<i64> = None;
     let mut last_visible_ms: Option<i64> = None;
+    // 正在进行中的 LLM 调用起点（task_started / tool_output 收齐后置位，usage / task_complete / tool_call 清零）
+    let mut active_call_start_ms: Option<i64> = None;
 
     // 待配对工具调用：call_id -> (tool_name, started_at_ms)
     let mut pending_tools: HashMap<String, (String, i64)> = HashMap::new();
@@ -1211,6 +1213,7 @@ fn parse_reader<R: BufRead>(
                                     });
                                     // 本步 LLM 已完成，推进起点避免下一个工具完成前的孤立事件串台
                                     step_start_ms = pending_next_start_ms.take().or(Some(event_ts));
+                                    active_call_start_ms = None;
                                     last_llm_out_ms = None;
                                     last_reasoning_ms = None;
                                     last_visible_ms = None;
@@ -1228,6 +1231,7 @@ fn parse_reader<R: BufRead>(
             if contains_bytes(head, b"\"type\":\"task_started\"") {
                 if let Some(t) = ts_ms {
                     step_start_ms = Some(t);
+                    active_call_start_ms = Some(t);
                     pending_next_start_ms = None;
                     last_llm_out_ms = None;
                     last_reasoning_ms = None;
@@ -1341,6 +1345,7 @@ fn parse_reader<R: BufRead>(
                                     error_message: None,
                                 });
                                 step_start_ms = pending_next_start_ms.take().or(Some(event_ts));
+                                active_call_start_ms = None;
                                 last_llm_out_ms = None;
                                 last_reasoning_ms = None;
                                 last_visible_ms = None;
@@ -1351,6 +1356,7 @@ fn parse_reader<R: BufRead>(
                 continue;
             }
             if contains_bytes(head, b"\"type\":\"task_complete\"") {
+                active_call_start_ms = None;
                 // 只在包含非 null error 字段时才反序列化整行
                 if contains_bytes(&buf, b"\"error\":{") {
                     if let Ok(v) = serde_json::from_slice::<Value>(&buf) {
@@ -1415,6 +1421,7 @@ fn parse_reader<R: BufRead>(
                 continue;
             }
             if contains_bytes(head, b"\"type\":\"turn_aborted\"") {
+                active_call_start_ms = None;
                 let event_ts = ts_ms.unwrap_or(0);
                 let replay = is_fork_replay(
                     forked_from.is_some(),
@@ -1482,6 +1489,9 @@ fn parse_reader<R: BufRead>(
                 if !replay {
                     if let Some(call_id) = extract_call_id(&buf) {
                         if let Some((tool_name, start_ms)) = pending_tools.remove(call_id) {
+                            if pending_tools.is_empty() {
+                                active_call_start_ms = Some(t);
+                            }
                             if let Some(sid) = session_id.as_ref() {
                                 let dur = (t - start_ms)
                                     .clamp(0, MAX_TOOL_DURATION_MS);
@@ -1507,6 +1517,7 @@ fn parse_reader<R: BufRead>(
             if contains_bytes(head, b"\"type\":\"custom_tool_call\"")
                 || contains_bytes(head, b"\"type\":\"function_call\"")
             {
+                active_call_start_ms = None;
                 last_llm_out_ms = Some(t);
                 last_visible_ms = Some(t);
                 let replay = is_fork_replay(
@@ -1574,6 +1585,41 @@ fn parse_reader<R: BufRead>(
             models: Vec::new(),
             tools: Vec::new(),
         };
+    }
+
+    // 文件末尾仍有未闭合且不在等待工具执行的 10 分钟内新鲜调用：记一条 running 供实时速度在途感知
+    if pending_tools.is_empty() {
+        if let (Some(st), Some(model)) = (active_call_start_ms, cur_model.as_ref()) {
+            let parse_now = now_ms();
+            if st > 0 && parse_now >= st && parse_now - st <= 600_000 {
+                models.push(ModelRow {
+                    id: format!("{file_tag}:running"),
+                    file_path: file.canonical.clone(),
+                    session_id: sid.clone(),
+                    model_id: model.clone(),
+                    provider_id: "openai".to_string(),
+                    agent: resolve_agent(
+                        &sid,
+                        is_subagent,
+                        is_guardian,
+                        agent_label.as_deref(),
+                        state_meta,
+                    ),
+                    status: "running".to_string(),
+                    started_at: st,
+                    duration_ms: None,
+                    ttft_ms: None,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    reasoning_tokens: None,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                    cancelled_by_user: 0,
+                    error_type: None,
+                    error_message: None,
+                });
+            }
+        }
     }
 
     // 拼装会话元数据

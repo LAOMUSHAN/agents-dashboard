@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type UIEvent } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import type { HeatCell, SourceFilter, SourceId } from "../shared/types";
+import type { HeatCell, RateWindowMode, SourceFilter, SourceId } from "../shared/types";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { api } from "./api";
 import { fmtDuration, fmtNumber, fmtTokensCompact, setUsdCnyRate } from "./format";
@@ -64,6 +64,23 @@ const REFRESH_DROPDOWN_OPTIONS: DropdownOption<number>[] = REFRESH_OPTIONS.map((
   label: `${s} 秒`,
 }));
 
+const RATE_WINDOW_KEY = "rateWindowMode";
+const INFLIGHT_EST_KEY = "includeInFlightEst";
+
+function parseRateWindowMode(v: unknown): RateWindowMode | null {
+  if (v === "auto") return "auto";
+  const n = Number(v);
+  return n === 30 || n === 60 || n === 120 || n === 300 ? n : null;
+}
+
+function getInitialRateWindowMode(): RateWindowMode {
+  return parseRateWindowMode(localStorage.getItem(RATE_WINDOW_KEY)) ?? "auto";
+}
+
+function getInitialIncludeInFlightEst(): boolean {
+  return localStorage.getItem(INFLIGHT_EST_KEY) === "1";
+}
+
 function getRefreshSec(): number {
   const v = Number(localStorage.getItem(REFRESH_KEY));
   return REFRESH_OPTIONS.includes(v) ? v : 5;
@@ -121,6 +138,10 @@ export default function App() {
   const rangeState = useRange(savePrefs);
   const { range, hydrateRange } = rangeState;
   const [refreshSec, setRefreshSecState] = useState<number>(getRefreshSec);
+  const [rateWindowMode, setRateWindowModeState] = useState<RateWindowMode>(getInitialRateWindowMode);
+  const [includeInFlightEst, setIncludeInFlightEstState] = useState<boolean>(
+    getInitialIncludeInFlightEst,
+  );
   const [source, setSource] = useState<SourceFilter>(getInitialSource);
   // 隐藏到托盘时暂停刷新与索引；唤回时补一次
   const [visible, setVisible] = useState(true);
@@ -137,7 +158,7 @@ export default function App() {
   const [scrolled, setScrolled] = useState(false);
 
   // 请求的完整身份。控件用实时值；视图只用快照里的 request。
-  // rateWindowSec 跟随刷新间隔：顶栏的实时速度就是「最近一个刷新周期」的吞吐。
+  // 采样窗口与刷新间隔已解耦：auto 模式按近 15m 已完成请求时长 p90 自动量化到 30/60/120/180s。
   const request = useMemo<DashboardRequest>(
     () => ({
       preset: rangeState.preset,
@@ -145,9 +166,18 @@ export default function App() {
       customFrom: rangeState.customFrom,
       customTo: rangeState.customTo,
       source,
-      rateWindowSec: refreshSec,
+      rateWindowSec: rateWindowMode === "auto" ? refreshSec : rateWindowMode,
+      rateWindowAuto: rateWindowMode === "auto",
     }),
-    [rangeState.preset, range, rangeState.customFrom, rangeState.customTo, source, refreshSec],
+    [
+      rangeState.preset,
+      range,
+      rangeState.customFrom,
+      rangeState.customTo,
+      source,
+      refreshSec,
+      rateWindowMode,
+    ],
   );
   const debouncedRequest = useDebouncedValue(request, 120);
   const dashboard = useDashboardQuery(debouncedRequest, {
@@ -227,6 +257,18 @@ export default function App() {
     savePrefs({ refreshSec: sec });
   };
 
+  const setRateWindowMode = (mode: RateWindowMode) => {
+    localStorage.setItem(RATE_WINDOW_KEY, String(mode));
+    setRateWindowModeState(mode);
+    savePrefs({ rateWindowMode: mode });
+  };
+
+  const setIncludeInFlightEst = (next: boolean) => {
+    localStorage.setItem(INFLIGHT_EST_KEY, next ? "1" : "0");
+    setIncludeInFlightEstState(next);
+    savePrefs({ includeInFlightEst: next });
+  };
+
   const setSourceScope = (v: SourceFilter) => {
     setSource(v);
     localStorage.setItem(SOURCE_KEY, v);
@@ -249,6 +291,15 @@ export default function App() {
         if (REFRESH_OPTIONS.includes(v)) {
           localStorage.setItem(REFRESH_KEY, String(v));
           setRefreshSecState(v);
+        }
+        const rwm = parseRateWindowMode(prefs.rateWindowMode);
+        if (rwm !== null) {
+          localStorage.setItem(RATE_WINDOW_KEY, String(rwm));
+          setRateWindowModeState(rwm);
+        }
+        if (typeof prefs.includeInFlightEst === "boolean") {
+          localStorage.setItem(INFLIGHT_EST_KEY, prefs.includeInFlightEst ? "1" : "0");
+          setIncludeInFlightEstState(prefs.includeInFlightEst);
         }
         const s = prefs.sourceScope;
         if (isSourceFilter(s)) {
@@ -427,7 +478,11 @@ export default function App() {
         >
           <TokenRateBadge
             rate={payload?.tokenRate ?? null}
-            windowSec={refreshSec}
+            refreshSec={refreshSec}
+            rateWindowMode={rateWindowMode}
+            onRateWindowModeChange={setRateWindowMode}
+            includeInFlightEst={includeInFlightEst}
+            onIncludeInFlightEstChange={setIncludeInFlightEst}
             scope={committedSource}
             sources={sources}
             dataUpdatedAt={dashboard.dataUpdatedAt}

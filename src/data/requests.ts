@@ -29,9 +29,10 @@ export interface ViewRequest {
 export interface DashboardRequest extends ViewRequest {
   source: SourceFilter;
   /**
-   * 顶栏实时速度的采样窗口（秒），跟随刷新间隔。
-   * 刻意不进 dashboardKeys.request：改刷新频率不该让视图重挂载、重播入场动画，
-   * 由 setRefreshSec 主动 invalidate 一次即可。
+   * 顶栏实时速度的采样窗口（秒），与刷新间隔解耦。
+   * 刻意不进 dashboardViewKey：改采样窗口不该让视图重挂载、重播入场动画。
    */
   rateWindowSec: number;
+  /** true 时由后端按近 15 分钟已完成请求时长 p90 自动量化到 30/60/120/180s 阶梯 */
+  rateWindowAuto: boolean;
 }

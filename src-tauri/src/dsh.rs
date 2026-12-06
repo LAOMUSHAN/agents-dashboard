@@ -1096,10 +1096,24 @@ fn parse_session_file(path: &Path) -> Result<ParsedSession, AppError> {
         .filter(|t| !t.trim().is_empty())
         .unwrap_or_else(|| "-".to_string());
 
+    const MAX_INFLIGHT_MS: i64 = 600_000;
+    let parse_now = now_ms();
+    let latest_step_key = steps.keys().next_back().copied();
     let mut rows = Vec::with_capacity(steps.len());
     for ((turn, step), s) in steps.iter() {
+        let failure = s.failure.as_ref().or(s.attempt_failure.as_ref());
+        let is_open_fresh = latest_step_key == Some((*turn, *step))
+            && !s.has_message
+            && !turn_reason.contains_key(turn)
+            && s.step_end.is_none()
+            && failure.is_none()
+            && s.start > 0
+            && parse_now >= s.start
+            && parse_now - s.start <= MAX_INFLIGHT_MS;
         let status = if s.has_message {
             "completed"
+        } else if is_open_fresh {
+            "running"
         } else {
             match turn_reason.get(turn).map(String::as_str) {
                 Some("aborted") | Some("interrupted") => "cancelled",
@@ -1107,7 +1121,11 @@ fn parse_session_file(path: &Path) -> Result<ParsedSession, AppError> {
             }
         };
         let reason = turn_reason.get(turn).map(String::as_str).unwrap_or("");
-        let completed_at = s.message_time.or(s.end).or(Some(s.start));
+        let completed_at = if status == "running" {
+            None
+        } else {
+            s.message_time.or(s.end).or(Some(s.start))
+        };
         let duration = completed_at.and_then(|c| if c > s.start { Some(c - s.start) } else { None });
         let ttft = s
             .first_chunk
@@ -1116,8 +1134,7 @@ fn parse_session_file(path: &Path) -> Result<ParsedSession, AppError> {
             Some(u) => (u.input + u.cache_read, u.output, u.cache_read, u.cache_write),
             None => (0, 0, 0, 0),
         };
-        let failure = s.failure.as_ref().or(s.attempt_failure.as_ref());
-        let (error_type, error_code, error_message) = if status == "completed" {
+        let (error_type, error_code, error_message) = if status == "completed" || status == "running" {
             (None, None, None)
         } else if let Some(f) = failure {
             (Some(f.code.clone()), Some(f.code.clone()), Some(f.message.clone()))
@@ -1592,6 +1609,41 @@ mod tests {
         assert!(after.0 < before.0, "孤儿应减少: {} -> {}", before.0, after.0);
         assert!(after.1 > before.1, "用量行应增加: {} -> {}", before.1, after.1);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_fresh_step_is_marked_running_not_error() {
+        let dir = temp_dir("in-flight");
+        let sess = dir.join("sessions").join("proj").join("sess");
+        fs::create_dir_all(&sess).unwrap();
+        let recent = now_ms() - 15_000;
+        let frame = [
+            format!(r#"{{"type":"session","version":4,"id":"session-live","createdAt":{recent},"cwd":"C:\\proj"}}"#),
+            format!(r#"{{"type":"step/start","time":{recent},"data":{{"turn":1,"step":1}}}}"#),
+        ]
+        .join("\n")
+            + "\n";
+        let path = sess.join("session.jsonl.zstd");
+        fs::write(&path, zstd::stream::encode_all(frame.as_bytes(), 3).unwrap()).unwrap();
+
+        let index_path = dir.join("index.sqlite");
+        let mut indexer = DshIndexer::new(dir.join("sessions"), index_path.clone());
+        let stats = indexer.ensure_fresh(true).unwrap();
+        assert_eq!(stats.requests, 1);
+
+        let conn = Connection::open(&index_path).unwrap();
+        let (status, err_type): (String, Option<String>) = conn
+            .query_row(
+                "SELECT status, error_type FROM dsh_model_usage WHERE session_id='live'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "running");
+        assert_eq!(err_type, None);
+
+        drop(conn);
         let _ = fs::remove_dir_all(&dir);
     }
 }
