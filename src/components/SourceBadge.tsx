@@ -24,6 +24,8 @@ export function SourceDot({
   source,
   active = false,
   warn = false,
+  breathing = false,
+  breatheDurSec,
   size = "sm",
   className,
   showTitle = true,
@@ -31,6 +33,8 @@ export function SourceDot({
   source: string;
   active?: boolean;
   warn?: boolean;
+  breathing?: boolean;
+  breatheDurSec?: number;
   size?: "sm" | "md";
   className?: string;
   showTitle?: boolean;
@@ -44,9 +48,14 @@ export function SourceDot({
       <span
         aria-hidden={!showTitle}
         title={showTitle ? "全部数据源" : undefined}
-        className={cn("source-dot-all inline-block shrink-0 rounded-full transition-[opacity,box-shadow] duration-200", dim, className)}
+        className={cn(
+          "source-dot-all inline-block shrink-0 rounded-full transition-[opacity,box-shadow] duration-200",
+          breathing && "dot-live",
+          dim,
+          className,
+        )}
         style={{
-          opacity: active ? 1 : 0.82,
+          ...(breathing ? { ["--dot-dur" as string]: `${breatheDurSec ?? 2.4}s` } : { opacity: active ? 1 : 0.82 }),
           boxShadow: active ? "0 0 0 2.5px var(--accent-soft)" : undefined,
         }}
       />
@@ -61,10 +70,17 @@ export function SourceDot({
     <span
       aria-hidden={!showTitle}
       title={title}
-      className={cn("inline-block shrink-0 rounded-full transition-[opacity,box-shadow,transform] duration-200", dim, className)}
+      className={cn(
+        "inline-block shrink-0 rounded-full transition-[opacity,box-shadow] duration-200",
+        breathing && "dot-live",
+        dim,
+        className,
+      )}
       style={{
         background: warn ? "transparent" : color,
-        opacity: warn ? 0.9 : active ? 1 : 0.78,
+        ...(breathing
+          ? { ["--dot-dur" as string]: `${breatheDurSec ?? 2.4}s` }
+          : { opacity: warn ? 0.9 : active ? 1 : 0.78 }),
         boxShadow: warn
           ? `inset 0 0 0 1.5px var(--cds-fill-warn)`
           : active

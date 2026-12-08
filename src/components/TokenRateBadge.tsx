@@ -3,6 +3,7 @@ import type { RateWindowMode, SourceFilter, SourceStatus, TokenRate } from "../.
 import { fmtTimestamp, fmtTokens } from "../format";
 import { SOURCE_ORDER, SOURCE_REGISTRY } from "@/lib/sourceRegistry";
 import { Hint } from "./ui/hint";
+import { Segmented } from "./ui/segmented";
 import { cn } from "@/lib/utils";
 
 const PATH_SCALE = 1000;
@@ -551,26 +552,12 @@ export function TokenRateBadge({
               {(onRateWindowModeChange || onIncludeInFlightEstChange) && (
                 <div className="mt-3 flex items-center justify-between gap-2 border-t border-border/50 pt-2.5">
                   {onRateWindowModeChange && (
-                    <div className="inline-flex items-center gap-0.5 rounded-md bg-[var(--cds-segmented-track)] p-0.5">
-                      {WINDOW_MODE_OPTIONS.map((opt) => {
-                        const selected = rateWindowMode === opt.value;
-                        return (
-                          <button
-                            key={String(opt.value)}
-                            type="button"
-                            onClick={() => onRateWindowModeChange(opt.value)}
-                            className={cn(
-                              "rounded px-1.5 py-0.5 text-[10px] leading-none transition-colors",
-                              selected
-                                ? "bg-popover font-medium text-foreground shadow-xs"
-                                : "text-muted-foreground hover:text-foreground",
-                            )}
-                          >
-                            {opt.label}
-                          </button>
-                        );
-                      })}
-                    </div>
+                    <Segmented
+                      size="sm"
+                      value={rateWindowMode}
+                      options={WINDOW_MODE_OPTIONS}
+                      onChange={onRateWindowModeChange}
+                    />
                   )}
                   {onIncludeInFlightEstChange && (
                     <button
@@ -579,7 +566,7 @@ export function TokenRateBadge({
                       aria-checked={includeInFlightEst}
                       onClick={() => onIncludeInFlightEstChange(!includeInFlightEst)}
                       className={cn(
-                        "inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-[10px] leading-none transition-colors",
+                        "inline-flex h-6 items-center gap-1.5 rounded-full border px-2 text-[10.5px] leading-none transition-colors",
                         includeInFlightEst
                           ? "border-[var(--cds-clay)]/50 bg-[var(--cds-clay)]/12 font-medium text-foreground"
                           : "border-border/60 bg-transparent text-muted-foreground hover:text-foreground",

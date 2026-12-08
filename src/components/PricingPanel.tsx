@@ -1,9 +1,11 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import type { ModelStat, PeakWindow, PriceEntry, PricingConfig } from "../../shared/types";
 import { api, type Range } from "../api";
-import { fmtAmount, fmtCostIn, isCnyCurrency, moneyRate, setUsdCnyRate } from "../format";
+import { fmtCostIn, fmtCostSplit, isCnyCurrency, moneyRate, setUsdCnyRate } from "../format";
 import { Panel } from "./ui/panel";
 import { Hint, HintText } from "./ui/hint";
+import { Segmented } from "./ui/segmented";
+import { FilterToggle, SearchInput } from "./ui/search-input";
 import { Dropdown, type DropdownOption } from "./Dropdown";
 import {
   TABLE_BASE,
@@ -19,6 +21,11 @@ import { cn } from "@/lib/utils";
 const CURRENCY_OPTIONS: DropdownOption<"usd" | "cny">[] = [
   { value: "usd", label: "$" },
   { value: "cny", label: "¥" },
+];
+
+const PEAK_KIND_OPTIONS: ReadonlyArray<{ value: "peak" | "offPeak"; label: string; title: string }> = [
+  { value: "peak", label: "峰", title: "下列时段是峰时段，其余为谷。" },
+  { value: "offPeak", label: "谷", title: "下列时段是谷时段，其余为峰。" },
 ];
 
 /** 一行 = 一个模型的价格草稿(全部以字符串保存,便于编辑中的空值/小数) */
@@ -38,6 +45,8 @@ interface Row {
   longEnabled: boolean;
   longThreshold: string;
   longMultiplier: string;
+  /** 不计价:该模型确认无法按 token 定价。开启后价格/币种/峰谷/长上下文全部置灰不可改 */
+  exempt: boolean;
   /** 价格估算(美元,后端按逐请求口径算当前范围);undefined = 计算中 */
   est?: number;
 }
@@ -59,6 +68,7 @@ function toRow(modelId: string, e?: PriceEntry): Row {
     longEnabled: e?.longContext != null,
     longThreshold: e?.longContext ? String(e.longContext.thresholdTokens) : "",
     longMultiplier: e?.longContext ? String(e.longContext.multiplier) : "2",
+    exempt: e?.exempt === true,
   };
 }
 
@@ -81,6 +91,8 @@ function toEntry(r: Row): PriceEntry {
       r.longEnabled && threshold > 0 && longMult > 0
         ? { thresholdTokens: threshold, multiplier: longMult }
         : null,
+    // 不计价:后端据此返回 priced=true + 费用 0,该模型不再显示「未定价」
+    exempt: r.exempt ? true : null,
   };
 }
 
@@ -95,6 +107,8 @@ const estKey = (r: Row) =>
     r.peakEnabled, r.peakMultiplier, r.peakKind,
     r.peakWindows.map((w) => `${w.startMin}-${w.endMin}`).join(","),
     r.longEnabled, r.longThreshold, r.longMultiplier,
+    // 不计价切换必须进签名:否则 estimatedRef 认为没变而跳过,界面会留着旧的估算值
+    r.exempt,
   ].join("|");
 
 /** 四项价格输入框:去掉箭头后再多留一位数字,「100.25」这类四位带小数也能整串显示 */
@@ -223,11 +237,13 @@ function ToggleBtn({
   active,
   label,
   hint,
+  disabled,
   onClick,
 }: {
   active: boolean;
   label: string;
   hint: string;
+  disabled?: boolean;
   onClick: () => void;
 }) {
   return (
@@ -238,9 +254,12 @@ function ToggleBtn({
           active
             ? "border-clay/40 bg-clay-soft text-clay"
             : "border-border bg-background text-muted-foreground hover:bg-muted hover:text-foreground",
+          disabled && "cursor-not-allowed opacity-40 hover:bg-transparent",
         )}
+        disabled={disabled}
         onClick={(e) => {
           e.stopPropagation();
+          if (disabled) return;
           onClick();
         }}
       >
@@ -250,24 +269,37 @@ function ToggleBtn({
   );
 }
 
+const isRowUnpriced = (r: Row) =>
+  !r.exempt &&
+  num(r.input) === 0 &&
+  num(r.output) === 0 &&
+  num(r.cacheRead) === 0 &&
+  num(r.cacheWrite) === 0;
+
 /**
  * 模型单价编辑面板:逐模型币种、峰谷加价(峰时段倍数)、长上下文加价,行尾显示价格估算。
- * 列表与估算范围都跟随侧栏的时间选择;点击行空白处展开该模型的设置区
+ * 支持切换「当前范围 / 全部已配置」与搜索/未定价筛选，不再被窄时间范围锁死。
  */
 export function PricingPanel({
   range,
   models,
   onSaved,
+  initialFilter = null,
 }: {
   range: Range;
   models: ModelStat[];
   onSaved: () => void;
+  initialFilter?: { onlyUnpriced?: boolean; search?: string } | null;
 }) {
   const [rows, setRows] = useState<Row[]>([]);
   const [config, setConfig] = useState<PricingConfig | null>(null);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [newModel, setNewModel] = useState("");
   const [saving, setSaving] = useState(false);
+  const [dirty, setDirty] = useState(false);
+  const [scopeMode, setScopeMode] = useState<"range" | "all">("range");
+  const [search, setSearch] = useState("");
+  const [onlyUnpriced, setOnlyUnpriced] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const moneyTimer = useRef<number | null>(null);
   /** 提交计数:只有它变化才触发估算,输入过程不递增 */
@@ -292,6 +324,18 @@ export function PricingPanel({
       return true;
     });
   }, [models]);
+  useEffect(() => {
+    if (!initialFilter) return;
+    if (initialFilter.onlyUnpriced) {
+      setOnlyUnpriced(true);
+      setScopeMode("range");
+    }
+    if (initialFilter.search != null) {
+      setSearch(initialFilter.search);
+      setScopeMode("all");
+    }
+  }, [initialFilter]);
+
   const modelKey = useMemo(() => uniqueModels.map((m) => m.modelId).sort().join("|"), [uniqueModels]);
   useEffect(() => {
     let alive = true;
@@ -300,9 +344,12 @@ export function PricingPanel({
       .then((cfg) => {
         if (!alive) return;
         setConfig(cfg);
-        // 只列出该范围内使用过的模型;范围变化时保留已编辑但未保存的草稿
-        const next = uniqueModels
-          .map((m) => toRow(m.modelId, cfg.models[m.modelId]))
+        const ids = new Set<string>(uniqueModels.map((m) => m.modelId));
+        if (scopeMode === "all") {
+          for (const id of Object.keys(cfg.models)) ids.add(id);
+        }
+        const next = [...ids]
+          .map((id) => toRow(id, cfg.models[id]))
           .sort((a, b) => a.modelId.localeCompare(b.modelId));
         setRows((prev) => {
           const draft = new Map(prev.map((r) => [r.modelId, r]));
@@ -310,16 +357,18 @@ export function PricingPanel({
         });
         // 范围变了,之前的估算全部作废
         refreshEstimate(true);
-        // 已启用高级设置的模型默认展开,便于直接看到参数
+        // 已启用高级设置的模型默认展开,便于直接看到参数（仅范围视图，全部视图保持收起防过长）
         setExpanded(
-          new Set(
-            uniqueModels
-              .filter((m) => {
-                const e = cfg.models[m.modelId];
-                return e?.peak != null || e?.longContext != null;
-              })
-              .map((m) => m.modelId),
-          ),
+          scopeMode === "range"
+            ? new Set(
+                uniqueModels
+                  .filter((m) => {
+                    const e = cfg.models[m.modelId];
+                    return e?.peak != null || e?.longContext != null;
+                  })
+                  .map((m) => m.modelId),
+              )
+            : new Set(),
         );
       })
       .catch((e) => setError(String(e)));
@@ -327,7 +376,7 @@ export function PricingPanel({
       alive = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [range.from, range.to, modelKey]);
+  }, [range.from, range.to, modelKey, scopeMode]);
 
   // 汇率框文本跟随已落盘的配置(改动提交后与配置一致,无未提交编辑时始终显示真值)
   useEffect(() => {
@@ -335,6 +384,7 @@ export function PricingPanel({
   }, [config]);
 
   const update = <K extends keyof Row>(i: number, field: K, value: Row[K]) => {
+    setDirty(true);
     setRows((prev) => prev.map((r, j) => (j === i ? { ...r, [field]: value } : r)));
   };
 
@@ -380,6 +430,12 @@ export function PricingPanel({
       const key = estKey(r);
       if (estimatedRef.current.get(id) === key) continue;
       estimatedRef.current.set(id, key);
+      // 不计价模型费用恒为 0:不必打后端,且必须把旧估算清掉,
+      // 否则切换开关前算出的值会留在合计里
+      if (r.exempt) {
+        setRows((prev) => prev.map((x) => (x.modelId === id ? { ...x, est: 0 } : x)));
+        continue;
+      }
       api
         .estimateCost(id, toEntry(r), range)
         .then((v) => setRows((prev) => prev.map((x) => (x.modelId === id ? { ...x, est: v } : x))))
@@ -461,6 +517,7 @@ export function PricingPanel({
       // 后端可能归一化(如峰谷倍率 ≤1 被清空),按落盘结果重算估算
       refreshEstimate(true);
       onSaved();
+      setDirty(false);
       setError(null);
     } catch (e) {
       setError(String(e));
@@ -481,42 +538,88 @@ export function PricingPanel({
     return { usd, cny };
   }, [rows]);
 
+  const unpricedCount = useMemo(() => rows.filter(isRowUnpriced).length, [rows]);
+  const allConfiguredCount = config ? Object.keys(config.models).length : 0;
+  const scopeOptions = useMemo(
+    () =>
+      [
+        { value: "range" as const, label: `当前范围 (${uniqueModels.length})` },
+        {
+          value: "all" as const,
+          label: `全部模型 (${Math.max(allConfiguredCount, uniqueModels.length)})`,
+        },
+      ] as const,
+    [uniqueModels.length, allConfiguredCount],
+  );
+
+  // 保留原数组索引，确保在搜索/未定价筛选状态下编辑仍精确写入 rows[origIdx]
+  const visibleEntries = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return rows
+      .map((r, origIdx) => ({ r, origIdx }))
+      .filter(({ r }) => {
+        if (onlyUnpriced && !isRowUnpriced(r)) return false;
+        if (q && !r.modelId.toLowerCase().includes(q)) return false;
+        return true;
+      });
+  }, [rows, search, onlyUnpriced]);
+
   return (
     <Panel
       title="模型单价"
-      sub="价格估算按各模型自己的币种展示;合计分币种各自相加"
+      sub="支持按当前范围或全部已配置模型筛选；价格估算按各模型币种展示"
       actions={
-        <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
-          汇率 1$ =
-          <Hint
-            className="w-[250px]"
-            content={<HintText>改完这一格再失焦或回车才生效；输入过程中不重算也不落盘。</HintText>}
-          >
-            <input
-              className={cn(RATE_INPUT, "text-foreground")}
-              type="number"
-              min="0"
-              step="0.01"
-              value={rateText}
-              onChange={(e) => setRateText(e.target.value)}
-              onBlur={(e) => commitRate(e.target.value)}
-              onKeyDown={commitOnEnter}
-            />
-          </Hint>
-          ¥
-        </label>
+        <div className="flex flex-wrap items-center gap-2.5">
+          <Segmented value={scopeMode} options={scopeOptions} onChange={setScopeMode} />
+          <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
+            汇率 1$ =
+            <Hint
+              className="w-[250px]"
+              content={<HintText>改完这一格再失焦或回车才生效；输入过程中不重算也不落盘。</HintText>}
+            >
+              <input
+                className={cn(RATE_INPUT, "text-foreground")}
+                type="number"
+                min="0"
+                step="0.01"
+                value={rateText}
+                onChange={(e) => setRateText(e.target.value)}
+                onBlur={(e) => commitRate(e.target.value)}
+                onKeyDown={commitOnEnter}
+              />
+            </Hint>
+            ¥
+          </label>
+        </div>
       }
     >
-      <p className="px-2 pb-2 text-[11px] leading-relaxed text-muted-foreground">
-        单位为「每百万 token」,四项价格按谷时段填写(峰时段按各模型的倍率上浮)。输入价只作用于未命中缓存的输入。
-        价格改完失焦或回车才重算估算(输入过程不重算,避免卡顿)。
-        峰谷时段与长上下文按模型分别设置:点行空白处展开;价格估算与合计都按各模型自己的币种展示。
-      </p>
+      <div className="flex flex-wrap items-center justify-between gap-2 px-2 pb-2.5">
+        <p className="min-w-0 flex-1 text-[11px] leading-relaxed text-muted-foreground">
+          单位为「每百万 token」，四项价格按谷时段填写；点击行展开峰谷与长上下文；无法按 token 定价的模型打开「不计价」。
+        </p>
+        <div className="flex items-center gap-2">
+          <SearchInput
+            value={search}
+            onChange={setSearch}
+            placeholder="搜索模型 ID…"
+            className="w-[164px]"
+            clearLabel="清空模型搜索"
+          />
+          <FilterToggle
+            active={onlyUnpriced}
+            tone="warn"
+            onClick={() => setOnlyUnpriced((v) => !v)}
+          >
+            仅看未定价{unpricedCount > 0 ? ` (${unpricedCount})` : ""}
+          </FilterToggle>
+        </div>
+      </div>
       <div className="overflow-x-auto">
         <table className={cn(TABLE_BASE, "whitespace-nowrap")}>
           <thead className={THEAD_PLAIN}>
             <tr>
               <th className={cn(TH_BASE, "text-left")}>模型 ID</th>
+              <th className={cn(TH_BASE, "text-center")}>不计价</th>
               <th className={cn(TH_BASE, "text-left")}>币种</th>
               <th className={TH_NUM}>输入 /M</th>
               <th className={TH_NUM}>输出 /M</th>
@@ -528,10 +631,10 @@ export function PricingPanel({
             </tr>
           </thead>
           <tbody>
-            {rows.map((r, i) => {
+            {visibleEntries.map(({ r, origIdx: i }) => {
               const open = expanded.has(r.modelId);
               return (
-                <Fragment key={r.modelId + i}>
+                <Fragment key={r.modelId}>
                   <tr
                     className={cn(
                       TR_ROW,
@@ -549,16 +652,38 @@ export function PricingPanel({
                       </Hint>
                       {r.modelId}
                     </td>
+                    <td className={cn(TD_BASE, "text-center")}>
+                      <ToggleBtn
+                        active={r.exempt}
+                        label="不计价"
+                        hint={
+                          r.exempt
+                            ? "已标记不计价：该模型费用恒为 0，且不再显示「未定价」徽标（点击恢复计价）"
+                            : "标记为不计价：用于无法按 token 定价的模型（本地/内网端点、按张计价的图片模型等）"
+                        }
+                        onClick={() => {
+                          update(i, "exempt", !r.exempt);
+                          refreshEstimate();
+                        }}
+                      />
+                    </td>
                     <td className={TD_BASE}>
                       <Hint
                         className="w-[250px]"
-                        content={<HintText>该行价格数字的币种；人民币价会按汇率折成美元参与计算。</HintText>}
+                        content={
+                          <HintText>
+                            {r.exempt
+                              ? "不计价模型不参与计价，币种已锁定。"
+                              : "该行价格数字的币种；人民币价会按汇率折成美元参与计算。"}
+                          </HintText>
+                        }
                       >
                         <div className="inline-block" onClick={(e) => e.stopPropagation()}>
                           <Dropdown
                             variant="compact"
                             value={r.currency}
                             options={CURRENCY_OPTIONS}
+                            disabled={r.exempt}
                             onChange={(val) => {
                               update(i, "currency", val);
                               refreshEstimate();
@@ -575,6 +700,7 @@ export function PricingPanel({
                           min="0"
                           step="0.01"
                           value={r[f]}
+                          disabled={r.exempt}
                           onClick={(e) => e.stopPropagation()}
                           onChange={(e) => update(i, f, e.target.value)}
                           onBlur={commitOnBlur}
@@ -586,10 +712,13 @@ export function PricingPanel({
                       <ToggleBtn
                         active={r.peakEnabled}
                         label="峰谷"
+                        disabled={r.exempt}
                         hint={
-                          r.peakEnabled
-                            ? `已启用：峰时段单价 = 谷时价 × ${r.peakMultiplier}（点击停用）`
-                            : "启用峰时段加价"
+                          r.exempt
+                            ? "不计价模型不参与计价，峰谷已锁定。"
+                            : r.peakEnabled
+                              ? `已启用：峰时段单价 = 谷时价 × ${r.peakMultiplier}（点击停用）`
+                              : "启用峰时段加价"
                         }
                         onClick={() => {
                           update(i, "peakEnabled", !r.peakEnabled);
@@ -601,7 +730,14 @@ export function PricingPanel({
                       <ToggleBtn
                         active={r.longEnabled}
                         label="长上下文"
-                        hint={r.longEnabled ? "已启用长上下文加价（点击停用）" : "启用长上下文加价"}
+                        disabled={r.exempt}
+                        hint={
+                          r.exempt
+                            ? "不计价模型不参与计价，长上下文已锁定。"
+                            : r.longEnabled
+                              ? "已启用长上下文加价（点击停用）"
+                              : "启用长上下文加价"
+                        }
                         onClick={() => {
                           update(i, "longEnabled", !r.longEnabled);
                           refreshEstimate();
@@ -617,15 +753,15 @@ export function PricingPanel({
                       }
                     >
                       <td className={cn(CELL, "text-muted-foreground")}>
-                        {r.modelId.trim() ? (r.est == null ? "…" : fmtCostIn(r.est, r.currency)) : "—"}
+                        {!r.modelId.trim() || r.exempt ? "—" : r.est == null ? "…" : fmtCostIn(r.est, r.currency)}
                       </td>
                     </Hint>
                   </tr>
                   {open && (
                     <tr className="bg-muted/25 [&>td]:border-b [&>td]:border-border/40">
-                      <td colSpan={9} className="px-2 py-2">
+                      <td colSpan={10} className="px-2 py-2">
                         <div className="flex flex-col gap-2 pl-6 text-xs">
-                          <div className={cn("flex flex-wrap items-center gap-2", !r.peakEnabled && "opacity-50")}>
+                          <div className={cn("flex flex-wrap items-center gap-2", (!r.peakEnabled || r.exempt) && "opacity-50")}>
                             <span className="w-16 font-medium text-foreground">峰谷定价</span>
                             <label className="flex items-center gap-1.5 text-muted-foreground">
                               峰时段单价 ×
@@ -634,60 +770,38 @@ export function PricingPanel({
                                 type="number"
                                 min="1"
                                 step="0.1"
-                                disabled={!r.peakEnabled}
+                                disabled={!r.peakEnabled || r.exempt}
                                 value={r.peakMultiplier}
                                 onChange={(e) => update(i, "peakMultiplier", e.target.value)}
                                 onBlur={commitOnBlur}
                                 onKeyDown={commitOnEnter}
                               />
                             </label>
-                            <div className="flex items-center gap-0.5 rounded-md border border-border bg-background p-0.5">
-                              {([
-                                ["peak", "峰"],
-                                ["offPeak", "谷"],
-                              ] as const).map(([k, label]) => (
-                                <Hint
-                                  key={k}
-                                  className="w-[230px]"
-                                  content={
-                                    <HintText>
-                                      {k === "peak" ? "下列时段是峰时段，其余为谷。" : "下列时段是谷时段，其余为峰。"}
-                                    </HintText>
-                                  }
-                                >
-                                  <button
-                                    className={cn(
-                                      "rounded px-2 py-0.5 text-[11px] font-medium transition-colors disabled:opacity-50",
-                                      r.peakKind === k
-                                        ? "bg-primary text-primary-foreground"
-                                        : "text-muted-foreground hover:text-foreground",
-                                    )}
-                                    disabled={!r.peakEnabled}
-                                    onClick={() => switchPeakKind(i, k)}
-                                  >
-                                    {label}
-                                  </button>
-                                </Hint>
-                              ))}
-                            </div>
+                            <Segmented
+                              size="sm"
+                              value={r.peakKind}
+                              options={PEAK_KIND_OPTIONS}
+                              disabled={!r.peakEnabled || r.exempt}
+                              onChange={(k) => switchPeakKind(i, k)}
+                            />
                             <span className="text-muted-foreground">{r.peakKind === "offPeak" ? "谷" : "峰"}时段</span>
                             {r.peakWindows.map((w, wi) => (
                               <span key={wi} className="flex items-center gap-1">
                                 <TimeInput
                                   value={w.startMin}
-                                  disabled={!r.peakEnabled}
+                                  disabled={!r.peakEnabled || r.exempt}
                                   onChange={(v) => patchWindow(i, wi, { startMin: v })}
                                 />
                                 <span className="text-muted-foreground">–</span>
                                 <TimeInput
                                   value={w.endMin}
-                                  disabled={!r.peakEnabled}
+                                  disabled={!r.peakEnabled || r.exempt}
                                   onChange={(v) => patchWindow(i, wi, { endMin: v })}
                                 />
                                 <Hint className="w-[180px]" content={<HintText>删除该时段</HintText>}>
                                   <button
                                     className="rounded px-1 py-0.5 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-50"
-                                    disabled={!r.peakEnabled}
+                                    disabled={!r.peakEnabled || r.exempt}
                                     onClick={() => setWindows(i, r.peakWindows.filter((_, j) => j !== wi))}
                                   >
                                     ✕
@@ -698,7 +812,7 @@ export function PricingPanel({
                             <Hint className="w-[180px]" content={<HintText>添加一个时段</HintText>}>
                               <button
                                 className="rounded-md border border-border bg-background px-2 py-1 text-[11px] transition-colors hover:bg-muted disabled:opacity-50"
-                                disabled={!r.peakEnabled}
+                                disabled={!r.peakEnabled || r.exempt}
                                 onClick={() => setWindows(i, [...r.peakWindows, { startMin: 0, endMin: 0 }])}
                               >
                                 + 时段
@@ -708,7 +822,7 @@ export function PricingPanel({
                               <span className="text-[11px] text-warn">结束时间需晚于开始时间</span>
                             )}
                           </div>
-                          <div className={cn("flex flex-wrap items-center gap-3", !r.longEnabled && "opacity-50")}>
+                          <div className={cn("flex flex-wrap items-center gap-3", (!r.longEnabled || r.exempt) && "opacity-50")}>
                             <span className="w-16 font-medium text-foreground">长上下文</span>
                             <label className="flex items-center gap-1.5 text-muted-foreground">
                               单次请求输入 ≥
@@ -718,7 +832,7 @@ export function PricingPanel({
                                 min="0"
                                 step="1000"
                                 placeholder="270000"
-                                disabled={!r.longEnabled}
+                                disabled={!r.longEnabled || r.exempt}
                                 value={r.longThreshold}
                                 onChange={(e) => update(i, "longThreshold", e.target.value)}
                                 onBlur={commitOnBlur}
@@ -731,7 +845,7 @@ export function PricingPanel({
                                 min="0"
                                 step="0.1"
                                 placeholder="2"
-                                disabled={!r.longEnabled}
+                                disabled={!r.longEnabled || r.exempt}
                                 value={r.longMultiplier}
                                 onChange={(e) => update(i, "longMultiplier", e.target.value)}
                                 onBlur={commitOnBlur}
@@ -746,10 +860,12 @@ export function PricingPanel({
                 </Fragment>
               );
             })}
-            {rows.length === 0 && !error && (
+            {visibleEntries.length === 0 && !error && (
               <tr>
-                <td colSpan={9} className="px-2 py-8 text-center text-[13px] text-muted-foreground">
-                  当前时间范围内没有使用过模型
+                <td colSpan={10} className="px-2 py-8 text-center text-[13px] text-muted-foreground">
+                  {search || onlyUnpriced
+                    ? "没有匹配当前筛选条件的模型"
+                    : "当前时间范围内没有使用过模型"}
                 </td>
               </tr>
             )}
@@ -757,18 +873,18 @@ export function PricingPanel({
           {rows.length > 0 && (
             <tfoot>
               <tr className="text-[13px] font-medium">
-                <td className="px-2 py-2 text-muted-foreground" colSpan={8}>
+                <td className="px-2 py-2 text-muted-foreground" colSpan={9}>
                   合计(当前时间范围,按编辑中的价格)
                 </td>
                 <Hint
                   align="end"
                   className="w-[280px]"
                   content={
-                    <HintText>美元定价的模型合计（美元）· 人民币定价的模型合计（人民币）</HintText>
+                    <HintText>按模型币种各自汇总（单边为 0 自动隐藏，不展示无意义的 ¥0.00）</HintText>
                   }
                 >
                   <td className={cn(CELL, "text-foreground")}>
-                    {fmtAmount(totals.cny * moneyRate(), "cny")} · {fmtAmount(totals.usd, "usd")}
+                    {fmtCostSplit(totals.usd, totals.cny * moneyRate())}
                   </td>
                 </Hint>
               </tr>
@@ -778,16 +894,18 @@ export function PricingPanel({
       </div>
       <div className="flex items-center gap-2 px-2 pt-3">
         <input
-          className="w-56 rounded-md border border-border bg-background px-2 py-1.5 text-xs"
+          className="h-[30px] w-56 rounded-md border border-border bg-background px-2.5 text-xs text-foreground placeholder:text-muted-foreground/70 transition-colors focus:border-ring focus:outline-none"
           placeholder="新增模型 ID,如 glm-5.3"
           value={newModel}
           onChange={(e) => setNewModel(e.target.value)}
         />
         <button
-          className="rounded-md border border-border bg-card px-2.5 py-1.5 text-xs font-medium transition-colors hover:bg-muted"
+          type="button"
+          className="h-[30px] rounded-md border border-border bg-card px-2.5 text-xs font-medium transition-colors hover:bg-muted"
           onClick={() => {
             if (newModel.trim() && !rows.some((r) => r.modelId === newModel.trim())) {
               setRows([...rows, toRow(newModel.trim())]);
+              setDirty(true);
               refreshEstimate();
             }
             setNewModel("");
@@ -797,7 +915,8 @@ export function PricingPanel({
         </button>
       </div>
       {error && <p className="px-2 pt-2 text-xs text-danger">{error}</p>}
-      <div className="flex justify-end px-2 pt-3">
+      <div className="flex items-center justify-end gap-3 px-2 pt-3">
+        {dirty && <span className="text-[11px] text-warn">有未保存的单价改动</span>}
         <button
           className="rounded-lg bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-50"
           disabled={saving}

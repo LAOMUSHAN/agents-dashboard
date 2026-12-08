@@ -4,6 +4,7 @@ import type { SourceFilter, Summary, TrendPoint } from "../../shared/types";
 import { costSplitCandidates, fmtHitRate, fmtSpeed, fmtTokens } from "../format";
 import { sourcePartialNote } from "@/lib/sourceRegistry";
 import { Delta, Sparkline } from "./ui/data-viz";
+import { Hint, HintText } from "./ui/hint";
 import { cn } from "@/lib/utils";
 
 type Kpi = {
@@ -12,19 +13,18 @@ type Kpi = {
   unit?: string;
   hint: string;
   warn?: boolean;
+  onHintClick?: () => void;
   series: number[];
+  /** 与上一等长周期的真实环比（无上期数据时为 null，不再用区间截半补零伪造涨跌） */
+  deltaCur?: number | null;
+  deltaPrev?: number | null;
   /** pct = 相对变化；pp = 百分点（命中率） */
   mode: "pct" | "pp";
   /** 涨跌颜色语义：up=涨为好，down=跌为好，none=中性 */
   good?: "up" | "down" | "none";
-  /** 速率类指标用平均，量类用求和 */
-  avg?: boolean;
   /** 按可用宽度挑选的候选显示串（小数位从多到少）；有则用真实探针测量后取值 */
   candidates?: string[];
 };
-
-const mean = (xs: number[]) => (xs.length ? xs.reduce((s, x) => s + x, 0) / xs.length : 0);
-const sum = (xs: number[]) => xs.reduce((s, x) => s + x, 0);
 
 /**
  * 数值行的可用宽度 → 从候选中挑「放得下且小数位最多」的串。
@@ -126,10 +126,12 @@ function useFittedValue(candidates: string[] | undefined, fallback: string) {
 
 function KpiCard({ item }: { item: Kpi }) {
   const values = item.series.filter((v) => Number.isFinite(v));
-  const n = values.length;
-  const cut = Math.floor(n / 2);
-  const prev = n >= 2 ? (item.avg ? mean(values.slice(0, cut)) : sum(values.slice(0, cut))) : 0;
-  const cur = n >= 2 ? (item.avg ? mean(values.slice(cut)) : sum(values.slice(cut))) : 0;
+  const hasRealDelta =
+    item.deltaCur != null &&
+    item.deltaPrev != null &&
+    Number.isFinite(item.deltaCur) &&
+    Number.isFinite(item.deltaPrev) &&
+    (item.mode === "pp" ? item.deltaPrev > 0 : item.deltaPrev > 0);
   const { cardRef, value } = useFittedValue(item.candidates, item.value);
   const display = item.candidates ? value : item.value;
 
@@ -143,7 +145,27 @@ function KpiCard({ item }: { item: Kpi }) {
         <div className="text-[10.5px] font-medium tracking-[0.09em] text-muted-foreground uppercase">
           {item.label}
         </div>
-        <Delta current={cur} previous={prev} mode={item.mode} good={item.good} />
+        {hasRealDelta && (
+          <Hint
+            align="end"
+            openDelay={180}
+            className="w-[220px]"
+            content={
+              <HintText title="环比口径">
+                对比上一等长周期（选择「今天」时对比昨日同时段）。
+              </HintText>
+            }
+          >
+            <span>
+              <Delta
+                current={item.deltaCur as number}
+                previous={item.deltaPrev as number}
+                mode={item.mode}
+                good={item.good}
+              />
+            </span>
+          </Hint>
+        )}
       </div>
 
       <div className="mt-1.5 flex items-baseline gap-1">
@@ -159,14 +181,27 @@ function KpiCard({ item }: { item: Kpi }) {
       </div>
 
       <div className="mt-3 flex items-end justify-between gap-3">
-        <span
-          className={cn(
-            "min-w-0 truncate text-[11px]",
-            item.warn ? "font-medium text-warn" : "text-muted-foreground/85",
-          )}
-        >
-          {item.hint}
-        </span>
+        {item.onHintClick ? (
+          <button
+            type="button"
+            onClick={item.onHintClick}
+            className={cn(
+              "min-w-0 truncate text-left text-[11px] underline-offset-2 hover:underline",
+              item.warn ? "font-medium text-warn" : "text-muted-foreground/85",
+            )}
+          >
+            {item.hint}
+          </button>
+        ) : (
+          <span
+            className={cn(
+              "min-w-0 truncate text-[11px]",
+              item.warn ? "font-medium text-warn" : "text-muted-foreground/85",
+            )}
+          >
+            {item.hint}
+          </span>
+        )}
         <Sparkline values={values} className="h-7 w-[88px] shrink-0 opacity-90" />
       </div>
     </div>
@@ -175,16 +210,20 @@ function KpiCard({ item }: { item: Kpi }) {
 
 export function SummaryCards({
   summary,
+  previousSummary = null,
   trend = [],
   capabilities = [],
   source = "all",
+  onOpenUnpriced,
 }: {
   summary: Summary | null;
+  previousSummary?: Summary | null;
   trend?: TrendPoint[];
   /** 聚合范围下不完整的指标（如 DSH 不提供 reasoning tokens） */
   capabilities?: string[];
   /** 当前数据源范围；用于把「仅 zcode」与「部分来源未提供」说清楚 */
   source?: SourceFilter;
+  onOpenUnpriced?: () => void;
 }) {
   const [more, setMore] = useState(false);
   // 费用候选按精度排好序（完整 2 位小数在前，缩写兜底在后），首个用作探针测量前的
@@ -201,19 +240,33 @@ export function SummaryCards({
   const hermesSessionLevel = capabilities.includes("hermesSessionLevel");
   const partialNote = sourcePartialNote(source);
 
+  // 速率与命中率迷你趋势仅取非空活跃桶，避免空小时补 0 拉平折线
   const series = {
     tokens: trend.map((p) => p.inputTokens + p.outputTokens),
     cost: trend.map((p) => p.cost),
-    hit: trend.map((p) => {
-      const total = p.inputTokens + p.cacheCreateTokens;
-      return total > 0 ? p.cacheReadTokens / total : 0;
-    }),
-    decode: trend.map((p) => p.decodeTokensPerSec ?? 0),
+    hit: trend
+      .filter((p) => p.inputTokens + p.cacheCreateTokens > 0)
+      .map((p) => p.cacheReadTokens / (p.inputTokens + p.cacheCreateTokens)),
+    decode: trend
+      .filter((p) => p.decodeTokensPerSec != null && p.decodeTokensPerSec > 0)
+      .map((p) => p.decodeTokensPerSec as number),
     cacheRead: trend.map((p) => p.cacheReadTokens),
     input: trend.map((p) => p.inputTokens),
     output: trend.map((p) => p.outputTokens),
-    speed: trend.map((p) => p.tokensPerSec ?? 0),
+    speed: trend
+      .filter((p) => p.tokensPerSec != null && p.tokensPerSec > 0)
+      .map((p) => p.tokensPerSec as number),
   };
+
+  const prev = previousSummary && previousSummary.requests > 0 ? previousSummary : null;
+  const curHit =
+    summary && summary.inputTokens + summary.cacheCreateTokens > 0
+      ? summary.cacheReadTokens / (summary.inputTokens + summary.cacheCreateTokens)
+      : null;
+  const prevHit =
+    prev && prev.inputTokens + prev.cacheCreateTokens > 0
+      ? prev.cacheReadTokens / (prev.inputTokens + prev.cacheCreateTokens)
+      : null;
 
   const all: Kpi[] = summary
     ? [
@@ -222,16 +275,25 @@ export function SummaryCards({
           value: fmtTokens(summary.inputTokens + summary.outputTokens),
           hint: `缓存读 ${fmtTokens(summary.cacheReadTokens)}`,
           series: series.tokens,
+          deltaCur: summary.inputTokens + summary.outputTokens,
+          deltaPrev: prev ? prev.inputTokens + prev.outputTokens : null,
           mode: "pct",
         },
         {
           label: "估算费用",
           value: costCandidates[0] ?? "$0.00",
           candidates: costCandidates,
-          hint: summary.unpricedModels.length > 0 ? `${summary.unpricedModels.length} 个模型未配置单价` : "逐请求计价 · 含峰谷",
+          hint:
+            summary.unpricedModels.length > 0
+              ? `${summary.unpricedModels.length} 个模型未配置单价 → 去配置`
+              : "逐请求计价 · 含峰谷",
           warn: summary.unpricedModels.length > 0,
+          onHintClick: summary.unpricedModels.length > 0 ? onOpenUnpriced : undefined,
           series: series.cost,
+          deltaCur: summary.cost,
+          deltaPrev: prev ? prev.cost : null,
           mode: "pct",
+          good: "down",
         },
         {
           label: "缓存命中率",
@@ -242,8 +304,9 @@ export function SummaryCards({
           ),
           hint: "缓存读 ÷ 总 prompt（含缓存写）",
           series: series.hit,
+          deltaCur: curHit,
+          deltaPrev: prevHit,
           mode: "pp",
-          avg: true,
           good: "up",
         },
         {
@@ -258,8 +321,9 @@ export function SummaryCards({
               ? "输出 ÷ (LLM 耗时 − 首 token) · 仅含有流式时间戳的请求"
               : "输出 ÷ (LLM 耗时 − 首 token)",
           series: series.decode,
+          deltaCur: summary.decodeTokensPerSec,
+          deltaPrev: prev?.decodeTokensPerSec ?? null,
           mode: "pct",
-          avg: true,
           good: "up",
         },
         {
@@ -267,6 +331,8 @@ export function SummaryCards({
           value: fmtTokens(summary.cacheReadTokens),
           hint: `缓存写 ${fmtTokens(summary.cacheCreateTokens)}${partialCacheWrite ? partialNote : ""}`,
           series: series.cacheRead,
+          deltaCur: summary.cacheReadTokens,
+          deltaPrev: prev ? prev.cacheReadTokens : null,
           mode: "pct",
         },
         {
@@ -274,6 +340,8 @@ export function SummaryCards({
           value: fmtTokens(summary.inputTokens),
           hint: `含推理 ${fmtTokens(summary.reasoningTokens)}${partialReasoning ? partialNote : ""}`,
           series: series.input,
+          deltaCur: summary.inputTokens,
+          deltaPrev: prev ? prev.inputTokens : null,
           mode: "pct",
         },
         {
@@ -281,6 +349,8 @@ export function SummaryCards({
           value: fmtTokens(summary.outputTokens),
           hint: "含推理与工具调用",
           series: series.output,
+          deltaCur: summary.outputTokens,
+          deltaPrev: prev ? prev.outputTokens : null,
           mode: "pct",
         },
         {
@@ -292,8 +362,9 @@ export function SummaryCards({
               ? "输出 ÷ LLM 耗时 · 仅统计实时落库会话"
               : "输出 ÷ LLM 耗时",
           series: series.speed,
+          deltaCur: summary.tokensPerSec,
+          deltaPrev: prev?.tokensPerSec ?? null,
           mode: "pct",
-          avg: true,
           good: "up",
         },
       ]

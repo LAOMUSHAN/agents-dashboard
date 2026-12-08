@@ -319,7 +319,126 @@ header[data-scrolled="true"] .header-hairline {
   background-clip: padding-box;
 }
 
+/* ==========================================================================
+   请求日志实时动效：
+   1) 垂直 28px 细光柱左→右扫光（不倾斜、全对话等宽、速度由实时吞吐驱动）
+   2) 来源圆点纯透明度呼吸（不动尺寸、绝不晃动）
+   3) 刷新增量 +Δtoken 从速度列向左淡出汇入 Tokens 列
+   4) 密码锁式向下滚轮（9→0 自上而下排列，增加时向下滚位）
+   ========================================================================== */
+@keyframes text-shimmer-ltr {
+  0% {
+    background-position: calc(0% - 52px) 0, 0 0;
+  }
+  100% {
+    background-position: calc(100% + 52px) 0, 0 0;
+  }
+}
+
+.title-shimmer {
+  background-image:
+    linear-gradient(
+      90deg,
+      var(--shimmer-peak-0) 0%,
+      var(--shimmer-peak-mid) 28%,
+      var(--shimmer-peak) 50%,
+      var(--shimmer-peak-mid) 72%,
+      var(--shimmer-peak-0) 100%
+    ),
+    linear-gradient(var(--shimmer-base), var(--shimmer-base));
+  background-size: 28px 100%, 100% 100%;
+  background-repeat: no-repeat, no-repeat;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent !important;
+  animation: text-shimmer-ltr var(--shimmer-dur, 4s) linear infinite;
+}
+
+@keyframes dot-breathe {
+  0%,
+  100% {
+    opacity: 0.32;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+.dot-live {
+  animation: dot-breathe var(--dot-dur, 2.4s) ease-in-out infinite;
+}
+
+@keyframes fly-to-tokens {
+  0% {
+    opacity: 0;
+    transform: translate3d(0px, 5px, 0) scale(0.88);
+  }
+  18% {
+    opacity: 1;
+    transform: translate3d(-4px, -1px, 0) scale(1);
+  }
+  74% {
+    opacity: 0.92;
+    transform: translate3d(calc(var(--fly-dx, -74px) * 0.74), -1px, 0) scale(0.98);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(var(--fly-dx, -74px), 0px, 0) scale(0.9);
+  }
+}
+
+.delta-fly {
+  position: absolute;
+  pointer-events: none;
+  white-space: nowrap;
+  z-index: 30;
+  animation: fly-to-tokens 620ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  will-change: transform, opacity;
+}
+
+.odo-wrap {
+  display: inline-flex;
+  align-items: baseline;
+  line-height: 1.25;
+  vertical-align: middle;
+  font-variant-numeric: tabular-nums;
+  transition: color 360ms ease;
+}
+
+.odo-slot {
+  position: relative;
+  display: inline-block;
+  height: 1.25em;
+  width: 0.62em;
+  overflow: hidden;
+  vertical-align: -0.18em;
+}
+
+.odo-reel {
+  display: flex;
+  flex-direction: column;
+  will-change: transform;
+}
+
+.odo-digit {
+  height: 1.25em;
+  line-height: 1.25em;
+  text-align: center;
+  flex-shrink: 0;
+}
+
 @media (prefers-reduced-motion: reduce) {
+  .title-shimmer {
+    animation: none;
+    background-image: none;
+    color: inherit !important;
+    -webkit-background-clip: border-box;
+    background-clip: border-box;
+  }
+  .dot-live,
+  .delta-fly {
+    animation: none;
+  }
   .cds-pop,
   .cds-pop-side {
     animation: none;

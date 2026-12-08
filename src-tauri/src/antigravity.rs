@@ -2795,7 +2795,16 @@ mod tests {
             .unwrap();
             let log = crate::queries::get_request_log(&qconn, &range, 1, 20, &pricing_path).unwrap();
             assert_eq!(log.total, 1);
-            assert_eq!(log.groups[0].requests.len(), 2);
+            // 请求日志现在保留错误/取消/运行中行（不再只展示 completed）：2 completed + 1 error = 3
+            assert_eq!(log.groups[0].requests.len(), 3);
+            assert_eq!(
+                log.groups[0]
+                    .requests
+                    .iter()
+                    .filter(|r| r.status == "error")
+                    .count(),
+                1
+            );
             let tools = crate::queries::get_tool_stats(&qconn, &range).unwrap();
             assert_eq!(tools.len(), 1);
             assert_eq!(tools[0].calls, 1);

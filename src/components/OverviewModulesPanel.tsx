@@ -58,6 +58,7 @@ function ModuleRow({
   onDragEnd,
   onDragOver,
   onDrop,
+  onToggleVisibility,
 }: {
   id: OverviewModuleId;
   index: number;
@@ -70,6 +71,7 @@ function ModuleRow({
   onDragEnd: () => void;
   onDragOver: (e: ReactDragEvent<HTMLLIElement>, section: Section, index: number) => void;
   onDrop: (e: ReactDragEvent<HTMLLIElement>) => void;
+  onToggleVisibility: (id: OverviewModuleId) => void;
 }) {
   const def = OVERVIEW_MODULE_MAP[id];
   const Icon = def.icon;
@@ -127,6 +129,17 @@ function ModuleRow({
         <Icon size={13} strokeWidth={1.8} />
       </span>
       <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-foreground">{def.label}</span>
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          onToggleVisibility(id);
+        }}
+        aria-label={section === "visible" ? `隐藏 ${def.label}` : `显示 ${def.label}`}
+        className="flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground/60 transition-colors hover:bg-accent hover:text-foreground"
+      >
+        {section === "visible" ? <Eye size={13} /> : <EyeOff size={13} />}
+      </button>
       </li>
     </Hint>
   );
@@ -255,6 +268,14 @@ export function OverviewModulesPanel({
     setDrop({ section, index: section === "visible" ? layout.visible.length : layout.hidden.length });
   };
 
+  const toggleVisibility = (id: OverviewModuleId) => {
+    if (layout.visible.includes(id)) {
+      move(id, "hidden", 0);
+    } else {
+      move(id, "visible", layout.visible.length);
+    }
+  };
+
   const reset = () => {
     setDragId(null);
     setDrop(null);
@@ -265,7 +286,7 @@ export function OverviewModulesPanel({
   return (
     <Panel
       title="总览模块"
-      sub="拖动排序；拖到横线下方即隐藏"
+      sub="拖动排序；点击右侧眼睛图标或拖到横线下方即可切换显隐"
       actions={
         <Hint
           align="end"
@@ -300,6 +321,7 @@ export function OverviewModulesPanel({
               onDragEnd={endDrag}
               onDragOver={overRow}
               onDrop={dropRow}
+              onToggleVisibility={toggleVisibility}
             />
           ))}
           {layout.visible.length === 0 && (
@@ -330,6 +352,7 @@ export function OverviewModulesPanel({
               onDragEnd={endDrag}
               onDragOver={overRow}
               onDrop={dropRow}
+              onToggleVisibility={toggleVisibility}
             />
           ))}
           {layout.hidden.length === 0 && (

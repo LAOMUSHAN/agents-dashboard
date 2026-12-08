@@ -31,7 +31,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const SCHEMA_VERSION: &str = "1";
+const SCHEMA_VERSION: &str = "2";
 /// 单次 LLM 耗时上限（10 分钟），超过记 NULL 避免休眠或等待拉偏速度。
 const MAX_LLM_DURATION_MS: i64 = 600_000;
 /// 单次工具耗时上限（1 小时）。
@@ -97,6 +97,7 @@ struct PartTiming {
 
 struct ToolRow {
     id: String,
+    session_id: String,
     tool_name: String,
     status: String,
     started_at: i64,
@@ -213,10 +214,15 @@ impl MimoIndexer {
         {
             let mut stmt = tx.prepare(
                 "INSERT OR REPLACE INTO mimo_session(id, parent_id, directory, title, task_type)
-                 VALUES(?1, ?2, ?3, ?4, 'interactive')",
+                 VALUES(?1, ?2, ?3, ?4, ?5)",
             )?;
             for s in &sessions {
-                stmt.execute(params![s.id, s.parent_id, s.directory, s.title])?;
+                let task_type = if s.parent_id.is_some() {
+                    "subagent_child"
+                } else {
+                    "interactive"
+                };
+                stmt.execute(params![s.id, s.parent_id, s.directory, s.title, task_type])?;
             }
         }
         {
@@ -255,11 +261,11 @@ impl MimoIndexer {
         }
         {
             let mut stmt = tx.prepare(
-                "INSERT OR REPLACE INTO mimo_tool_usage(id, tool_name, status, started_at, duration_ms)
-                 VALUES(?1, ?2, ?3, ?4, ?5)",
+                "INSERT OR REPLACE INTO mimo_tool_usage(id, session_id, tool_name, status, started_at, duration_ms)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
             )?;
             for t in &tools {
-                stmt.execute(params![t.id, t.tool_name, t.status, t.started_at, t.duration_ms])?;
+                stmt.execute(params![t.id, t.session_id, t.tool_name, t.status, t.started_at, t.duration_ms])?;
             }
         }
         for (k, v) in [
@@ -390,6 +396,7 @@ pub fn ensure_tables(conn: &Connection) -> Result<(), AppError> {
          CREATE INDEX IF NOT EXISTS idx_mimo_mu_session ON mimo_model_usage(session_id);
          CREATE TABLE IF NOT EXISTS mimo_tool_usage(
             id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL DEFAULT '',
             tool_name TEXT NOT NULL,
             status TEXT NOT NULL,
             started_at INTEGER NOT NULL,
@@ -397,7 +404,30 @@ pub fn ensure_tables(conn: &Connection) -> Result<(), AppError> {
          );
          CREATE INDEX IF NOT EXISTS idx_mimo_tu_time ON mimo_tool_usage(started_at);",
     )?;
+    if !has_column(conn, "mimo_tool_usage", "session_id") {
+        let _ = conn.execute(
+            "ALTER TABLE mimo_tool_usage ADD COLUMN session_id TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+    }
+    let _ = conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_mimo_tu_session ON mimo_tool_usage(session_id, started_at)",
+        [],
+    );
     Ok(())
+}
+
+fn has_column(conn: &Connection, table: &str, col: &str) -> bool {
+    if let Ok(mut st) = conn.prepare(&format!("PRAGMA table_info(\"{table}\")")) {
+        if let Ok(rows) = st.query_map([], |r| r.get::<_, String>(1)) {
+            for c in rows.flatten() {
+                if c == col {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn open_ro(path: &Path) -> Result<Connection, AppError> {
@@ -585,6 +615,7 @@ fn read_mimo_source(path: &Path) -> Result<(Vec<SessionRow>, Vec<ModelRow>, Vec<
                     }
                     tools.push(ToolRow {
                         id: pid,
+                        session_id: sid.clone(),
                         tool_name,
                         status,
                         started_at,

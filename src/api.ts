@@ -5,6 +5,7 @@ import type {
   ErrorStats,
   HeatCell,
   LatencyStat,
+  LiveSessionsSummary,
   ModelStat,
   ModelTrendPoint,
   PriceEntry,
@@ -12,6 +13,7 @@ import type {
   ProjectStat,
   ProviderStat,
   ProviderTrendPoint,
+  RequestLogFilters,
   RequestLogResponse,
   SourceFilter,
   Summary,
@@ -65,14 +67,23 @@ export const api = {
   models: (range: Range) => invoke<ModelStat[]>("get_models", { range: resolveRange(range) }),
   projects: (range: Range) => invoke<ProjectStat[]>("get_projects", { range: resolveRange(range) }),
   providers: (range: Range) => invoke<ProviderStat[]>("get_providers", { range: resolveRange(range) }),
-  // 分页单位是根会话:每页返回 N 个主会话(含其子代理请求)
-  requests: (range: Range, page: number, pageSize = 10, source: SourceFilter = "all") =>
+  // 分页单位是根会话:每页返回 N 个主会话(含其子代理请求与服务端筛选)
+  requests: (
+    range: Range,
+    page: number,
+    pageSize = 10,
+    source: SourceFilter = "all",
+    filters?: RequestLogFilters,
+  ) =>
     invoke<RequestLogResponse>("get_requests", {
       range: resolveRange(range),
       page,
       pageSize,
       source,
+      filters: filters ?? null,
     }),
+  liveSessions: (source: SourceFilter = "all") =>
+    invoke<LiveSessionsSummary>("get_live_sessions", { source }),
   // 界面偏好：与 pricing.json 同目录的 ui-prefs.json，跨 dev/release 与数据清理都稳定
   getUiPrefs: () => invoke<Record<string, unknown>>("get_ui_prefs"),
   saveUiPrefs: (prefs: Record<string, unknown>) => invoke<void>("save_ui_prefs", { prefs }),

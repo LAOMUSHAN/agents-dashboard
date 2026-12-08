@@ -15,6 +15,7 @@ use crate::codex;
 use crate::hermes;
 use crate::mimo;
 use crate::zcode_history;
+use crate::zcode_live;
 use crate::error::AppError;
 use crate::sources::SourceFilter;
 use rusqlite::Connection;
@@ -27,6 +28,37 @@ const MODEL_COLUMNS: &str = "source, id, session_id, model_id, provider_id, agen
      retry_count, cancelled_by_user, context_exceeded, error_type, error_code, error_message, \
      call_count";
 const TOOL_COLUMNS: &str = "source, tool_name, status, started_at, duration_ms";
+const TOOL_SESS_COLUMNS: &str = "source, session_id, tool_name, status, started_at, duration_ms";
+
+const ZL_MODEL: &str = "SELECT 'zcode', 'zc:' || id, 'zc:' || session_id, model_id, \
+     'zc:' || provider_id, agent, status, started_at, duration_ms, time_to_first_token_ms, \
+     input_tokens, output_tokens, reasoning_tokens, cache_read_input_tokens, \
+     cache_creation_input_tokens, retry_count, cancelled_by_user, context_exceeded, \
+     error_type, error_code, error_message, 1 FROM zcode_live_model_usage";
+const ZL_SESSION_INSERT: &str = "INSERT OR IGNORE INTO session(source,id,parent_id,directory,title,task_type)
+     SELECT 'zcode', 'zc:' || id, CASE WHEN parent_id IS NOT NULL THEN 'zc:' || parent_id ELSE NULL END, directory, title, task_type FROM zcode_live_session";
+const CLAUDE_INFLIGHT_MODEL: &str = "SELECT 'claude', 'cc:inflight:' || r.id, 'cc:' || r.session_id, \
+     COALESCE(r.model, 'unknown'), 'cc:anthropic', 'main', 'running', r.started_at, NULL, NULL, \
+     0, 0, 0, 0, 0, 0, 0, 0, NULL, NULL, NULL, 1 \
+     FROM claude_api_request r \
+     WHERE r.started_at >= (CAST(strftime('%s','now') AS INTEGER) * 1000 - 600000) \
+       AND NOT EXISTS ( \
+         SELECT 1 FROM claude_model_usage m \
+         WHERE m.request_ref = r.id \
+            OR (m.session_id = r.session_id AND m.started_at >= r.started_at) \
+       ) \
+       AND r.started_at = ( \
+         SELECT MAX(r2.started_at) FROM claude_api_request r2 WHERE r2.session_id = r.session_id \
+       )";
+
+const ZL_TOOL_SESS: &str = "SELECT 'zcode', CASE WHEN session_id <> '' THEN 'zc:' || session_id ELSE '' END, tool_name, status, started_at, duration_ms FROM zcode_live_tool_usage";
+const ZH_TOOL_SESS: &str = "SELECT 'zcode', '', tool_name, status, started_at, duration_ms FROM zcode_history_tool_usage";
+const DSH_TOOL_SESS: &str = "SELECT 'dsh', 'dsh:' || session_id, tool_name, status, started_at, duration_ms FROM dsh_tool_usage";
+const CLAUDE_TOOL_SESS: &str = "SELECT 'claude', 'cc:' || session_id, tool_name, status, started_at, duration_ms FROM claude_tool_usage";
+const AG_TOOL_SESS: &str = "SELECT 'antigravity', 'ag:' || session_id, tool_name, status, started_at, duration_ms FROM antigravity_tool_usage";
+const CX_TOOL_SESS: &str = "SELECT 'codex', 'cx:' || session_id, tool_name, status, started_at, duration_ms FROM codex_tool_usage";
+const HM_TOOL_SESS: &str = "SELECT 'hermes', '', tool_name, status, started_at, duration_ms FROM hermes_tool_usage";
+const MM_TOOL_SESS: &str = "SELECT 'mimo', CASE WHEN session_id <> '' THEN 'mm:' || session_id ELSE '' END, tool_name, status, started_at, duration_ms FROM mimo_tool_usage";
 
 const ZC_MODEL: &str = "SELECT 'zcode', 'zc:' || id, 'zc:' || session_id, model_id, \
      'zc:' || provider_id, agent, status, started_at, duration_ms, time_to_first_token_ms, \
@@ -181,6 +213,77 @@ pub fn open_query(
     ))
     .map_err(|e| AppError::Unavailable(format!("创建统一查询视图失败: {e}")))?;
     // 查询连接不允许写任何库（包括 attach 的 zcode）
+    conn.execute_batch("PRAGMA query_only=ON;")
+        .map_err(|e| AppError::Unavailable(format!("设置只读查询失败: {e}")))?;
+    Ok(conn)
+}
+
+/// 纯索引库查询连接（不 ATTACH 5GB+ zcode 主库）：
+/// ZCode 实时数据走紧凑镜像 `zcode_live_*`，Claude 补并在途 `claude_api_request`，
+/// 并暴露带 `session_id` 的 `tool_usage_with_session` 视图供请求日志逐步骤归属工具调用。
+pub fn open_index_query(
+    index_path: &Path,
+    filter: SourceFilter,
+) -> Result<Connection, AppError> {
+    let conn = Connection::open(index_path).map_err(|e| {
+        AppError::Unavailable(format!(
+            "无法打开 DSH 索引库 {}: {e}",
+            index_path.display()
+        ))
+    })?;
+    let _ = conn.execute_batch("PRAGMA busy_timeout=5000;");
+    crate::dsh::ensure_tables(&conn)?;
+    claude::ensure_tables(&conn)?;
+    zcode_history::ensure_tables(&conn)?;
+    zcode_live::ensure_tables(&conn)?;
+    antigravity::ensure_tables(&conn)?;
+    codex::ensure_tables(&conn)?;
+    hermes::ensure_tables(&conn)?;
+    mimo::ensure_tables(&conn)?;
+
+    conn.execute_batch(
+        "CREATE TEMP TABLE session(
+            source TEXT, id TEXT PRIMARY KEY, parent_id TEXT,
+            directory TEXT, title TEXT, task_type TEXT
+         );
+         CREATE INDEX idx_session_parent ON session(parent_id);",
+    )
+    .map_err(|e| AppError::Unavailable(format!("创建会话查询面失败: {e}")))?;
+    match filter {
+        SourceFilter::All => conn.execute_batch(&format!(
+            "{ZL_SESSION_INSERT}; {CX_SESSION_INSERT}; {DSH_SESSION_INSERT}; {CLAUDE_SESSION_INSERT}; {AG_SESSION_INSERT}; {HM_SESSION_INSERT}; {MM_SESSION_INSERT};"
+        )),
+        SourceFilter::Zcode => conn.execute_batch(ZL_SESSION_INSERT),
+        SourceFilter::Codex => conn.execute_batch(CX_SESSION_INSERT),
+        SourceFilter::Dsh => conn.execute_batch(DSH_SESSION_INSERT),
+        SourceFilter::Claude => conn.execute_batch(CLAUDE_SESSION_INSERT),
+        SourceFilter::Antigravity => conn.execute_batch(AG_SESSION_INSERT),
+        SourceFilter::Hermes => conn.execute_batch(HM_SESSION_INSERT),
+        SourceFilter::Mimo => conn.execute_batch(MM_SESSION_INSERT),
+    }
+    .map_err(|e| AppError::Unavailable(format!("填充会话查询面失败: {e}")))?;
+
+    let zc_model = format!("{ZL_MODEL} UNION ALL {ZH_MODEL}");
+    let cc_model = format!("{CLAUDE_MODEL} UNION ALL {CLAUDE_INFLIGHT_MODEL}");
+    let zc_tool_s = format!("{ZL_TOOL_SESS} UNION ALL {ZH_TOOL_SESS}");
+    let (model, tool_s) = match filter {
+        SourceFilter::All => (
+            format!("{zc_model} UNION ALL {CX_MODEL} UNION ALL {DSH_MODEL} UNION ALL {cc_model} UNION ALL {AG_MODEL} UNION ALL {HM_MODEL} UNION ALL {MM_MODEL}"),
+            format!("{zc_tool_s} UNION ALL {CX_TOOL_SESS} UNION ALL {DSH_TOOL_SESS} UNION ALL {CLAUDE_TOOL_SESS} UNION ALL {AG_TOOL_SESS} UNION ALL {HM_TOOL_SESS} UNION ALL {MM_TOOL_SESS}"),
+        ),
+        SourceFilter::Zcode => (zc_model, zc_tool_s),
+        SourceFilter::Codex => (CX_MODEL.to_string(), CX_TOOL_SESS.to_string()),
+        SourceFilter::Dsh => (DSH_MODEL.to_string(), DSH_TOOL_SESS.to_string()),
+        SourceFilter::Claude => (cc_model, CLAUDE_TOOL_SESS.to_string()),
+        SourceFilter::Antigravity => (AG_MODEL.to_string(), AG_TOOL_SESS.to_string()),
+        SourceFilter::Hermes => (HM_MODEL.to_string(), HM_TOOL_SESS.to_string()),
+        SourceFilter::Mimo => (MM_MODEL.to_string(), MM_TOOL_SESS.to_string()),
+    };
+    conn.execute_batch(&format!(
+        "CREATE TEMP VIEW model_usage({MODEL_COLUMNS}) AS {model};
+         CREATE TEMP VIEW tool_usage_with_session({TOOL_SESS_COLUMNS}) AS {tool_s};"
+    ))
+    .map_err(|e| AppError::Unavailable(format!("创建索引查询视图失败: {e}")))?;
     conn.execute_batch("PRAGMA query_only=ON;")
         .map_err(|e| AppError::Unavailable(format!("设置只读查询失败: {e}")))?;
     Ok(conn)
@@ -375,6 +478,113 @@ mod tests {
                 ("zcode".to_string(), 1),
             ]
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn index_query_surfaces_running_errors_tools_and_filters() {
+        let dir = temp_dir("idx-req-log");
+        let index = dir.join("dsh-index.sqlite");
+        let pricing = dir.join("pricing.json");
+        let now = crate::queries::now_ms();
+
+        {
+            let conn = Connection::open(&index).unwrap();
+            crate::zcode_live::ensure_tables(&conn).unwrap();
+            crate::claude::ensure_tables(&conn).unwrap();
+            conn.execute_batch(&format!(
+                "INSERT INTO zcode_live_session VALUES('s-done', NULL, 'C:\\\\projA', 'Finished task', 'interactive');
+                 INSERT INTO zcode_live_model_usage VALUES('u1','s-done','model-a','p1','main','completed',
+                    {},5000,1200,1000,200,80,700,0,0,0,0,NULL,NULL,NULL);
+                 INSERT INTO zcode_live_model_usage VALUES('u2','s-done','model-a','p1','main','error',
+                    {},3000,NULL,0,0,0,0,0,1,0,0,'timeout','504','stream idle timeout');
+                 INSERT INTO zcode_live_tool_usage VALUES(1,'s-done','read_file','completed',{},40);
+                 INSERT INTO zcode_live_tool_usage VALUES(2,'s-done','read_file','completed',{},60);
+                 INSERT INTO zcode_live_tool_usage VALUES(3,'s-done','run_command','error',{},250);
+
+                 INSERT INTO claude_session(id,raw_id,parent_id,directory,title,task_type,origin,agent,time_created,time_updated)
+                    VALUES('s-live','s-live',NULL,'C:\\\\projB','Live Claude chat','interactive','code','main',{},{});
+                 INSERT INTO claude_api_request VALUES('req-live-1','s-live',{},'claude-opus-5-5');",
+                now - 120_000,
+                now - 60_000,
+                now - 119_500,
+                now - 119_000,
+                now - 118_500,
+                now - 30_000,
+                now - 10_000,
+                now - 10_000,
+            ))
+            .unwrap();
+        }
+
+        let conn = open_index_query(&index, SourceFilter::All).unwrap();
+        let range = crate::types::Range::default();
+        let all = crate::queries::get_request_log_filtered(
+            &conn,
+            &range,
+            1,
+            15,
+            &pricing,
+            &crate::types::RequestLogFilters::default(),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(all.total, 2);
+        // 正在运行的 Claude 合成会话应排在第一位
+        assert_eq!(all.groups[0].session_id, "cc:s-live");
+        assert_eq!(all.groups[0].requests[0].status, "running");
+
+        // 已完成会话保留了 error 行且步骤 #1 正确归属了工具摘要
+        let done = &all.groups[1];
+        assert_eq!(done.session_id, "zc:s-done");
+        assert_eq!(done.requests.len(), 2);
+        assert_eq!(done.requests[0].reasoning_tokens, 80);
+        assert_eq!(done.requests[0].tools.len(), 2);
+        assert_eq!(done.requests[0].tools[0].name, "run_command"); // 含错误的工具排在最前
+        assert_eq!(done.requests[0].tools[0].errors, 1);
+        assert_eq!(done.requests[0].tools[1].name, "read_file");
+        assert_eq!(done.requests[0].tools[1].count, 2);
+        assert_eq!(done.requests[1].status, "error");
+        assert_eq!(done.requests[1].error_message.as_deref(), Some("stream idle timeout"));
+
+        // 按状态 error 筛选只返回含错会话的 error 行
+        let errs = crate::queries::get_request_log_filtered(
+            &conn,
+            &range,
+            1,
+            15,
+            &pricing,
+            &crate::types::RequestLogFilters {
+                status: Some("error".into()),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(errs.total, 1);
+        assert_eq!(errs.groups[0].requests.len(), 1);
+        assert_eq!(errs.groups[0].requests[0].status, "error");
+
+        // 按 search 筛选匹配 error_message
+        let searched = crate::queries::get_request_log_filtered(
+            &conn,
+            &range,
+            1,
+            15,
+            &pricing,
+            &crate::types::RequestLogFilters {
+                search: Some("idle timeout".into()),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(searched.total, 1);
+        assert_eq!(searched.groups[0].session_id, "zc:s-done");
 
         let _ = fs::remove_dir_all(&dir);
     }

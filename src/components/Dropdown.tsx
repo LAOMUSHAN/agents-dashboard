@@ -29,6 +29,8 @@ type DropdownProps<T extends string | number> = {
   variant?: "pill" | "field" | "icon" | "compact";
   /** 菜单展开方向：right 从触发器右侧飞出（侧栏底部） */
   menuPlacement?: "below" | "above" | "right";
+  /** 禁用：触发器置灰且不响应点击/键盘（如「不计价」行不允许改币种） */
+  disabled?: boolean;
   title?: string;
   className?: string;
 };
@@ -42,6 +44,7 @@ export function Dropdown<T extends string | number>({
   extra,
   variant = "pill",
   menuPlacement = "below",
+  disabled = false,
   title,
   className,
 }: DropdownProps<T>) {
@@ -73,6 +76,7 @@ export function Dropdown<T extends string | number>({
   }, [open, options, value]);
 
   const onKeyDown = (e: ReactKeyboardEvent<HTMLButtonElement>) => {
+    if (disabled) return;
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault();
       if (!open) {
@@ -102,13 +106,16 @@ export function Dropdown<T extends string | number>({
           variant === "compact" &&
             "h-[26px] gap-1 rounded-md border border-border bg-background px-1.5 text-[11.5px] text-foreground hover:border-[var(--cds-border-strong)]",
           open && variant === "icon" && "border-accent-border bg-clay-soft text-foreground",
+          disabled && "cursor-not-allowed opacity-40 hover:border-border hover:text-muted-foreground",
         )}
         title={variant === "icon" ? `${title ?? "选择"}：${selected?.label ?? ""}` : title}
         aria-label={variant === "icon" ? `${title ?? "选择"}（当前：${selected?.label ?? ""}）` : undefined}
         aria-haspopup="listbox"
         aria-expanded={open}
+        disabled={disabled}
         onClick={(e) => {
           e.stopPropagation();
+          if (disabled) return;
           setOpen((o) => !o);
         }}
         onKeyDown={onKeyDown}

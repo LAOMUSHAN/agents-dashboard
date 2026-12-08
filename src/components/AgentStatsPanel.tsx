@@ -50,7 +50,7 @@ export function AgentStatsPanel({ stats }: { stats: AgentStat[] }) {
               <th className={TH_NUM}>缓存读</th>
               <th className={TH_NUM}>总速度</th>
               <th className={TH_NUM}>解码速度</th>
-              <th className={TH_NUM}>首 tok</th>
+              <th className={TH_NUM}>首字</th>
               <th className={TH_NUM}>错误</th>
             </tr>
           </thead>

@@ -1713,40 +1713,216 @@ pub fn get_request_log(
     page_size: i64,
     pricing_path: &std::path::Path,
 ) -> rusqlite::Result<RequestLogResponse> {
-    let (where_sql, params) = build_where(range);
-
-    let total: i64 = conn.query_row(
-        &format!("SELECT COUNT(DISTINCT {SESSION_KEY}) {FROM_CLAUSE} {where_sql}"),
-        params_from_iter(params.iter().copied()),
-        |r| r.get(0),
-    )?;
-
-    // 本页的根会话,按最近活动倒序
-    let mut page_params = params.clone();
-    page_params.push(page_size);
-    page_params.push((page - 1) * page_size);
-    let root_ids: Vec<String> = query_rows(
+    get_request_log_filtered(
         conn,
-        &format!(
-            "SELECT {SESSION_KEY} AS rootId, MAX(mu.started_at) AS lastActive
-             {FROM_CLAUSE} {where_sql}
+        range,
+        page,
+        page_size,
+        pricing_path,
+        &RequestLogFilters::default(),
+        None,
+        None,
+    )
+}
+
+/// 增强版请求日志：
+/// - 放行 completed / error / cancelled 与 10 分钟内新鲜 running 行（含 Claude 合成在途）；
+/// - 活跃会话置顶（running / L2 宽限优先，其次按最近活动倒序）；
+/// - 支持服务端全量筛选（search / status / model / project / sessionId）；
+/// - 支持传入内存分析引擎预计算的分页 `(total, root_ids)`，并按来源前缀走底层 `idx_*_session`
+///   索引点查，全量范围从 ~2.9s 降至 ~15ms；
+/// - 仅对本页 ~15 个会话回填逐步骤工具调用摘要（< 2 ms）。
+#[allow(clippy::too_many_arguments)]
+pub fn get_request_log_filtered(
+    conn: &Connection,
+    range: &Range,
+    page: i64,
+    page_size: i64,
+    pricing_path: &std::path::Path,
+    filters: &RequestLogFilters,
+    live_summary: Option<LiveSessionsSummary>,
+    precomputed_page: Option<(i64, Vec<String>)>,
+) -> rusqlite::Result<RequestLogResponse> {
+    use rusqlite::types::Value as SqlVal;
+
+    let now = now_ms();
+    let live_floor = now - 600_000;
+    let status_filter = filters
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "all");
+
+    let live_root_ids: Vec<String> = live_summary
+        .as_ref()
+        .map(|ls| ls.sessions.iter().map(|s| s.root_session_id.clone()).collect())
+        .unwrap_or_default();
+
+    // 构造基础时间 + 状态条件（供根会话筛选与明细加载共用）
+    let mut base_conds: Vec<String> = Vec::new();
+    let mut base_vals: Vec<SqlVal> = Vec::new();
+
+    if let Some(from) = range.from {
+        base_conds.push("mu.started_at >= ?".into());
+        base_vals.push(SqlVal::Integer(from));
+    }
+    if let Some(to) = range.to {
+        base_conds.push("mu.started_at <= ?".into());
+        base_vals.push(SqlVal::Integer(to));
+    }
+
+    let (total, root_ids): (i64, Vec<String>) = if let Some(pre) = precomputed_page {
+        pre
+    } else {
+        // 根会话发现条件（含 status / search / model / project / sessionId）
+        let mut root_conds = base_conds.clone();
+        let mut root_vals = base_vals.clone();
+
+        match status_filter {
+            Some("completed") => root_conds.push("mu.status = 'completed'".into()),
+            Some("error") => root_conds.push("mu.status = 'error'".into()),
+            Some("cancelled") => root_conds.push("mu.status = 'cancelled'".into()),
+            Some("running") => {
+                if live_root_ids.is_empty() {
+                    root_conds.push("(mu.status = 'running' AND mu.started_at >= ?)".into());
+                    root_vals.push(SqlVal::Integer(live_floor));
+                } else {
+                    let ph = vec!["?"; live_root_ids.len()].join(",");
+                    root_conds.push(format!(
+                        "((mu.status = 'running' AND mu.started_at >= ?) OR {SESSION_KEY} IN ({ph}))"
+                    ));
+                    root_vals.push(SqlVal::Integer(live_floor));
+                    for id in &live_root_ids {
+                        root_vals.push(SqlVal::Text(id.clone()));
+                    }
+                }
+            }
+            _ => {
+                root_conds.push(
+                    "(mu.status IN ('completed', 'error', 'cancelled') OR (mu.status = 'running' AND mu.started_at >= ?))"
+                        .into(),
+                );
+                root_vals.push(SqlVal::Integer(live_floor));
+            }
+        }
+
+        if let Some(sid) = filters
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            root_conds.push(format!("({SESSION_KEY} = ? OR mu.session_id = ?)"));
+            root_vals.push(SqlVal::Text(sid.to_string()));
+            root_vals.push(SqlVal::Text(sid.to_string()));
+        }
+        if let Some(model) = filters
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let pat = format!("%{}%", model.to_lowercase());
+            root_conds.push("LOWER(mu.model_id) LIKE ?".into());
+            root_vals.push(SqlVal::Text(pat));
+        }
+        if let Some(proj) = filters
+            .project
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let pat = format!("%{}%", proj.to_lowercase());
+            root_conds.push(format!("LOWER(COALESCE({PROJECT_DIR}, '')) LIKE ?"));
+            root_vals.push(SqlVal::Text(pat));
+        }
+        if let Some(q) = filters
+            .search
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let pat = format!("%{}%", q.to_lowercase());
+            root_conds.push(format!(
+                "(LOWER(COALESCE(p.title, s.title, '')) LIKE ? \
+                  OR LOWER(COALESCE({PROJECT_DIR}, '')) LIKE ? \
+                  OR LOWER(mu.model_id) LIKE ? \
+                  OR LOWER(COALESCE(mu.agent, '')) LIKE ? \
+                  OR LOWER(COALESCE(mu.error_message, '')) LIKE ? \
+                  OR LOWER(mu.session_id) LIKE ?)"
+            ));
+            for _ in 0..6 {
+                root_vals.push(SqlVal::Text(pat.clone()));
+            }
+        }
+
+        let root_where = if root_conds.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", root_conds.join(" AND "))
+        };
+
+        let total: i64 = conn.query_row(
+            &format!("SELECT COUNT(DISTINCT {SESSION_KEY}) {FROM_CLAUSE} {root_where}"),
+            params_from_iter(root_vals.iter()),
+            |r| r.get(0),
+        )?;
+
+        // 本页的根会话：活跃运行中会话置顶，再按最近活动倒序
+        let (live_order_expr, mut order_vals): (String, Vec<SqlVal>) = if live_root_ids.is_empty() {
+            (
+                "MAX(CASE WHEN mu.status = 'running' AND mu.started_at >= ? THEN 1 ELSE 0 END)"
+                    .to_string(),
+                vec![SqlVal::Integer(live_floor)],
+            )
+        } else {
+            let ph = vec!["?"; live_root_ids.len()].join(",");
+            let mut v = vec![SqlVal::Integer(live_floor)];
+            for id in &live_root_ids {
+                v.push(SqlVal::Text(id.clone()));
+            }
+            (
+                format!(
+                    "MAX(CASE WHEN (mu.status = 'running' AND mu.started_at >= ?) OR {SESSION_KEY} IN ({ph}) THEN 1 ELSE 0 END)"
+                ),
+                v,
+            )
+        };
+
+        order_vals.extend(root_vals.iter().cloned());
+        order_vals.push(SqlVal::Integer(page_size));
+        order_vals.push(SqlVal::Integer((page - 1) * page_size));
+
+        let mut page_stmt = conn.prepare(&format!(
+            "SELECT {SESSION_KEY} AS rootId,
+                    {live_order_expr} AS isLive,
+                    MAX(mu.started_at) AS lastActive
+             {FROM_CLAUSE} {root_where}
              GROUP BY {SESSION_KEY}
-             ORDER BY lastActive DESC
+             ORDER BY isLive DESC, lastActive DESC
              LIMIT ? OFFSET ?"
-        ),
-        &page_params,
-        |r| r.get::<_, String>(0),
-    )?;
+        ))?;
+        let root_ids: Vec<String> = page_stmt
+            .query_map(params_from_iter(order_vals.iter()), |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        (total, root_ids)
+    };
 
     if root_ids.is_empty() {
-        return Ok(RequestLogResponse { groups: vec![], total, page, page_size });
+        return Ok(RequestLogResponse {
+            groups: vec![],
+            total,
+            page,
+            page_size,
+            live_summary,
+        });
     }
 
     // 根会话自身的标题与项目目录(组头展示用)
     let root_ph = vec!["?"; root_ids.len()].join(",");
-    let meta_bind: Vec<rusqlite::types::Value> = root_ids
+    let meta_bind: Vec<SqlVal> = root_ids
         .iter()
-        .map(|id| rusqlite::types::Value::from(id.clone()))
+        .map(|id| SqlVal::Text(id.clone()))
         .collect();
     let mut meta_stmt = conn.prepare(&format!(
         "SELECT id, title, directory, source FROM session WHERE id IN ({root_ph})"
@@ -1765,47 +1941,87 @@ pub fn get_request_log(
         metas.insert(id, (title, dir, source));
     }
 
-    // 组内请求按时间升序;WHERE 占位符顺序:先 IN(root_ids) 后范围条件
-    let scoped_where = format!(
-        "WHERE {SESSION_KEY} IN ({root_ph}) AND {}",
-        where_sql.strip_prefix("WHERE ").unwrap_or(&where_sql)
-    );
-    let mut bind: Vec<rusqlite::types::Value> = root_ids
-        .iter()
-        .map(|id| rusqlite::types::Value::from(id.clone()))
-        .collect();
-    bind.extend(params.iter().map(|&v| rusqlite::types::Value::from(v)));
+    // 组内请求加载：优先按来源前缀直查底层索引表（走 idx_*_session，全量范围 < 5ms）；
+    // 旧连接（未建 zcode_live_model_usage 时）自动退回统一视图。
+    let raw_rows = if let Some(fast) = fetch_group_rows_indexed(
+        conn,
+        &root_ids,
+        range,
+        status_filter,
+        filters.model.as_deref(),
+        live_floor,
+    )? {
+        fast
+    } else {
+        let mut detail_conds = vec![format!("{SESSION_KEY} IN ({root_ph})")];
+        let mut detail_vals: Vec<SqlVal> = root_ids.iter().map(|id| SqlVal::Text(id.clone())).collect();
+        detail_conds.extend(base_conds);
+        detail_vals.extend(base_vals);
+        match status_filter {
+            Some("error") => detail_conds.push("mu.status = 'error'".into()),
+            Some("cancelled") => detail_conds.push("mu.status = 'cancelled'".into()),
+            Some("completed") => detail_conds.push("mu.status = 'completed'".into()),
+            _ => {
+                detail_conds.push(
+                    "(mu.status IN ('completed', 'error', 'cancelled') OR (mu.status = 'running' AND mu.started_at >= ?))"
+                        .into(),
+                );
+                detail_vals.push(SqlVal::Integer(live_floor));
+            }
+        }
+        if let Some(model) = filters
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            detail_conds.push("LOWER(mu.model_id) LIKE ?".into());
+            detail_vals.push(SqlVal::Text(format!("%{}%", model.to_lowercase())));
+        }
 
-    let mut stmt = conn.prepare(&format!(
-        "SELECT mu.source, mu.id, mu.started_at, mu.model_id, mu.agent, mu.status,
-                mu.duration_ms, mu.time_to_first_token_ms,
-                mu.input_tokens, mu.output_tokens,
-                mu.cache_read_input_tokens, mu.cache_creation_input_tokens,
-                {PROJECT_DIR}, s.title, s.task_type, {SESSION_KEY}, mu.call_count
-         {FROM_CLAUSE} {scoped_where}
-         ORDER BY mu.started_at ASC"
-    ))?;
-    let rows = stmt.query_map(params_from_iter(bind.iter()), |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, i64>(2)?,
-            r.get::<_, String>(3)?,
-            r.get::<_, Option<String>>(4)?,
-            r.get::<_, String>(5)?,
-            r.get::<_, Option<i64>>(6)?,
-            r.get::<_, Option<i64>>(7)?,
-            r.get::<_, Option<i64>>(8)?.unwrap_or(0),
-            r.get::<_, Option<i64>>(9)?.unwrap_or(0),
-            r.get::<_, Option<i64>>(10)?.unwrap_or(0),
-            r.get::<_, Option<i64>>(11)?.unwrap_or(0),
-            r.get::<_, String>(12)?,
-            r.get::<_, Option<String>>(13)?,
-            r.get::<_, Option<String>>(14)?,
-            r.get::<_, String>(15)?,
-            r.get::<_, Option<i64>>(16)?.unwrap_or(1),
-        ))
-    })?;
+        let scoped_where = format!("WHERE {}", detail_conds.join(" AND "));
+        let mut stmt = conn.prepare(&format!(
+            "SELECT mu.source, mu.id, mu.session_id, mu.started_at, mu.model_id, mu.agent, mu.status,
+                    mu.duration_ms, mu.time_to_first_token_ms,
+                    mu.input_tokens, mu.output_tokens, mu.reasoning_tokens,
+                    mu.cache_read_input_tokens, mu.cache_creation_input_tokens,
+                    {PROJECT_DIR}, s.title, s.task_type, {SESSION_KEY}, mu.call_count,
+                    mu.retry_count, mu.cancelled_by_user, mu.context_exceeded,
+                    mu.error_type, mu.error_code, mu.error_message
+             {FROM_CLAUSE} {scoped_where}
+             ORDER BY mu.started_at ASC"
+        ))?;
+        let mapped = stmt.query_map(params_from_iter(detail_vals.iter()), |r| {
+            Ok(RawReqRow {
+                source: r.get(0)?,
+                id: r.get(1)?,
+                session_id: r.get(2)?,
+                started_at: r.get(3)?,
+                model_id: r.get(4)?,
+                agent: r.get(5)?,
+                status: r.get(6)?,
+                duration_ms: r.get(7)?,
+                ttft_ms: r.get(8)?,
+                input_tokens: r.get::<_, Option<i64>>(9)?.unwrap_or(0),
+                output_tokens: r.get::<_, Option<i64>>(10)?.unwrap_or(0),
+                reasoning_tokens: r.get::<_, Option<i64>>(11)?.unwrap_or(0),
+                cache_read_tokens: r.get::<_, Option<i64>>(12)?.unwrap_or(0),
+                cache_create_tokens: r.get::<_, Option<i64>>(13)?.unwrap_or(0),
+                project: r.get(14)?,
+                title: r.get(15)?,
+                task_type: r.get(16)?,
+                root_id: r.get(17)?,
+                call_count: r.get::<_, Option<i64>>(18)?.unwrap_or(1),
+                retry_count: r.get::<_, Option<i64>>(19)?.unwrap_or(0),
+                cancelled_by_user: r.get::<_, Option<i64>>(20)?.unwrap_or(0) != 0,
+                context_exceeded: r.get::<_, Option<i64>>(21)?.unwrap_or(0) != 0,
+                error_type: r.get(22)?,
+                error_code: r.get(23)?,
+                error_message: r.get(24)?,
+            })
+        })?;
+        mapped.collect::<rusqlite::Result<Vec<_>>>()?
+    };
 
     let cfg = pricing::load(pricing_path);
     let mut groups: Vec<RequestGroup> = root_ids
@@ -1830,68 +2046,512 @@ pub fn get_request_log(
         .map(|(i, id)| (id.clone(), i))
         .collect();
 
-    for row in rows {
-        let (
-            source,
-            id,
-            started_at,
-            model_id,
-            agent,
-            status,
-            duration_ms,
-            time_to_first_token_ms,
-            input_tokens,
-            output_tokens,
-            cache_read_tokens,
-            cache_create_tokens,
-            project,
-            title,
-            task_type,
-            root_id,
-            call_count,
-        ) = row?;
-        // 单请求只可能按一个币种计价(币种由模型的价格条目决定),这里直接取该条目的币种
-        let currency = cfg.models.get(&model_id).and_then(|e| e.currency.clone());
-        let row_cost = cfg.row_cost_for_calls(
-            &model_id,
-            started_at,
-            input_tokens,
-            output_tokens,
-            cache_read_tokens,
-            cache_create_tokens,
-            call_count,
-        );
-        let request_row = RequestRow {
-            source,
-            id,
-            started_at,
-            model_id,
-            agent,
-            status,
-            duration_ms,
-            time_to_first_token_ms,
-            input_tokens,
-            output_tokens,
-            cache_read_tokens,
-            cache_create_tokens,
-            tokens_per_sec: weighted_tokens_per_sec(output_tokens, duration_ms),
-            decode_tokens_per_sec: weighted_tokens_per_sec(
-                output_tokens,
-                decode_ms_of(duration_ms, time_to_first_token_ms, output_tokens),
-            ),
-            cost: row_cost.cost,
-            project: base_name(&project),
-            title,
-            task_type,
-            currency,
-            call_count,
+    for r in raw_rows {
+        let currency = cfg.models.get(&r.model_id).and_then(|e| e.currency.clone());
+        let cost = if r.status == "completed" {
+            cfg.row_cost_for_calls(
+                &r.model_id,
+                r.started_at,
+                r.input_tokens,
+                r.output_tokens,
+                r.cache_read_tokens,
+                r.cache_create_tokens,
+                r.call_count,
+            )
+            .cost
+        } else {
+            0.0
         };
-        if let Some(&gi) = group_index.get(&root_id) {
+        let request_row = RequestRow {
+            source: r.source,
+            id: r.id,
+            session_id: r.session_id,
+            started_at: r.started_at,
+            model_id: r.model_id,
+            agent: r.agent,
+            status: r.status,
+            duration_ms: r.duration_ms,
+            time_to_first_token_ms: r.ttft_ms,
+            input_tokens: r.input_tokens,
+            output_tokens: r.output_tokens,
+            reasoning_tokens: r.reasoning_tokens,
+            cache_read_tokens: r.cache_read_tokens,
+            cache_create_tokens: r.cache_create_tokens,
+            tokens_per_sec: weighted_tokens_per_sec(r.output_tokens, r.duration_ms),
+            decode_tokens_per_sec: weighted_tokens_per_sec(
+                r.output_tokens,
+                decode_ms_of(r.duration_ms, r.ttft_ms, r.output_tokens),
+            ),
+            cost,
+            project: base_name(&r.project),
+            title: r.title,
+            task_type: r.task_type,
+            currency,
+            call_count: r.call_count,
+            retry_count: r.retry_count,
+            cancelled_by_user: r.cancelled_by_user,
+            context_exceeded: r.context_exceeded,
+            error_type: r.error_type,
+            error_code: r.error_code,
+            error_message: r.error_message,
+            tools: vec![],
+        };
+        if let Some(&gi) = group_index.get(&r.root_id) {
             groups[gi].requests.push(request_row);
         }
     }
 
-    Ok(RequestLogResponse { groups, total, page, page_size })
+    // 仅对本页会话回填逐步骤工具调用摘要（查 tool_usage_with_session，若旧连接无此视图则静默跳过）
+    enrich_step_tools(conn, &mut groups);
+
+    Ok(RequestLogResponse {
+        groups,
+        total,
+        page,
+        page_size,
+        live_summary,
+    })
+}
+
+struct RawReqRow {
+    source: String,
+    id: String,
+    session_id: String,
+    started_at: i64,
+    model_id: String,
+    agent: Option<String>,
+    status: String,
+    duration_ms: Option<i64>,
+    ttft_ms: Option<i64>,
+    input_tokens: i64,
+    output_tokens: i64,
+    reasoning_tokens: i64,
+    cache_read_tokens: i64,
+    cache_create_tokens: i64,
+    project: String,
+    title: Option<String>,
+    task_type: Option<String>,
+    root_id: String,
+    call_count: i64,
+    retry_count: i64,
+    cancelled_by_user: bool,
+    context_exceeded: bool,
+    error_type: Option<String>,
+    error_code: Option<String>,
+    error_message: Option<String>,
+}
+
+/// 按本页根会话及其子会话直查各源底层索引表（直接命中 `idx_*_session`，避免扫 44 万行 UNION VIEW）。
+/// 若当前连接未具备 `tool_usage_with_session`（即旧 `open_query` 测试连接），返回 `Ok(None)` 走原视图分支。
+fn fetch_group_rows_indexed(
+    conn: &Connection,
+    root_ids: &[String],
+    range: &Range,
+    status_filter: Option<&str>,
+    model_filter: Option<&str>,
+    live_floor: i64,
+) -> rusqlite::Result<Option<Vec<RawReqRow>>> {
+    use rusqlite::types::Value as SqlVal;
+
+    // 仅在 open_index_query 连接上启用（该连接一定存在 zcode_live_model_usage 且无 zc ATTACH）
+    let has_index_mode: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_temp_master WHERE type='view' AND name='tool_usage_with_session')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if !has_index_mode || root_ids.is_empty() {
+        return Ok(None);
+    }
+
+    // 1. 查出本页 15 个根会话及其所有子会话的元数据（走主键与 idx_session_parent，耗时 < 0.2ms）
+    let ph = vec!["?"; root_ids.len()].join(",");
+    let mut s_vals: Vec<SqlVal> = root_ids.iter().map(|id| SqlVal::Text(id.clone())).collect();
+    s_vals.extend(root_ids.iter().map(|id| SqlVal::Text(id.clone())));
+
+    struct SessMeta {
+        root_id: String,
+        project: String,
+        title: Option<String>,
+        task_type: Option<String>,
+    }
+    let mut sess_meta: HashMap<String, SessMeta> = HashMap::new();
+    let mut by_prefix: HashMap<&'static str, Vec<String>> = HashMap::new();
+
+    {
+        let mut st = conn.prepare(&format!(
+            "SELECT s.id, COALESCE(s.parent_id, s.id) AS rootId,
+                    COALESCE(p.directory, s.directory, '') AS dir,
+                    s.title, s.task_type
+             FROM session s
+             LEFT JOIN session p ON p.id = s.parent_id
+             WHERE s.id IN ({ph}) OR s.parent_id IN ({ph})"
+        ))?;
+        let rows = st.query_map(params_from_iter(s_vals.iter()), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+            ))
+        })?;
+        for row in rows {
+            let (prefixed_id, root_id, project, title, task_type) = row?;
+            for pfx in ["zc:", "cx:", "dsh:", "cc:", "ag:", "hm:", "mm:"] {
+                if let Some(raw) = prefixed_id.strip_prefix(pfx) {
+                    by_prefix.entry(pfx).or_default().push(raw.to_string());
+                    break;
+                }
+            }
+            sess_meta.insert(
+                prefixed_id,
+                SessMeta {
+                    root_id,
+                    project,
+                    title,
+                    task_type,
+                },
+            );
+        }
+    }
+
+    let model_pat = model_filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("%{}%", s.to_lowercase()));
+
+    let mut out: Vec<RawReqRow> = Vec::new();
+
+    // 通用表点查辅助：直接对裸 session_id 走 idx_*_session 索引
+    let mut query_table = |table: &str,
+                           source: &str,
+                           id_prefix: &str,
+                           sid_prefix: &str,
+                           has_call_count: bool,
+                           raw_sids: &[String]|
+     -> rusqlite::Result<()> {
+        if raw_sids.is_empty() {
+            return Ok(());
+        }
+        let sph = vec!["?"; raw_sids.len()].join(",");
+        let mut conds = vec![format!("session_id IN ({sph})")];
+        let mut vals: Vec<SqlVal> = raw_sids.iter().map(|s| SqlVal::Text(s.clone())).collect();
+        if let Some(f) = range.from {
+            conds.push("started_at >= ?".into());
+            vals.push(SqlVal::Integer(f));
+        }
+        if let Some(t) = range.to {
+            conds.push("started_at <= ?".into());
+            vals.push(SqlVal::Integer(t));
+        }
+        match status_filter {
+            Some("error") => conds.push("status = 'error'".into()),
+            Some("cancelled") => conds.push("status = 'cancelled'".into()),
+            Some("completed") => conds.push("status = 'completed'".into()),
+            _ => {
+                conds.push(
+                    "(status IN ('completed','error','cancelled') OR (status = 'running' AND started_at >= ?))"
+                        .into(),
+                );
+                vals.push(SqlVal::Integer(live_floor));
+            }
+        }
+        if let Some(pat) = &model_pat {
+            conds.push("LOWER(model_id) LIKE ?".into());
+            vals.push(SqlVal::Text(pat.clone()));
+        }
+        let call_expr = if has_call_count { "call_count" } else { "1" };
+        let sql = format!(
+            "SELECT id, session_id, started_at, model_id, agent, status,
+                    duration_ms, time_to_first_token_ms,
+                    input_tokens, output_tokens, reasoning_tokens,
+                    cache_read_input_tokens, cache_creation_input_tokens,
+                    {call_expr}, retry_count, cancelled_by_user, context_exceeded,
+                    error_type, error_code, error_message
+             FROM {table}
+             WHERE {}",
+            conds.join(" AND ")
+        );
+        let mut st = conn.prepare(&sql)?;
+        let rows = st.query_map(params_from_iter(vals.iter()), |r| {
+            let raw_id: String = r.get(0)?;
+            let raw_sid: String = r.get(1)?;
+            let prefixed_sid = format!("{sid_prefix}{raw_sid}");
+            let meta = sess_meta.get(&prefixed_sid);
+            Ok(RawReqRow {
+                source: source.to_string(),
+                id: if id_prefix.is_empty() {
+                    raw_id
+                } else {
+                    format!("{id_prefix}{raw_id}")
+                },
+                session_id: prefixed_sid.clone(),
+                started_at: r.get(2)?,
+                model_id: r.get(3)?,
+                agent: r.get(4)?,
+                status: r.get(5)?,
+                duration_ms: r.get(6)?,
+                ttft_ms: r.get(7)?,
+                input_tokens: r.get::<_, Option<i64>>(8)?.unwrap_or(0),
+                output_tokens: r.get::<_, Option<i64>>(9)?.unwrap_or(0),
+                reasoning_tokens: r.get::<_, Option<i64>>(10)?.unwrap_or(0),
+                cache_read_tokens: r.get::<_, Option<i64>>(11)?.unwrap_or(0),
+                cache_create_tokens: r.get::<_, Option<i64>>(12)?.unwrap_or(0),
+                project: meta.map(|m| m.project.clone()).unwrap_or_default(),
+                title: meta.and_then(|m| m.title.clone()),
+                task_type: meta.and_then(|m| m.task_type.clone()),
+                root_id: meta
+                    .map(|m| m.root_id.clone())
+                    .unwrap_or(prefixed_sid),
+                call_count: r.get::<_, Option<i64>>(13)?.unwrap_or(1),
+                retry_count: r.get::<_, Option<i64>>(14)?.unwrap_or(0),
+                cancelled_by_user: r.get::<_, Option<i64>>(15)?.unwrap_or(0) != 0,
+                context_exceeded: r.get::<_, Option<i64>>(16)?.unwrap_or(0) != 0,
+                error_type: r.get(17)?,
+                error_code: r.get(18)?,
+                error_message: r.get(19)?,
+            })
+        })?;
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(())
+    };
+
+    if let Some(sids) = by_prefix.get("zc:") {
+        query_table("zcode_live_model_usage", "zcode", "zc:", "zc:", false, sids)?;
+        query_table("zcode_history_model_usage", "zcode", "", "zc:", false, sids)?;
+    }
+    if let Some(sids) = by_prefix.get("cx:") {
+        query_table("codex_model_usage", "codex", "cx:", "cx:", false, sids)?;
+    }
+    if let Some(sids) = by_prefix.get("dsh:") {
+        query_table("dsh_model_usage", "dsh", "dsh:", "dsh:", false, sids)?;
+    }
+    if let Some(sids) = by_prefix.get("cc:") {
+        query_table("claude_model_usage", "claude", "cc:", "cc:", false, sids)?;
+    }
+    if let Some(sids) = by_prefix.get("ag:") {
+        query_table("antigravity_model_usage", "antigravity", "ag:", "ag:", false, sids)?;
+    }
+    if let Some(sids) = by_prefix.get("hm:") {
+        query_table("hermes_model_usage", "hermes", "hm:", "hm:", true, sids)?;
+    }
+    if let Some(sids) = by_prefix.get("mm:") {
+        query_table("mimo_model_usage", "mimo", "mm:", "mm:", false, sids)?;
+    }
+    drop(query_table);
+
+    // 补入本页 Claude 会话的未匹配在途请求
+    if let Some(sids) = by_prefix.get("cc:") {
+        if matches!(status_filter, None | Some("running")) {
+            let sph = vec!["?"; sids.len()].join(",");
+            let mut conds = vec![
+                format!("r.session_id IN ({sph})"),
+                "r.started_at >= ?".into(),
+                "NOT EXISTS (SELECT 1 FROM claude_model_usage m WHERE m.request_ref = r.id OR (m.session_id = r.session_id AND m.started_at >= r.started_at))".into(),
+                "r.started_at = (SELECT MAX(r2.started_at) FROM claude_api_request r2 WHERE r2.session_id = r.session_id)".into(),
+            ];
+            let mut vals: Vec<SqlVal> = sids.iter().map(|s| SqlVal::Text(s.clone())).collect();
+            vals.push(SqlVal::Integer(live_floor));
+            if let Some(f) = range.from {
+                conds.push("r.started_at >= ?".into());
+                vals.push(SqlVal::Integer(f));
+            }
+            if let Some(t) = range.to {
+                conds.push("r.started_at <= ?".into());
+                vals.push(SqlVal::Integer(t));
+            }
+            if let Some(pat) = &model_pat {
+                conds.push("LOWER(COALESCE(r.model, 'unknown')) LIKE ?".into());
+                vals.push(SqlVal::Text(pat.clone()));
+            }
+            let sql = format!(
+                "SELECT r.id, r.session_id, r.started_at, COALESCE(r.model, 'unknown')
+                 FROM claude_api_request r WHERE {}",
+                conds.join(" AND ")
+            );
+            let mut st = conn.prepare(&sql)?;
+            let rows = st.query_map(params_from_iter(vals.iter()), |r| {
+                let raw_id: String = r.get(0)?;
+                let raw_sid: String = r.get(1)?;
+                let prefixed_sid = format!("cc:{raw_sid}");
+                let meta = sess_meta.get(&prefixed_sid);
+                Ok(RawReqRow {
+                    source: "claude".into(),
+                    id: format!("cc:inflight:{raw_id}"),
+                    session_id: prefixed_sid.clone(),
+                    started_at: r.get(2)?,
+                    model_id: r.get(3)?,
+                    agent: Some("main".into()),
+                    status: "running".into(),
+                    duration_ms: None,
+                    ttft_ms: None,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    reasoning_tokens: 0,
+                    cache_read_tokens: 0,
+                    cache_create_tokens: 0,
+                    project: meta.map(|m| m.project.clone()).unwrap_or_default(),
+                    title: meta.and_then(|m| m.title.clone()),
+                    task_type: meta.and_then(|m| m.task_type.clone()),
+                    root_id: meta.map(|m| m.root_id.clone()).unwrap_or(prefixed_sid),
+                    call_count: 1,
+                    retry_count: 0,
+                    cancelled_by_user: false,
+                    context_exceeded: false,
+                    error_type: None,
+                    error_code: None,
+                    error_message: None,
+                })
+            })?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+    }
+
+    out.sort_by_key(|r| r.started_at);
+    Ok(Some(out))
+}
+
+fn enrich_step_tools(conn: &Connection, groups: &mut [RequestGroup]) {
+    use rusqlite::types::Value as SqlVal;
+
+    let mut session_set: HashSet<String> = HashSet::new();
+    let mut min_ts = i64::MAX;
+    let mut max_ts = i64::MIN;
+    for g in groups.iter() {
+        for r in &g.requests {
+            if !r.session_id.is_empty() {
+                session_set.insert(r.session_id.clone());
+            }
+            if r.started_at < min_ts {
+                min_ts = r.started_at;
+            }
+            if r.started_at > max_ts {
+                max_ts = r.started_at;
+            }
+        }
+    }
+    if session_set.is_empty() || min_ts == i64::MAX {
+        return;
+    }
+
+    let sids: Vec<String> = session_set.into_iter().collect();
+    let ph = vec!["?"; sids.len()].join(",");
+    let sql = format!(
+        "SELECT session_id, tool_name, status, started_at, duration_ms
+         FROM tool_usage_with_session
+         WHERE session_id IN ({ph}) AND started_at >= ? AND started_at <= ?
+         ORDER BY started_at ASC"
+    );
+    let Ok(mut stmt) = conn.prepare(&sql) else {
+        return;
+    };
+    let mut vals: Vec<SqlVal> = sids.into_iter().map(SqlVal::Text).collect();
+    vals.push(SqlVal::Integer(min_ts.saturating_sub(2_000)));
+    vals.push(SqlVal::Integer(max_ts.saturating_add(600_000)));
+
+    struct ToolEvt {
+        name: String,
+        status: String,
+        started_at: i64,
+        duration_ms: Option<i64>,
+    }
+    let mut by_sid: HashMap<String, Vec<ToolEvt>> = HashMap::new();
+    let Ok(rows) = stmt.query_map(params_from_iter(vals.iter()), |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            ToolEvt {
+                name: r.get(1)?,
+                status: r.get(2)?,
+                started_at: r.get(3)?,
+                duration_ms: r.get(4)?,
+            },
+        ))
+    }) else {
+        return;
+    };
+    for row in rows.flatten() {
+        by_sid.entry(row.0).or_default().push(row.1);
+    }
+    if by_sid.is_empty() {
+        return;
+    }
+
+    for g in groups.iter_mut() {
+        let mut sid_row_indices: HashMap<String, Vec<usize>> = HashMap::new();
+        for (idx, r) in g.requests.iter().enumerate() {
+            sid_row_indices
+                .entry(r.session_id.clone())
+                .or_default()
+                .push(idx);
+        }
+        for (sid, idxs) in sid_row_indices {
+            let Some(evts) = by_sid.get(&sid) else {
+                continue;
+            };
+            let mut per_row: Vec<HashMap<&str, (i64, i64, i64, Option<i64>)>> =
+                vec![HashMap::new(); idxs.len()];
+            for e in evts {
+                // 找最后一个 started_at <= e.started_at 的请求步骤（允许 2s 时钟抖动容差）
+                let pos = idxs.partition_point(|&ri| g.requests[ri].started_at <= e.started_at + 1_500);
+                if pos == 0 {
+                    continue;
+                }
+                let step_slot = pos - 1;
+                let step = &g.requests[idxs[step_slot]];
+                if step_slot + 1 == idxs.len() {
+                    let ceiling = step
+                        .started_at
+                        .saturating_add(step.duration_ms.unwrap_or(600_000))
+                        .saturating_add(300_000);
+                    if e.started_at > ceiling {
+                        continue;
+                    }
+                }
+                let entry = per_row[step_slot]
+                    .entry(e.name.as_str())
+                    .or_insert((0, 0, 0, None));
+                entry.0 += 1;
+                if e.status == "error" {
+                    entry.1 += 1;
+                } else if e.status == "cancelled" {
+                    entry.2 += 1;
+                }
+                if let Some(d) = e.duration_ms {
+                    entry.3 = Some(entry.3.map_or(d, |cur| cur.max(d)));
+                }
+            }
+            for (slot, map) in per_row.into_iter().enumerate() {
+                if map.is_empty() {
+                    continue;
+                }
+                let mut list: Vec<StepToolSummary> = map
+                    .into_iter()
+                    .map(|(name, (count, errors, cancelled, max_ms))| StepToolSummary {
+                        name: name.to_string(),
+                        count,
+                        errors,
+                        cancelled,
+                        max_ms,
+                    })
+                    .collect();
+                list.sort_by(|a, b| {
+                    let a_bad = a.errors + a.cancelled > 0;
+                    let b_bad = b.errors + b.cancelled > 0;
+                    b_bad
+                        .cmp(&a_bad)
+                        .then_with(|| b.count.cmp(&a.count))
+                        .then_with(|| a.name.cmp(&b.name))
+                });
+                g.requests[idxs[slot]].tools = list;
+            }
+        }
+    }
 }
 
 /// 工具调用统计:tool_usage 一行 = 一次工具调用,含错误/取消与耗时
@@ -2006,6 +2666,9 @@ pub fn get_error_stats(conn: &Connection, range: &Range) -> rusqlite::Result<Err
                 error_code: r.get(1)?,
                 count: r.get(2)?,
                 sample_message: r.get(3)?,
+                sources: vec![],
+                models: vec![],
+                last_seen_at: None,
             })
         },
     )?;
@@ -2426,6 +3089,7 @@ mod tests {
             currency: None,
             peak: None,
             long_context: None,
+            exempt: None,
         }
     }
 

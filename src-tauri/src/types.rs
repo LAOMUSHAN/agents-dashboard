@@ -73,6 +73,11 @@ pub struct PriceEntry {
     /// 长上下文加价(缺省 = 不启用)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub long_context: Option<LongContextPrice>,
+    /// 不计价:该模型确认无法按 token 定价(本地/内网端点、按张计价的图片模型、官方停用名等)。
+    /// 置 true 后费用恒为 0 且**不再算作「未配置价格」**——四项单价、币种、峰谷与长上下文都不参与计算,
+    /// 界面也不显示「未定价」徽标、不计入未定价模型计数。缺省(None)= 正常计价。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exempt: Option<bool>,
 }
 
 /// modelId -> 价格;未收录的模型视为"未配置价格",费用按 0 计
@@ -425,6 +430,17 @@ pub struct ProviderStat {
     pub ttft_count: i64,
 }
 
+/// 请求步骤内发生的工具调用摘要（按工具名聚合）
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StepToolSummary {
+    pub name: String,
+    pub count: i64,
+    pub errors: i64,
+    pub cancelled: i64,
+    pub max_ms: Option<i64>,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RequestRow {
@@ -432,6 +448,8 @@ pub struct RequestRow {
     pub source: String,
     /// model_usage.id 在 zcode 库里是 TEXT(如 usage_model_xxx),不是整数
     pub id: String,
+    /// 该请求实际所属的会话 id（含命名空间前缀，子智能体行与组头 session_id 不同）
+    pub session_id: String,
     pub started_at: i64,
     pub model_id: String,
     pub agent: Option<String>,
@@ -440,6 +458,7 @@ pub struct RequestRow {
     pub time_to_first_token_ms: Option<i64>,
     pub input_tokens: i64,
     pub output_tokens: i64,
+    pub reasoning_tokens: i64,
     pub cache_read_tokens: i64,
     pub cache_create_tokens: i64,
     /// 该次请求的生成速度 = 输出tokens ÷ 耗时(秒);无耗时数据时为 None
@@ -456,6 +475,61 @@ pub struct RequestRow {
     pub currency: Option<String>,
     /// 该行代表的真实调用次数：逐请求源恒为 1，Hermes 汇总/小时桶行 > 1
     pub call_count: i64,
+    pub retry_count: i64,
+    pub cancelled_by_user: bool,
+    pub context_exceeded: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<StepToolSummary>,
+}
+
+/// 单个正在运行的根对话及其并发子智能体实时吞吐汇总
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveSessionStatus {
+    pub root_session_id: String,
+    pub source: String,
+    pub main_running: bool,
+    pub active_subagents: i64,
+    pub active_subagent_ids: Vec<String>,
+    /// 主对话实时吞吐（tok/s，已汇总所有并发子智能体）
+    pub live_tps: f64,
+    /// 各运行中子智能体会话自身的实时吞吐（key = child session_id）
+    pub subagent_tps: BTreeMap<String, f64>,
+    /// 最早一条运行中请求已持续的毫秒数
+    pub oldest_ms: i64,
+    /// true 表示处于 L2 工具执行间隙 15s 宽限期（非严格 running，避免频繁闪烁）
+    pub is_grace: bool,
+}
+
+/// 全局实时运行态汇总（含主对话与子智能体）
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveSessionsSummary {
+    pub sampled_at: i64,
+    /// 运行中的对话/线程总数（主运行数 + 子智能体运行数）
+    pub total_active_threads: i64,
+    /// 有活跃线程的根对话数
+    pub active_conversations: i64,
+    pub main_active_count: i64,
+    pub subagent_active_count: i64,
+    pub sessions: Vec<LiveSessionStatus>,
+}
+
+/// 请求日志筛选参数（服务端全量过滤，保证分页总数准确）
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestLogFilters {
+    pub search: Option<String>,
+    pub status: Option<String>,
+    pub model: Option<String>,
+    pub project: Option<String>,
+    pub session_id: Option<String>,
 }
 
 /// 请求日志分组 = 一个根会话及其子代理会话的全部请求
@@ -477,6 +551,8 @@ pub struct RequestLogResponse {
     pub total: i64,
     pub page: i64,
     pub page_size: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live_summary: Option<LiveSessionsSummary>,
 }
 
 /// 单个工具的调用统计(tool_usage 表)
@@ -500,6 +576,12 @@ pub struct ErrorGroup {
     pub error_code: String,
     pub count: i64,
     pub sample_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -695,4 +777,10 @@ pub struct DashboardPayload {
     pub capabilities: Vec<String>,
     /// 实时 Token 速度；调用方没有给窗口长度时为 None（旧调用方兼容）
     pub token_rate: Option<TokenRate>,
+    /// 上一等长周期汇总（用于 KPI 卡真实环比；范围无起点如「全部」时为 None）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_summary: Option<Summary>,
+    /// 全局实时运行态汇总（供侧栏角标与请求日志复用）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live_summary: Option<LiveSessionsSummary>,
 }

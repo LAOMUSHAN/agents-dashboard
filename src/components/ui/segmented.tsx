@@ -1,7 +1,7 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { cn } from "@/lib/utils";
 
-export type SegmentedOption<T extends string> = {
+export type SegmentedOption<T extends string | number> = {
   value: T;
   label: string;
   title?: string;
@@ -10,22 +10,28 @@ export type SegmentedOption<T extends string> = {
 /**
  * CDS 分段控件：1px 轨道内边距 + 999px 全圆角 + 滑动滑块。
  * 滑块位置按激活按钮实测（offsetLeft/offsetWidth），中文标签长度不等也不会错位；
- * ResizeObserver 跟随容器宽度变化。
+ * ResizeObserver 与选项标签变更同步更新滑块宽度。
  */
-export function Segmented<T extends string>({
+export function Segmented<T extends string | number>({
   value,
   options,
   onChange,
+  size = "default",
+  disabled = false,
   className,
 }: {
   value: T;
   options: readonly SegmentedOption<T>[];
   onChange: (value: T) => void;
+  /** default = h-7 标准工具栏；sm = h-6 弹窗或展开行内紧凑分段 */
+  size?: "default" | "sm";
+  disabled?: boolean;
   className?: string;
 }) {
   const trackRef = useRef<HTMLDivElement>(null);
   const [thumb, setThumb] = useState<{ left: number; width: number }>({ left: 1, width: 0 });
   const index = Math.max(0, options.findIndex((o) => o.value === value));
+  const optionsKey = options.map((o) => `${o.value}:${o.label}`).join("|");
 
   useLayoutEffect(() => {
     const track = trackRef.current;
@@ -38,15 +44,17 @@ export function Segmented<T extends string>({
     const ro = new ResizeObserver(update);
     ro.observe(track);
     return () => ro.disconnect();
-  }, [index, options.length]);
+  }, [index, optionsKey]);
 
   return (
     <div
       ref={trackRef}
       role="tablist"
       className={cn(
-        "relative inline-flex h-7 items-stretch rounded-full p-px",
+        "relative inline-flex items-stretch rounded-full p-px",
         "bg-[var(--cds-segmented-track)]",
+        size === "sm" ? "h-6" : "h-7",
+        disabled && "pointer-events-none opacity-50",
         className,
       )}
     >
@@ -67,13 +75,15 @@ export function Segmented<T extends string>({
         const active = o.value === value;
         return (
           <button
-            key={o.value}
+            key={String(o.value)}
             type="button"
             role="tab"
+            disabled={disabled}
             aria-selected={active}
             title={o.title}
             className={cn(
-              "relative z-10 whitespace-nowrap rounded-full px-2.5 text-[12px] font-medium transition-colors",
+              "relative z-10 whitespace-nowrap rounded-full font-medium transition-colors",
+              size === "sm" ? "px-2 text-[10.5px]" : "px-2.5 text-[12px]",
               active ? "text-foreground" : "text-muted-foreground hover:text-foreground",
             )}
             onClick={() => onChange(o.value)}

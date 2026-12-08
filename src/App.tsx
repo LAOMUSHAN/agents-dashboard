@@ -21,7 +21,8 @@ import {
   type BreakdownProviderMode,
 } from "./components/ProviderTable";
 import { ProviderTrendChart } from "./components/ProviderTrendChart";
-import { RequestLog } from "./components/RequestLog";
+import { RequestLog, type RequestLogDrillFilter } from "./components/RequestLog";
+import { CommandPalette } from "./components/CommandPalette";
 import { Sidebar, type SidebarGroup } from "./components/Sidebar";
 import { SummaryCards } from "./components/SummaryCards";
 import { TitleBar } from "./components/TitleBar";
@@ -160,6 +161,9 @@ export default function App() {
   const [prefsReady, setPrefsReady] = useState(false);
   const [themeMode, setThemeModeState] = useState<ThemeMode>(getThemeMode);
   const [tab, setTab] = useState<Tab>(getInitialTab);
+  const [logDrillFilter, setLogDrillFilter] = useState<RequestLogDrillFilter | null>(null);
+  const [pricingFilter, setPricingFilter] = useState<{ onlyUnpriced?: boolean; search?: string } | null>(null);
+  const [paletteOpen, setPaletteOpen] = useState(false);
   const [navCollapsedPref, setNavCollapsedPref] = useState<boolean | undefined>(undefined);
   // 总览模块的顺序与显隐；旧版的「展开更多分析」折叠按钮由设置页取代
   const [overviewLayout, setOverviewLayout] = useState<OverviewLayout>(() => defaultOverviewLayout());
@@ -212,6 +216,8 @@ export default function App() {
   const loadError = dashboard.error ? String(dashboard.error) : null;
 
   const summary = payload?.summary ?? null;
+  const previousSummary = payload?.previousSummary ?? null;
+  const liveSummary = payload?.liveSummary ?? null;
   const trend = payload?.trend ?? [];
   const modelTrend = payload?.modelTrend ?? [];
   const providerTrend = payload?.providerTrend ?? [];
@@ -257,14 +263,47 @@ export default function App() {
 
   const themeOpt = THEME_OPTIONS.find((o) => o.value === themeMode);
 
-  const switchTab = (t: Tab) => {
-    setTab(t);
-    localStorage.setItem(TAB_KEY, t);
-    savePrefs({ activeTab: t });
-    // 滚动发生在 main 上，window.scrollTo 不会生效；先复位再挂载新页
-    mainRef.current?.scrollTo({ top: 0 });
-    setScrolled(false);
-  };
+  const switchTab = useCallback(
+    (t: Tab) => {
+      setTab(t);
+      localStorage.setItem(TAB_KEY, t);
+      savePrefs({ activeTab: t });
+      // 滚动发生在 main 上，window.scrollTo 不会生效；先复位再挂载新页
+      mainRef.current?.scrollTo({ top: 0 });
+      setScrolled(false);
+    },
+    [savePrefs],
+  );
+
+  // 跨页下钻：从总览/明细/健康页一键跳至请求日志并预填筛选条件
+  const drillToLog = useCallback(
+    (filter: RequestLogDrillFilter) => {
+      setLogDrillFilter(filter);
+      switchTab("log");
+    },
+    [switchTab],
+  );
+
+  // 一键直达「设置 → 模型单价」并聚焦未定价模型或指定模型
+  const openPricingSettings = useCallback(
+    (modelId?: string) => {
+      setPricingFilter(modelId ? { search: modelId } : { onlyUnpriced: true });
+      switchTab("settings");
+    },
+    [switchTab],
+  );
+
+  // 全局快捷键 Ctrl+K / Cmd+K 打开快捷跳转面板
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setPaletteOpen((v) => !v);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   // 只在「是否离开顶部」翻转时更新状态，滚动过程中不触发重渲染
   const onMainScroll = (event: UIEvent<HTMLElement>) => {
@@ -458,7 +497,17 @@ export default function App() {
     applySourceTheme(themeSource);
   }, [themeSource]);
 
-  // 侧栏行尾指标：每页在当前范围下的一个主数值，口径与页面内一致
+  const liveSources = useMemo(() => {
+    const set = new Set<string>();
+    for (const s of liveSummary?.sessions ?? []) {
+      if (s.source) set.add(s.source);
+    }
+    return set;
+  }, [liveSummary]);
+
+  const activeThreads = liveSummary?.totalActiveThreads ?? 0;
+
+  // 侧栏行尾指标：每页在当前范围下的一个主数值，口径与页面内一致；有活跃线程时请求日志突出显示运行数
   const navMetrics = useMemo<Record<string, string | null>>(() => {
     const tokens = (summary?.inputTokens ?? 0) + (summary?.outputTokens ?? 0);
     const modelCount = new Set(models.map((m) => m.modelId)).size;
@@ -472,10 +521,15 @@ export default function App() {
     return {
       overview: tokens > 0 ? `${fmtTokensCompact(tokens)} tok` : null,
       breakdown: modelCount > 0 ? `${modelCount} 模型` : null,
-      log: summary && summary.requests > 0 ? `${fmtNumber(summary.requests)} 条` : null,
+      log:
+        activeThreads > 0
+          ? `${activeThreads} 运行中`
+          : summary && summary.requests > 0
+            ? `${fmtNumber(summary.requests)} 条`
+            : null,
       health: avgLatency != null ? `平均 ${fmtDuration(avgLatency)}` : null,
     };
-  }, [summary, models, latency]);
+  }, [summary, models, latency, activeThreads]);
 
   const navGroups: SidebarGroup[] = NAV_GROUPS.map((group) => ({
     id: group.id,
@@ -485,6 +539,7 @@ export default function App() {
       label: item.label,
       icon: item.icon,
       metric: navMetrics[item.value] ?? null,
+      metricAccent: item.value === "log" && activeThreads > 0,
       // 导航只表达「有错误信号」；具体数量留在健康页，避免行尾挂一个会被误读的累计数
       alert: item.value === "health" ? (errors?.error ?? 0) > 0 : false,
       alertHint: item.value === "health" ? "区间内有错误请求，打开查看明细" : undefined,
@@ -511,6 +566,7 @@ export default function App() {
         onScopeChange={setSourceScope}
         range={rangeState}
         sourceTokens={sourceTokens}
+        liveSources={liveSources}
         collapsedPref={navCollapsedPref}
         onCollapsedPersist={(collapsed) => savePrefs({ navCollapsed: collapsed })}
         status={{
@@ -603,6 +659,7 @@ export default function App() {
                             models={models}
                             providers={providers}
                             sourceTotals={sourceTotals}
+                            onOpenUnpriced={() => openPricingSettings()}
                           />
                         );
                         break;
@@ -610,9 +667,11 @@ export default function App() {
                         node = (
                           <SummaryCards
                             summary={summary}
+                            previousSummary={previousSummary}
                             trend={trend}
                             capabilities={capabilities}
                             source={committedSource}
+                            onOpenUnpriced={() => openPricingSettings()}
                           />
                         );
                         break;
@@ -673,7 +732,14 @@ export default function App() {
                         node = <AgentStatsPanel stats={agents} />;
                         break;
                       case "waste":
-                        node = <WasteRankPanel projects={projects} models={models} providers={providers} />;
+                        node = (
+                          <WasteRankPanel
+                            projects={projects}
+                            models={models}
+                            providers={providers}
+                            onDrillToLog={drillToLog}
+                          />
+                        );
                         break;
                     }
                     return (
@@ -711,6 +777,8 @@ export default function App() {
                   onModelGroupingChange={setBreakdownModelGrouping}
                   providerGrouping={breakdownProviderGrouping}
                   onProviderGroupingChange={setBreakdownProviderGrouping}
+                  onDrillToLog={drillToLog}
+                  onOpenPricing={openPricingSettings}
                 />
               )}
 
@@ -727,7 +795,18 @@ export default function App() {
                 </>
               )}
 
-              {tab === "log" && <RequestLog range={debouncedRequest.range} source={debouncedRequest.source} />}
+              {tab === "log" && (
+                <RequestLog
+                  range={debouncedRequest.range}
+                  source={debouncedRequest.source}
+                  refreshSec={refreshSec}
+                  visible={visible}
+                  prefsReady={prefsReady}
+                  dashboardLiveSummary={liveSummary}
+                  drillFilter={logDrillFilter}
+                  onClearDrillFilter={() => setLogDrillFilter(null)}
+                />
+              )}
 
               {tab === "settings" && (
                 <>
@@ -735,6 +814,7 @@ export default function App() {
                   <PricingPanel
                     range={committedRange}
                     models={models}
+                    initialFilter={pricingFilter}
                     onSaved={() => {
                       void queryClient.invalidateQueries({ queryKey: dashboardKeys.all });
                     }}
@@ -746,6 +826,18 @@ export default function App() {
         </main>
       </div>
       <TitleHintProvider />
+      <CommandPalette
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        models={models}
+        projects={projects}
+        activeThreads={activeThreads}
+        unpricedCount={summary?.unpricedModels.length ?? 0}
+        onSwitchTab={switchTab}
+        onSwitchSource={setSourceScope}
+        onDrillToLog={drillToLog}
+        onOpenUnpriced={openPricingSettings}
+      />
     </div>
   );
 }

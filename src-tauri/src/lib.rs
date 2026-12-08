@@ -618,17 +618,69 @@ async fn get_requests(
     page: i64,
     page_size: i64,
     source: Option<SourceFilter>,
+    filters: Option<types::RequestLogFilters>,
 ) -> Result<types::RequestLogResponse, AppError> {
     let inner = state.inner.clone();
     let filter = source.unwrap_or_default();
+    let filters = filters.unwrap_or_default();
     let page = page.max(1);
     // 分页单位是根会话:每页返回 N 个会话分组
     let page_size = page_size.clamp(5, 50);
     tauri::async_runtime::spawn_blocking(move || {
-        let _ = inner.sync_all_sources(false);
-        let conn = inner.query_conn(filter)?;
-        queries::get_request_log(&conn, &range, page, page_size, &inner.pricing_path)
-            .map_err(AppError::from)
+        let (versions, _) = inner.sync_all_sources(false);
+        let now = queries::now_ms();
+        let (live_summary, precomputed_page) = {
+            let mut engine = inner
+                .analytics
+                .lock()
+                .expect("analytics engine mutex poisoned");
+            engine.sync_partitions(&inner.index_path, versions)?;
+            let live = engine.query_live_sessions(filter, now);
+            let page_ids = engine.query_request_log_page_ids(
+                &range,
+                filter,
+                &filters,
+                &live,
+                page,
+                page_size,
+                now,
+            );
+            (live, page_ids)
+        };
+        // 走纯索引查询连接（zcode_live_* 紧凑镜像 + idx_*_session 索引点查），彻底绕开 5GB+ zcode 主库与 44 万行全表扫
+        let conn = unified::open_index_query(&inner.index_path, filter)?;
+        queries::get_request_log_filtered(
+            &conn,
+            &range,
+            page,
+            page_size,
+            &inner.pricing_path,
+            &filters,
+            Some(live_summary),
+            precomputed_page,
+        )
+        .map_err(AppError::from)
+    })
+    .await
+    .map_err(|e| AppError::Task(e.to_string()))?
+}
+
+/// 轻量实时运行态快照（仅走内存分析引擎，典型耗时 < 1 ms；隐藏托盘时不扫盘）
+#[tauri::command]
+async fn get_live_sessions(
+    state: tauri::State<'_, AppState>,
+    source: Option<SourceFilter>,
+) -> Result<types::LiveSessionsSummary, AppError> {
+    let inner = state.inner.clone();
+    let filter = source.unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (versions, _) = inner.sync_all_sources(false);
+        let mut engine = inner
+            .analytics
+            .lock()
+            .expect("analytics engine mutex poisoned");
+        engine.sync_partitions(&inner.index_path, versions)?;
+        Ok(engine.query_live_sessions(filter, queries::now_ms()))
     })
     .await
     .map_err(|e| AppError::Task(e.to_string()))?
@@ -738,6 +790,8 @@ fn save_pricing(state: tauri::State<AppState>, config: types::PricingConfig) -> 
                             }
                         }),
                         long_context: e.long_context.filter(|l| l.threshold_tokens > 0 && l.multiplier > 0.0),
+                        // 不计价标记原样保留:漏掉这一行会把用户在设置页设的开关静默丢掉
+                        exempt: e.exempt.filter(|v| *v),
                     },
                 )
             })
@@ -1178,6 +1232,7 @@ pub fn run() {
             get_projects,
             get_providers,
             get_requests,
+            get_live_sessions,
             get_ui_prefs,
             save_ui_prefs,
             get_tools,

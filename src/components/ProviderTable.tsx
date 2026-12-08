@@ -676,6 +676,8 @@ export function ProviderTable({
   onModelGroupingChange,
   providerGrouping: controlledProviderMode,
   onProviderGroupingChange,
+  onDrillToLog,
+  onOpenPricing,
 }: {
   stats: ProviderStat[];
   models: ModelStat[];
@@ -685,6 +687,8 @@ export function ProviderTable({
   onModelGroupingChange?: (next: BreakdownModelMode) => void;
   providerGrouping?: BreakdownProviderMode;
   onProviderGroupingChange?: (next: BreakdownProviderMode) => void;
+  onDrillToLog?: (filter: { model?: string; project?: string; status?: "error"; label: string }) => void;
+  onOpenPricing?: (modelId?: string) => void;
 }) {
   const [dim, setDim] = useState<Dim>("model");
   const [internalModelMode, setInternalModelMode] = useState<BreakdownModelMode>("grouped");
@@ -1228,11 +1232,25 @@ export function ProviderTable({
                 </span>
               );
 
+              const canDrillRow = Boolean(onDrillToLog && !expandable && (dim === "model" || dim === "project"));
+              const handleRowClick = () => {
+                if (expandable) {
+                  toggle(r.key);
+                  return;
+                }
+                if (!canDrillRow || !onDrillToLog) return;
+                if (dim === "model") {
+                  onDrillToLog({ model: r.label, label: `模型：${r.label}` });
+                } else if (dim === "project") {
+                  onDrillToLog({ project: r.title || r.label, label: `项目：${r.label}` });
+                }
+              };
+
               return (
                 <Fragment key={r.key}>
                   <tr
-                    className={cn(TR_ROW, expandable && "cursor-pointer", open && "bg-accent/30")}
-                    onClick={expandable ? () => toggle(r.key) : undefined}
+                    className={cn(TR_ROW, (expandable || canDrillRow) && "cursor-pointer", open && "bg-accent/30")}
+                    onClick={expandable || canDrillRow ? handleRowClick : undefined}
                   >
                     <td className={cn(TD_BASE, "max-w-0 text-left")}>
                       <div className="flex min-w-0 items-center gap-1.5">
@@ -1292,7 +1310,23 @@ export function ProviderTable({
                           labelAndBadge
                         )}
 
-                        {r.priced === false && <StatBadge tone="warn">未定价</StatBadge>}
+                        {r.priced === false && (
+                          onOpenPricing ? (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onOpenPricing(r.label);
+                              }}
+                              className="shrink-0"
+                              title="去设置页配置单价"
+                            >
+                              <StatBadge tone="warn">未定价</StatBadge>
+                            </button>
+                          ) : (
+                            <StatBadge tone="warn">未定价</StatBadge>
+                          )
+                        )}
                       </div>
                     </td>
                     <td className={TD_NUM}>
@@ -1346,7 +1380,30 @@ export function ProviderTable({
                       />
                     </td>
                     <td className={TD_NUM}>
-                      {r.errors > 0 ? <StatBadge tone="err">{fmtNumber(r.errors)}</StatBadge> : <EmptyDash />}
+                      {r.errors > 0 ? (
+                        onDrillToLog ? (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              if (dim === "model") {
+                                onDrillToLog({ model: r.label, status: "error", label: `错误 · ${r.label}` });
+                              } else if (dim === "project") {
+                                onDrillToLog({ project: r.title || r.label, status: "error", label: `错误 · ${r.label}` });
+                              } else {
+                                onDrillToLog({ status: "error", label: `错误 · ${r.label}` });
+                              }
+                            }}
+                            title="在请求日志中查看这些错误请求"
+                          >
+                            <StatBadge tone="err">{fmtNumber(r.errors)}</StatBadge>
+                          </button>
+                        ) : (
+                          <StatBadge tone="err">{fmtNumber(r.errors)}</StatBadge>
+                        )
+                      ) : (
+                        <EmptyDash />
+                      )}
                     </td>
                   </tr>
 
@@ -1375,7 +1432,15 @@ export function ProviderTable({
                       );
 
                       return (
-                        <tr key={c.key} className={cn(TR_CHILD, "bg-accent/15")}>
+                        <tr
+                          key={c.key}
+                          className={cn(TR_CHILD, "bg-accent/15", onDrillToLog && "cursor-pointer")}
+                          onClick={
+                            onDrillToLog
+                              ? () => onDrillToLog({ model: c.label, label: `模型：${c.label}` })
+                              : undefined
+                          }
+                        >
                           <td className={cn(TD_BASE, "max-w-0 text-left")}>
                             <div className="flex min-w-0 items-center gap-1.5 pl-6">
                               <span className="h-3 w-px shrink-0 bg-clay/45" aria-hidden />
@@ -1415,7 +1480,23 @@ export function ProviderTable({
                                 childLabelAndBadge
                               )}
 
-                              {c.priced === false && <StatBadge tone="warn">未定价</StatBadge>}
+                              {c.priced === false && (
+                                onOpenPricing ? (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      onOpenPricing(c.label);
+                                    }}
+                                    className="shrink-0"
+                                    title="去设置页配置单价"
+                                  >
+                                    <StatBadge tone="warn">未定价</StatBadge>
+                                  </button>
+                                ) : (
+                                  <StatBadge tone="warn">未定价</StatBadge>
+                                )
+                              )}
                             </div>
                           </td>
                           <td className={TD_NUM}>

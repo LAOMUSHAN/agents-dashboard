@@ -15,7 +15,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-const SCHEMA_VERSION: &str = "1";
+const SCHEMA_VERSION: &str = "2";
 /// 增量回看尾部行数，用于捕捉刚刚原地更新的请求/工具行
 const TAIL_RECHECK_ROWS: i64 = 32;
 
@@ -226,8 +226,10 @@ pub fn ensure_tables(conn: &Connection) -> Result<(), AppError> {
          );
          CREATE INDEX IF NOT EXISTS idx_zl_mu_started ON zcode_live_model_usage(started_at);
          CREATE INDEX IF NOT EXISTS idx_zl_mu_status ON zcode_live_model_usage(status);
+         CREATE INDEX IF NOT EXISTS idx_zl_mu_session ON zcode_live_model_usage(session_id, started_at);
          CREATE TABLE IF NOT EXISTS zcode_live_tool_usage(
             src_rowid INTEGER PRIMARY KEY,
+            session_id TEXT NOT NULL DEFAULT '',
             tool_name TEXT NOT NULL,
             status TEXT NOT NULL,
             started_at INTEGER NOT NULL,
@@ -236,6 +238,16 @@ pub fn ensure_tables(conn: &Connection) -> Result<(), AppError> {
          CREATE INDEX IF NOT EXISTS idx_zl_tu_started ON zcode_live_tool_usage(started_at);
          CREATE INDEX IF NOT EXISTS idx_zl_tu_status ON zcode_live_tool_usage(status);",
     )?;
+    if !table_has_col(conn, "zcode_live_tool_usage", "session_id") {
+        let _ = conn.execute(
+            "ALTER TABLE zcode_live_tool_usage ADD COLUMN session_id TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+    }
+    let _ = conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_zl_tu_session ON zcode_live_tool_usage(session_id, started_at)",
+        [],
+    );
     Ok(())
 }
 
@@ -589,14 +601,20 @@ fn copy_tool_usage_since(
     tx: &rusqlite::Transaction<'_>,
     after_rowid: i64,
 ) -> Result<(), AppError> {
-    let mut st = src.prepare(
-        "SELECT rowid, tool_name, status, started_at, duration_ms
+    let has_sid = table_has_col(src, "tool_usage", "session_id");
+    let sql = if has_sid {
+        "SELECT rowid, COALESCE(session_id, ''), tool_name, status, started_at, duration_ms
          FROM tool_usage
-         WHERE rowid > ?1",
-    )?;
+         WHERE rowid > ?1"
+    } else {
+        "SELECT rowid, '', tool_name, status, started_at, duration_ms
+         FROM tool_usage
+         WHERE rowid > ?1"
+    };
+    let mut st = src.prepare(sql)?;
     let mut ins = tx.prepare(
-        "INSERT OR REPLACE INTO zcode_live_tool_usage(src_rowid, tool_name, status, started_at, duration_ms)
-         VALUES(?1, ?2, ?3, ?4, ?5)",
+        "INSERT OR REPLACE INTO zcode_live_tool_usage(src_rowid, session_id, tool_name, status, started_at, duration_ms)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
     )?;
     let mut q = st.query([after_rowid])?;
     while let Some(r) = q.next()? {
@@ -604,8 +622,9 @@ fn copy_tool_usage_since(
             r.get::<_, i64>(0)?,
             r.get::<_, String>(1)?,
             r.get::<_, String>(2)?,
-            r.get::<_, i64>(3)?,
-            r.get::<_, Option<i64>>(4)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, i64>(4)?,
+            r.get::<_, Option<i64>>(5)?,
         ])?;
     }
     Ok(())
@@ -616,14 +635,20 @@ fn refresh_running_tool_usage(
     tx: &rusqlite::Transaction<'_>,
     rowids: &[i64],
 ) -> Result<(), AppError> {
-    let mut st = src.prepare(
-        "SELECT rowid, tool_name, status, started_at, duration_ms
+    let has_sid = table_has_col(src, "tool_usage", "session_id");
+    let sql = if has_sid {
+        "SELECT rowid, COALESCE(session_id, ''), tool_name, status, started_at, duration_ms
          FROM tool_usage
-         WHERE rowid = ?1",
-    )?;
+         WHERE rowid = ?1"
+    } else {
+        "SELECT rowid, '', tool_name, status, started_at, duration_ms
+         FROM tool_usage
+         WHERE rowid = ?1"
+    };
+    let mut st = src.prepare(sql)?;
     let mut ins = tx.prepare(
-        "INSERT OR REPLACE INTO zcode_live_tool_usage(src_rowid, tool_name, status, started_at, duration_ms)
-         VALUES(?1, ?2, ?3, ?4, ?5)",
+        "INSERT OR REPLACE INTO zcode_live_tool_usage(src_rowid, session_id, tool_name, status, started_at, duration_ms)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
     )?;
     let mut del = tx.prepare("DELETE FROM zcode_live_tool_usage WHERE src_rowid = ?1")?;
     for &rid in rowids {
@@ -633,8 +658,9 @@ fn refresh_running_tool_usage(
                 r.get::<_, i64>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
-                r.get::<_, i64>(3)?,
-                r.get::<_, Option<i64>>(4)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, Option<i64>>(5)?,
             ])?;
         } else {
             del.execute([rid])?;

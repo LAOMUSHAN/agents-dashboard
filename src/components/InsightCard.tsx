@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { RefreshCw, Sparkles } from "lucide-react";
 import type { ModelStat, ProviderStat, Summary } from "../../shared/types";
-import { fmtAmount, fmtCostSplit, fmtNumber, fmtPercent, fmtSpeed, fmtTokens } from "../format";
+import { fmtCostSplit, fmtNumber, fmtPercent, fmtSpeed, fmtTokens } from "../format";
 import { sourceLabel } from "@/lib/source";
 import { StatBadge } from "./ui/stat-badge";
 import { cn } from "@/lib/utils";
@@ -13,12 +13,14 @@ export function InsightCard({
   models,
   providers,
   sourceTotals = [],
+  onOpenUnpriced,
 }: {
   summary: Summary | null;
   models: ModelStat[];
   providers: ProviderStat[];
   /** 按来源汇总的请求/tokens；用于在聚合视图里点明构成 */
   sourceTotals?: { id: string; requests: number; tokens: number }[];
+  onOpenUnpriced?: () => void;
 }) {
   const insights = useMemo<Insight[]>(() => {
     const list: Insight[] = [];
@@ -120,7 +122,7 @@ export function InsightCard({
               <span>
                 缓存节省{" "}
                 <span className="font-medium text-success tabular-nums">
-                  ≈ {fmtAmount(summary.cacheSavingsCny, "cny")} · {fmtAmount(summary.cacheSavingsUsd, "usd")}
+                  ≈ {fmtCostSplit(summary.cacheSavingsUsd, summary.cacheSavingsCny)}
                 </span>
               </span>
             </>
@@ -128,7 +130,17 @@ export function InsightCard({
           {summary.unpricedModels.length > 0 && (
             <>
               <span className="size-0.5 rounded-full bg-border" aria-hidden />
-              <span className="text-warn">{summary.unpricedModels.length} 个模型未计价</span>
+              {onOpenUnpriced ? (
+                <button
+                  type="button"
+                  onClick={onOpenUnpriced}
+                  className="text-warn underline-offset-2 hover:underline"
+                >
+                  {summary.unpricedModels.length} 个模型未计价 → 去配置
+                </button>
+              ) : (
+                <span className="text-warn">{summary.unpricedModels.length} 个模型未计价</span>
+              )}
             </>
           )}
         </div>

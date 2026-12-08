@@ -109,11 +109,13 @@ export function ContextComposition({ summary, tools }: { summary: Summary | null
   const palette = useChartPalette();
   const tokenSlices = useMemo<Slice[]>(() => {
     if (!summary) return [];
+    // inputTokens 已包含 cacheReadTokens；拆成互斥的「未命中输入 + 缓存读」，彻底消除 1.9× 重复计数
+    const uncachedInput = Math.max(0, summary.inputTokens - summary.cacheReadTokens);
     const s: Slice[] = [
-      { name: "输入", value: summary.inputTokens },
-      { name: "输出", value: summary.outputTokens },
       { name: "缓存读", value: summary.cacheReadTokens },
+      { name: "未命中输入", value: uncachedInput },
       { name: "缓存写", value: summary.cacheCreateTokens },
+      { name: "输出", value: summary.outputTokens },
     ];
     return s.filter((x) => x.value > 0);
   }, [summary]);

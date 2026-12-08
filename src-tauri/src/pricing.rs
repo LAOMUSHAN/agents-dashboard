@@ -48,6 +48,7 @@ pub fn default_pricing() -> PricingMap {
         currency: None,
         peak: None,
         long_context: None,
+        exempt: None,
     };
     m.insert("glm-5.3".into(), zero(0.6, 2.2, 0.11));
     m.insert("kimi-k3".into(), zero(0.6, 2.5, 0.15));
@@ -83,6 +84,7 @@ pub fn hermes_mimo_default_pricing() -> Vec<(&'static str, PriceEntry)> {
         currency: Some("cny".to_string()),
         peak: None,
         long_context: None,
+        exempt: None,
     };
     let usd = |input: f64, output: f64, cache_read: f64| PriceEntry {
         input,
@@ -92,6 +94,7 @@ pub fn hermes_mimo_default_pricing() -> Vec<(&'static str, PriceEntry)> {
         currency: None,
         peak: None,
         long_context: None,
+        exempt: None,
     };
     let ds_peak = || {
         Some(PeakPricing {
@@ -138,6 +141,13 @@ pub fn hermes_mimo_default_pricing() -> Vec<(&'static str, PriceEntry)> {
     ]
 }
 
+/// 种子迁移是否应跳过该条目:标了「不计价」的模型不参与补价。
+/// 这类条目通常四项单价都是 0,若不跳过会被当成占位条目写进官方价,
+/// 连带把 exempt 标记一起抹掉——用户设的开关就在下次启动时丢了。
+fn seed_should_skip(entry: &PriceEntry) -> bool {
+    entry.exempt == Some(true)
+}
+
 /// 已有 pricing.json 的一次性 Hermes / MiMo 官方模型单价种子迁移：
 /// 只补缺失或全 0 占位条目，不动用户改过的价。
 pub fn ensure_hermes_mimo_seeded(path: &Path) {
@@ -148,6 +158,7 @@ pub fn ensure_hermes_mimo_seeded(path: &Path) {
     }
     for (id, price) in hermes_mimo_default_pricing() {
         match cfg.models.get_mut(id) {
+            Some(existing) if seed_should_skip(existing) => {}
             Some(existing)
                 if existing.input == 0.0
                     && existing.output == 0.0
@@ -176,6 +187,7 @@ pub fn codex_default_pricing() -> Vec<(&'static str, PriceEntry)> {
         currency: None,
         peak: None,
         long_context: None,
+        exempt: None,
     };
     vec![
         ("gpt-6.2-astra", entry(8.0, 40.0, 0.4, 10.0)),
@@ -212,6 +224,7 @@ pub fn ensure_codex_seeded(path: &Path) {
     }
     for (id, price) in codex_default_pricing() {
         match cfg.models.get_mut(id) {
+            Some(existing) if seed_should_skip(existing) => {}
             Some(existing)
                 if existing.input == 0.0
                     && existing.output == 0.0
@@ -241,6 +254,7 @@ pub fn antigravity_default_pricing() -> Vec<(&'static str, PriceEntry)> {
         currency: None,
         peak: None,
         long_context: None,
+        exempt: None,
     };
     vec![
         ("gemini-4-hydrogen", entry(1.5, 7.5, 0.075, 1.5)),
@@ -274,6 +288,7 @@ pub fn ensure_antigravity_seeded(path: &Path) {
     }
     for (id, price) in antigravity_default_pricing() {
         match cfg.models.get_mut(id) {
+            Some(existing) if seed_should_skip(existing) => {}
             Some(existing)
                 if existing.input == 0.0
                     && existing.output == 0.0
@@ -307,6 +322,7 @@ pub fn claude_default_pricing() -> Vec<(&'static str, PriceEntry)> {
         currency: None,
         peak: None,
         long_context: None,
+        exempt: None,
     };
     vec![
         ("claude-opus-5-5", entry(4.0, 20.0, 0.2, 8.0)),
@@ -357,6 +373,7 @@ pub fn ensure_claude_seeded(path: &Path) {
     for (id, price) in claude_default_pricing() {
         let old = old_claude_default(id);
         match cfg.models.get_mut(id) {
+            Some(existing) if seed_should_skip(existing) => {}
             Some(existing)
                 if (existing.input == 0.0
                     && existing.output == 0.0
@@ -634,6 +651,17 @@ impl PricingConfig {
         let Some(entry) = self.models.get(model_id) else {
             return RowCost { cost: 0.0, saving: 0.0, priced: false, is_cny: false };
         };
+        // 不计价:用户已确认该模型无法按 token 定价。费用恒为 0,但 priced 必须为 true——
+        // 否则会被当成「漏配价格」进 unpriced 集合,界面仍显示「未定价」徽标。
+        // 必须先于下面的全 0 判定:不计价条目通常四项都是 0。
+        if entry.exempt == Some(true) {
+            return RowCost {
+                cost: 0.0,
+                saving: 0.0,
+                priced: true,
+                is_cny: is_cny_currency(entry.currency.as_deref()),
+            };
+        }
         // 条目存在但四项单价全 0:导入模型时自动建的占位条目、清空价格后留下的都是全 0,
         // 对用户来说等同于「没配置价格」,费用恒为 0,标成未计价才能提示补价
         if entry.input == 0.0 && entry.output == 0.0 && entry.cache_read == 0.0 && entry.cache_write == 0.0 {
@@ -682,6 +710,7 @@ mod tests {
             currency: None,
             peak: None,
             long_context: None,
+            exempt: None,
         }
     }
 
@@ -783,6 +812,60 @@ mod tests {
         assert!(priced);
     }
 
+    /// 「不计价」条目费用恒为 0,但 priced 必须为 true——
+    /// 否则会被当成漏配价格进 unpriced 集合,界面仍显示「未定价」徽标。
+    /// 开关语义优先于单价:即使四项都填了价,标记不计价后也不计费。
+    #[test]
+    fn exempt_entry_is_zero_cost_but_priced() {
+        let mut cfg = default_config();
+        // 全 0 + exempt:必须先于全 0 判定命中,否则会被判未定价
+        let mut zero_exempt = entry(0.0, 0.0, 0.0);
+        zero_exempt.exempt = Some(true);
+        cfg.models.insert("local-endpoint".into(), zero_exempt);
+        let (cost, priced) = cfg.cost_row("local-endpoint", 0, 1_000_000, 1_000_000, 1_000_000, 0);
+        assert_eq!(cost, 0.0);
+        assert!(priced, "不计价条目必须算已定价,否则会显示未定价徽标");
+
+        // 有价 + exempt:开关优先,仍为 0
+        let mut priced_exempt = entry(5.0, 20.0, 1.0);
+        priced_exempt.exempt = Some(true);
+        cfg.models.insert("image-model".into(), priced_exempt);
+        let (cost, priced) = cfg.cost_row("image-model", 0, 1_000_000, 1_000_000, 0, 0);
+        assert_eq!(cost, 0.0);
+        assert!(priced);
+
+        // exempt=false 与缺省等价:全 0 仍判未定价,不能被开关误伤
+        let mut not_exempt = entry(0.0, 0.0, 0.0);
+        not_exempt.exempt = Some(false);
+        cfg.models.insert("still-unpriced".into(), not_exempt);
+        let (_, priced) = cfg.cost_row("still-unpriced", 0, 1_000_000, 1_000_000, 0, 0);
+        assert!(!priced, "exempt=false 不应改变全 0 判未定价的既有语义");
+    }
+
+    /// 种子迁移不得覆盖「不计价」条目:这类条目通常四项都是 0,
+    /// 若被当成占位条目写进官方价,会连带把 exempt 标记抹掉。
+    #[test]
+    fn seed_migration_keeps_exempt_entries() {
+        let p = std::env::temp_dir().join(format!(
+            "agents-dashboard-test-exempt-seed-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&p);
+        let mut cfg = PricingConfig::default();
+        // mimo-v2.5-pro 在 hermes_mimo_default_pricing 里;标成不计价且全 0
+        let mut ex = entry(0.0, 0.0, 0.0);
+        ex.exempt = Some(true);
+        cfg.models.insert("mimo-v2.5-pro".into(), ex);
+        save(&p, &cfg).unwrap();
+
+        ensure_hermes_mimo_seeded(&p);
+        let migrated = load(&p);
+        let got = &migrated.models["mimo-v2.5-pro"];
+        assert_eq!(got.exempt, Some(true), "种子迁移不得抹掉 exempt 标记");
+        assert_eq!(got.input, 0.0, "不计价条目不应被写入官方价");
+        let _ = std::fs::remove_file(&p);
+    }
+
     /// 2026-11-03 首次接入时种下的 Opus 价是 15/75/1.5/30，Claude 自己的
     /// cost-state 拟合结果是 4/20/0.2/8；迁移只替换“仍是旧默认值”的条目。
     #[test]
@@ -803,6 +886,7 @@ mod tests {
                 currency: None,
                 peak: None,
                 long_context: None,
+                exempt: None,
             },
         );
         cfg.models.insert(
@@ -815,6 +899,7 @@ mod tests {
                 currency: None,
                 peak: None,
                 long_context: None,
+                exempt: None,
             },
         );
         cfg.models.insert(
@@ -827,6 +912,7 @@ mod tests {
                 currency: None,
                 peak: None,
                 long_context: None,
+                exempt: None,
             },
         );
         cfg.seeded_sources = vec!["claude".into()];

@@ -37,6 +37,11 @@ export interface PriceEntry {
   peak?: PeakPricing | null;
   /** 长上下文加价(缺省 = 不启用) */
   longContext?: LongContextPrice | null;
+  /**
+   * 不计价:该模型确认无法按 token 定价(本地/内网端点、按张计价的图片模型、官方停用名等)。
+   * 置 true 后费用恒为 0 且不再算作「未配置价格」——不显示「未定价」徽标、不计入未定价模型计数。
+   */
+  exempt?: boolean | null;
 }
 
 /** modelId -> 价格;未收录的模型视为"未配置价格",费用按 0 计 */
@@ -258,10 +263,21 @@ export interface ProviderStat {
   ttftCount?: number;
 }
 
+/** 单次请求步骤内的工具调用汇总 */
+export interface StepToolSummary {
+  name: string;
+  count: number;
+  errors: number;
+  cancelled: number;
+  maxMs: number | null;
+}
+
 export interface RequestRow {
   source: string;
   /** model_usage.id 在 zcode 库里是 TEXT(如 usage_model_xxx) */
   id: string;
+  /** 该请求实际所属会话 id（含前缀；子智能体行与组头 sessionId 不同） */
+  sessionId?: string;
   startedAt: number;
   modelId: string;
   agent: string | null;
@@ -270,6 +286,7 @@ export interface RequestRow {
   timeToFirstTokenMs: number | null;
   inputTokens: number;
   outputTokens: number;
+  reasoningTokens?: number;
   cacheReadTokens: number;
   cacheCreateTokens: number;
   /** 该次请求的生成速度 = 输出tokens ÷ 耗时(秒);无耗时数据时为 null */
@@ -285,6 +302,48 @@ export interface RequestRow {
   callCount?: number;
   /** 该行模型价格条目的币种("cny"/"usd";缺省 null 按美元)。费用列据此显示符号,与「模型单价」一致 */
   currency?: string | null;
+  retryCount?: number;
+  cancelledByUser?: boolean;
+  contextExceeded?: boolean;
+  errorType?: string | null;
+  errorCode?: string | null;
+  errorMessage?: string | null;
+  tools?: StepToolSummary[];
+}
+
+/** 单个活跃根会话及其并发子智能体实时吞吐状态 */
+export interface LiveSessionStatus {
+  rootSessionId: string;
+  source: string;
+  mainRunning: boolean;
+  activeSubagents: number;
+  activeSubagentIds: string[];
+  /** 该主对话聚合实时吞吐（tok/s，含所有并发运行中子智能体） */
+  liveTps: number;
+  /** 各运行中子智能体会话自身的实时吞吐（key = child sessionId） */
+  subagentTps: Record<string, number>;
+  oldestMs: number;
+  /** true 表示 L2 工具执行间隙 15s 宽限期 */
+  isGrace: boolean;
+}
+
+/** 全局实时运行态汇总（含主对话与子智能体） */
+export interface LiveSessionsSummary {
+  sampledAt: number;
+  totalActiveThreads: number;
+  activeConversations: number;
+  mainActiveCount: number;
+  subagentActiveCount: number;
+  sessions: LiveSessionStatus[];
+}
+
+/** 请求日志服务端筛选参数 */
+export interface RequestLogFilters {
+  search?: string;
+  status?: "all" | "running" | "completed" | "error" | "cancelled";
+  model?: string;
+  project?: string;
+  sessionId?: string;
 }
 
 /** 请求日志的一个分组 = 一个根会话(主会话)及其子代理会话的全部请求 */
@@ -297,12 +356,13 @@ export interface RequestGroup {
 }
 
 export interface RequestLogResponse {
-  /** 本页的会话分组,按最近活动倒序 */
+  /** 本页的会话分组,按活跃运行中优先 + 最近活动倒序 */
   groups: RequestGroup[];
   /** 范围内根会话总数(分页单位是根会话) */
   total: number;
   page: number;
   pageSize: number;
+  liveSummary?: LiveSessionsSummary | null;
 }
 
 /** 数据源：zcode / Codex / DSH / Claude Code / Antigravity / Hermes / MiMo；"all" 是查询范围而不是一个源 */
@@ -427,6 +487,10 @@ export interface DashboardPayload {
   capabilities: string[];
   /** 实时 Token 速度；调用方没给窗口长度时为 null */
   tokenRate?: TokenRate | null;
+  /** 上一等长周期汇总（用于 KPI 卡真实环比；无起点范围如「全部」时为 null） */
+  previousSummary?: Summary | null;
+  /** 全局实时运行态汇总（含主对话与并发子智能体） */
+  liveSummary?: LiveSessionsSummary | null;
 }
 
 /** 单个工具的调用统计(tool_usage 表) */
@@ -466,6 +530,9 @@ export interface ErrorGroup {
   errorCode: string | null;
   count: number;
   sampleMessage: string | null;
+  sources?: string[];
+  models?: string[];
+  lastSeenAt?: number | null;
 }
 
 export interface ErrorStats {

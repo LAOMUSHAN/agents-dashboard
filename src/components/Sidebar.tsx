@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
-import { PanelLeftClose, PanelLeftOpen, type LucideIcon } from "lucide-react";
+import { ChevronDown, ChevronRight, PanelLeftClose, PanelLeftOpen, type LucideIcon } from "lucide-react";
 import type { SourceFilter, SourceStatus } from "../../shared/types";
 import { toggleMaximize } from "@/lib/window";
 import { cn } from "@/lib/utils";
@@ -14,6 +14,7 @@ export type SidebarItem = {
   label: string;
   icon: LucideIcon;
   metric?: string | null;
+  metricAccent?: boolean;
   alert?: boolean;
   alertHint?: string;
 };
@@ -75,50 +76,86 @@ type ScopeRow = {
   id: SourceFilter;
   label: string;
   meta: string;
+  tokens: number;
   warn?: boolean;
+  live?: boolean;
 };
 
 function ScopeList({
   rows,
   scope,
   onPick,
+  collapsible = false,
 }: {
   rows: ScopeRow[];
   scope: SourceFilter;
   onPick: (id: SourceFilter) => void;
+  collapsible?: boolean;
 }) {
-  return (
-    <div className="space-y-0.5">
-      {rows.map((row) => {
-        const on = scope === row.id;
-        return (
-          <button
-            key={row.id}
-            type="button"
-            aria-pressed={on}
-            onClick={() => onPick(row.id)}
+  const [showIdle, setShowIdle] = useState(false);
+
+  const activeRows = collapsible
+    ? rows.filter((r) => r.id === "all" || r.tokens > 0 || r.live || scope === r.id || r.warn)
+    : rows;
+  const idleRows = collapsible
+    ? rows.filter((r) => r.id !== "all" && r.tokens <= 0 && !r.live && scope !== r.id && !r.warn)
+    : [];
+
+  const renderRow = (row: ScopeRow) => {
+    const on = scope === row.id;
+    return (
+      <button
+        key={row.id}
+        type="button"
+        aria-pressed={on}
+        onClick={() => onPick(row.id)}
+        className={cn(
+          "flex h-[27px] w-full items-center gap-2 rounded-md px-2 text-left text-[12px] transition-colors",
+          on
+            ? "bg-clay-soft/80 font-medium text-foreground"
+            : "text-muted-foreground hover:bg-[var(--cds-alpha-1)] hover:text-foreground",
+        )}
+      >
+        <SourceDot
+          source={row.id}
+          active={on || Boolean(row.live)}
+          breathing={Boolean(row.live)}
+          warn={row.warn}
+          showTitle={false}
+        />
+        <span className="min-w-0 truncate">{row.label}</span>
+        {row.meta && (
+          <span
             className={cn(
-              "flex h-[27px] w-full items-center gap-2 rounded-md px-2 text-left text-[12px] transition-colors",
-              on
-                ? "bg-clay-soft/80 font-medium text-foreground"
-                : "text-muted-foreground hover:bg-[var(--cds-alpha-1)] hover:text-foreground",
+              "ml-auto shrink-0 font-mono text-[9.5px] tabular-nums",
+              on ? "text-foreground/75" : "text-muted-foreground/60",
             )}
           >
-            <SourceDot source={row.id} active={on} warn={row.warn} showTitle={false} />
-            <span className="min-w-0 truncate">{row.label}</span>
-            {row.meta && (
-              <span
-                className={cn(
-                  "ml-auto shrink-0 font-mono text-[9.5px] tabular-nums",
-                  on ? "text-foreground/75" : "text-muted-foreground/60",
-                )}
-              >
-                {row.meta}
-              </span>
-            )}
+            {row.meta}
+          </span>
+        )}
+      </button>
+    );
+  };
+
+  return (
+    <div className="space-y-0.5">
+      {activeRows.map(renderRow)}
+      {idleRows.length > 0 && (
+        <>
+          <button
+            type="button"
+            onClick={() => setShowIdle((v) => !v)}
+            className="flex h-[24px] w-full items-center gap-1.5 rounded-md px-2 text-left text-[10.5px] text-muted-foreground/70 transition-colors hover:bg-[var(--cds-alpha-1)] hover:text-muted-foreground"
+          >
+            {showIdle ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+            <span className="truncate">
+              {showIdle ? "收起无用量来源" : `其余 ${idleRows.length} 个无用量来源`}
+            </span>
           </button>
-        );
-      })}
+          {showIdle && idleRows.map(renderRow)}
+        </>
+      )}
     </div>
   );
 }
@@ -133,6 +170,7 @@ export function Sidebar({
   onScopeChange,
   range,
   sourceTokens,
+  liveSources,
   collapsedPref,
   onCollapsedPersist,
 }: {
@@ -145,6 +183,7 @@ export function Sidebar({
   onScopeChange: (value: SourceFilter) => void;
   range: ReturnType<typeof useRange>;
   sourceTokens: Record<string, number> | null;
+  liveSources?: Set<string>;
   collapsedPref?: boolean;
   onCollapsedPersist?: (collapsed: boolean) => void;
 }) {
@@ -301,12 +340,15 @@ export function Sidebar({
       id: "all",
       label: "全部",
       meta: totalTokens == null ? "" : fmtTokens(totalTokens),
+      tokens: totalTokens ?? 1,
     },
     ...status.sources.map((s) => ({
       id: s.id as SourceFilter,
       label: s.label,
       meta: sourceTokens ? fmtTokens(sourceTokens[s.id] ?? 0) : "",
+      tokens: sourceTokens ? (sourceTokens[s.id] ?? 0) : 1,
       warn: !s.available,
+      live: liveSources?.has(s.id) ?? false,
     })),
   ];
 
@@ -447,7 +489,11 @@ export function Sidebar({
                       <span
                         className={cn(
                           "ml-auto shrink-0 font-mono text-[9.5px] tabular-nums transition-colors",
-                          selected ? "text-muted-foreground" : "text-muted-foreground/55",
+                          item.metricAccent
+                            ? "font-medium text-clay"
+                            : selected
+                              ? "text-muted-foreground"
+                              : "text-muted-foreground/55",
                         )}
                       >
                         {item.metric}
@@ -540,7 +586,12 @@ export function Sidebar({
                 TOKEN
               </span>
             </div>
-            <ScopeList rows={scopeRows} scope={scope} onPick={onScopeChange} />
+            <ScopeList
+              rows={scopeRows}
+              scope={scope}
+              onPick={onScopeChange}
+              collapsible={sourceTokens != null}
+            />
             <div className="mt-1.5">
               <DateRangePicker {...range} variant="field" menuPlacement="right" />
             </div>

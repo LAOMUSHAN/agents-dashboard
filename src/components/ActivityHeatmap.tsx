@@ -957,10 +957,10 @@ export function ActivityHeatmap({
         <div className="flex items-center gap-2">
           {showHourToggle && (
             <Segmented
+              size="sm"
               value={hourView}
               options={HOUR_VIEW_OPTIONS}
               onChange={setHourView}
-              className="h-6 [&_button]:px-2 [&_button]:text-[10px]"
             />
           )}
           <span

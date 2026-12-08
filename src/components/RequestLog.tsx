@@ -1,6 +1,22 @@
-import { Fragment, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import { keepPreviousData, useInfiniteQuery } from "@tanstack/react-query";
-import type { RequestGroup, RequestRow, SourceFilter } from "../../shared/types";
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+} from "react";
+import { keepPreviousData, useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import type {
+  LiveSessionStatus,
+  LiveSessionsSummary,
+  RequestGroup,
+  RequestLogFilters,
+  RequestRow,
+  SourceFilter,
+  StepToolSummary,
+} from "../../shared/types";
 import { api, type Range } from "../api";
 import {
   fmtDuration,
@@ -12,13 +28,22 @@ import {
   moneyRate,
 } from "../format";
 import { sourceColorVar } from "@/lib/sourceRegistry";
-import { ChevronDown, ChevronRight, ScrollText } from "lucide-react";
+import { ChevronDown, ChevronRight, GitBranch, ScrollText, X } from "lucide-react";
 import { Panel } from "./ui/panel";
 import { Hint, HintText } from "./ui/hint";
+import { Segmented } from "./ui/segmented";
+import { SearchInput } from "./ui/search-input";
 import { SourceDot } from "./SourceBadge";
 import { StatusDot, type StatusKind } from "./ui/status-dot";
 import { HitRatePill, StackBar, Waterfall } from "./ui/data-viz";
 import {
+  OdometerTokens,
+  ShimmerTitle,
+  fmtDeltaTokens,
+  liveDotDurationSec,
+} from "./ui/odometer";
+import {
+  EmptyDash,
   HIT_RATE_HINT,
   SPEED_HINT,
   SplitCost,
@@ -32,10 +57,20 @@ import {
   TR_CHILD,
   TR_ROW,
 } from "./ui/data-table";
+import { useDebouncedValue } from "../hooks/useDebouncedValue";
 import { cn } from "@/lib/utils";
 
 /** 每页根会话数；滚动到底自动追加下一页 */
 const PAGE_SIZE = 15;
+
+export interface RequestLogDrillFilter {
+  search?: string;
+  status?: "all" | "running" | "completed" | "error" | "cancelled";
+  model?: string;
+  project?: string;
+  sessionId?: string;
+  label?: string;
+}
 
 const isSubagentRow = (r: RequestRow) => r.taskType === "subagent_child";
 
@@ -47,22 +82,15 @@ const statusLabel = (s: string) =>
 
 const pad2 = (n: number) => String(n).padStart(2, "0");
 
-function Duration({ ms, withHours }: { ms: number | null | undefined; withHours: boolean }) {
-  if (ms == null || !isFinite(ms)) return <span className="text-muted-foreground/50">—</span>;
-  const total = Math.max(0, Math.round(ms / 1000));
-  const h = Math.floor(total / 3600);
-  const m = Math.floor((total % 3600) / 60);
-  const s = total % 60;
-  return (
-    <span className="inline-flex items-baseline tabular-nums">
-      {withHours && <span className="inline-block w-[3ch] text-right">{h > 0 ? `${h}h` : ""}</span>}
-      <span>{pad2(m)}m</span>
-      <span>{pad2(s)}s</span>
-    </span>
-  );
+function fmtElapsedCompact(ms: number): string {
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${m}m${pad2(rem)}s`;
 }
 
-/** 紧凑时间戳：默认 MM-DD HH:mm（省出 24px 给对话标题），完整秒数进悬停提示；极窄窗降级为 MM-DD */
+/** 紧凑时间戳：默认 MM-DD HH:mm，完整秒数进悬停提示；极窄窗降级为 MM-DD */
 function TimeCell({ startedAt, compact }: { startedAt: number; compact: boolean }) {
   const d = new Date(startedAt);
   const md = `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
@@ -99,7 +127,8 @@ function shortModelId(id: string) {
 function shortAgentName(agent: string | null | undefined): string | null {
   if (!agent) return null;
   const clean = agent.replace(/^zcode-/, "").trim();
-  return clean || null;
+  if (!clean || clean === "main") return null;
+  return clean;
 }
 
 function modelBreakdown(requests: RequestRow[]): ModelBreakdown {
@@ -203,11 +232,31 @@ function CardRow({
   );
 }
 
-type DurationCardData =
-  | { kind: "request"; durationMs: number | null; ttftMs: number | null; maxMs: number; status: string }
-  | { kind: "session"; totalMs: number; ttftSumMs: number; ttftCount: number; requests: number };
+type SpeedDurationCardData =
+  | {
+      kind: "request";
+      durationMs: number | null;
+      ttftMs: number | null;
+      maxMs: number;
+      status: string;
+      speed: number | null;
+      decode: number | null;
+      liveTps?: number | null;
+      elapsedMs?: number | null;
+    }
+  | {
+      kind: "session";
+      totalMs: number;
+      ttftSumMs: number;
+      ttftCount: number;
+      requests: number;
+      speed: number | null;
+      decode: number | null;
+      liveInfo?: LiveSessionStatus | null;
+    };
 
-function DurationBreakdownCard({ data }: { data: DurationCardData }) {
+/** 合并后的耗时 + 首字 + 解码瀑布 + 实时吞吐详情卡（挂在「速度」与「首字」两列悬停） */
+function SpeedDurationCard({ data }: { data: SpeedDurationCardData }) {
   const session = data.kind === "session";
   const totalMs = session ? data.totalMs : data.durationMs;
   const ttftMs = session ? (data.ttftCount > 0 ? data.ttftSumMs : null) : data.ttftMs;
@@ -218,25 +267,57 @@ function DurationBreakdownCard({ data }: { data: DurationCardData }) {
   const share = (v: number | null) => (v != null && total > 0 ? `${Math.round((v / total) * 100)}%` : "—");
   const avgTtft = session && data.ttftCount > 0 ? data.ttftSumMs / data.ttftCount : null;
 
+  const liveBanner =
+    session && data.liveInfo ? (
+      <div className="mt-2 flex items-center justify-between gap-2 rounded-md bg-clay/12 px-2 py-1 text-[10.5px] text-clay">
+        <span>
+          {data.liveInfo.isGrace
+            ? "工具间隙宽限"
+            : data.liveInfo.activeSubagents > 0
+              ? `实时吞吐（含 ${data.liveInfo.activeSubagents} 子）`
+              : "实时吞吐"}
+        </span>
+        <span className="font-mono font-semibold tabular-nums">
+          {data.liveInfo.liveTps > 5
+            ? `~${Math.round(data.liveInfo.liveTps)} tok/s`
+            : data.liveInfo.isGrace
+              ? "等待下一步"
+              : "思考等待中"}
+        </span>
+      </div>
+    ) : !session && data.status === "running" ? (
+      <div className="mt-2 flex items-center justify-between gap-2 rounded-md bg-clay/12 px-2 py-1 text-[10.5px] text-clay">
+        <span>流式进行中</span>
+        <span className="font-mono font-semibold tabular-nums">
+          {data.liveTps && data.liveTps > 5
+            ? `~${Math.round(data.liveTps)} tok/s`
+            : data.elapsedMs != null
+              ? `已耗时 ${fmtElapsedCompact(data.elapsedMs)}`
+              : "思考中"}
+        </span>
+      </div>
+    ) : null;
+
   const footer = !done
     ? session
-      ? "该会话没有耗时数据，无法拆分"
+      ? "该会话尚无已落库耗时数据"
       : data.status === "running"
-        ? "请求尚未完成，暂无耗时构成"
+        ? "步骤尚未落库，完成后写入精确耗时"
         : "该请求没有耗时数据，无法拆分"
     : ttft == null
       ? session
-        ? "该会话缺少首 token 时间戳，无法拆分"
-        : "该请求缺少首 token 时间戳，无法拆分"
+        ? "该会话缺少首字时间戳，无法拆分"
+        : "该请求缺少首字时间戳，无法拆分"
       : session
-        ? `按 ${data.requests} 条请求汇总${data.ttftCount < data.requests ? ` · ${data.ttftCount} 条有首 token 时间戳` : ""}`
+        ? `按 ${data.requests} 条请求汇总${data.ttftCount < data.requests ? ` · ${data.ttftCount} 条有首字时间戳` : ""}`
         : `条长按 asinh 压缩 · 组内最长 ${fmtDuration(data.maxMs)}`;
 
   return (
     <div>
       <div className="text-[10px] font-medium tracking-[0.04em] text-muted-foreground">
-        {session ? `耗时构成 · ${data.requests} 条请求` : "耗时构成"}
+        {session ? `耗时与速度 · ${data.requests} 条请求` : "耗时与速度构成"}
       </div>
+      {liveBanner}
       <Waterfall
         durationMs={totalMs}
         ttftMs={ttftMs}
@@ -244,26 +325,123 @@ function DurationBreakdownCard({ data }: { data: DurationCardData }) {
         className="mt-2 h-1.5"
       />
       <div className="mt-2.5 space-y-1 text-[11px]">
+        <CardRow label="总耗时" value={fmtDuration(totalMs)} />
         <CardRow
-          label="首 token"
+          label={session ? "首字累计" : "首字 (TTFT)"}
           dot="bg-[var(--cds-gray-400)]"
           value={fmtDuration(ttft)}
           share={ttft == null ? undefined : share(ttft)}
         />
+        {session && <CardRow label="平均首字" value={fmtDuration(avgTtft)} />}
         <CardRow
-          label="解码"
+          label="解码阶段"
           dot="bg-clay"
           value={fmtDuration(decode)}
           share={decode == null ? undefined : share(decode)}
         />
-        {session && <CardRow label="平均首 token" value={fmtDuration(avgTtft)} />}
-        <CardRow label="总耗时" value={fmtDuration(totalMs)} />
+        <div className="border-t border-border/50 pt-1">
+          <CardRow
+            label="总速 / 解码"
+            value={`${fmtSpeed(data.speed)} / ${fmtSpeed(data.decode)}`}
+          />
+        </div>
       </div>
       <div className="mt-2 border-t border-border/50 pt-1.5 text-[9.5px] leading-snug text-muted-foreground/70">
         {footer}
       </div>
     </div>
   );
+}
+
+/** 构造展开子行的首列动作摘要，彻底替代原先浪费空间的 "#01 main" */
+function buildChildAction(
+  r: RequestRow,
+  isChildSub: boolean,
+  isRunning: boolean,
+): { primary: string; warnPart?: string; toolHint?: StepToolSummary[]; isMono: boolean } {
+  if (r.status === "error") {
+    const parts = [r.errorType, r.errorCode].filter(Boolean).join(" ");
+    const msg = r.errorMessage?.trim();
+    return {
+      primary: msg ? (parts ? `${parts}: ${msg}` : msg) : parts || "请求失败",
+      isMono: false,
+    };
+  }
+  if (r.status === "cancelled") {
+    return {
+      primary: r.cancelledByUser ? "用户手动取消" : r.errorMessage?.trim() || "请求已取消",
+      isMono: false,
+    };
+  }
+  const tools = r.tools ?? [];
+  if (tools.length > 0) {
+    const bad = tools.find((t) => t.errors > 0 || t.cancelled > 0);
+    const okTools = bad ? tools.filter((t) => t !== bad) : tools;
+    const warnPart = bad
+      ? `${bad.name} ${bad.errors > 0 ? "失败" : "取消"}${bad.maxMs ? ` ${fmtSeconds(bad.maxMs)}` : ""}`
+      : undefined;
+    const summary = okTools
+      .slice(0, 3)
+      .map((t) => (t.count > 1 ? `${t.name} ×${t.count}` : t.name))
+      .join(" · ");
+    const more = okTools.length > 3 ? ` +${okTools.length - 3}` : "";
+    return {
+      primary: summary ? `${summary}${more}` : warnPart ?? "工具调用",
+      warnPart: summary ? warnPart : undefined,
+      toolHint: tools,
+      isMono: true,
+    };
+  }
+  if (isChildSub) {
+    const title = r.title?.trim();
+    if (title) return { primary: title, isMono: false };
+    return { primary: isRunning ? "子智能体流式生成中…" : "子智能体推理步骤", isMono: false };
+  }
+  if (isRunning) {
+    return { primary: "正在流式生成回复…", isMono: false };
+  }
+  if ((r.reasoningTokens ?? 0) > 0 && r.outputTokens > 0) {
+    return { primary: "深度思考 + 文本回复", isMono: false };
+  }
+  return { primary: "文本回复", isMono: false };
+}
+
+/** 构造子行「模型」列紧跟在模型短名后的轻量元标签（利用原长条右侧空白） */
+function buildChildModelMeta(
+  r: RequestRow,
+  isRunning: boolean,
+  nowMs: number,
+): { text: string; tone: "muted" | "danger" | "warn" | "live"; title?: string } | null {
+  if (isRunning) {
+    const elapsed = Math.max(0, nowMs - r.startedAt);
+    return {
+      text: elapsed >= 1000 ? fmtElapsedCompact(elapsed) : "进行中",
+      tone: "live",
+      title: `该步骤已持续 ${fmtElapsedCompact(elapsed)}`,
+    };
+  }
+  if (r.status === "error") {
+    return { text: "失败", tone: "danger", title: r.errorMessage ?? "请求失败" };
+  }
+  if (r.status === "cancelled") {
+    return { text: "取消", tone: "warn", title: r.cancelledByUser ? "用户取消" : "已取消" };
+  }
+  if (r.contextExceeded) {
+    return { text: "超窗", tone: "danger", title: "触发上下文超限" };
+  }
+  if ((r.retryCount ?? 0) > 0) {
+    return { text: `重试×${r.retryCount}`, tone: "warn", title: `本请求重试了 ${r.retryCount} 次` };
+  }
+  const reasoning = r.reasoningTokens ?? 0;
+  if (reasoning > 0 && r.outputTokens > 0) {
+    const pct = Math.min(99, Math.max(1, Math.round((reasoning / r.outputTokens) * 100)));
+    return {
+      text: `思${pct}%`,
+      tone: "muted",
+      title: `思考 Token ${fmtTokens(reasoning)} / 输出 ${fmtTokens(r.outputTokens)}（${pct}%）`,
+    };
+  }
+  return null;
 }
 
 function groupStats(requests: RequestRow[]) {
@@ -285,6 +463,7 @@ function groupStats(requests: RequestRow[]) {
   let ttftSum = 0;
   let ttftCount = 0;
   for (const r of requests) {
+    if (r.status !== "completed") continue;
     if (r.durationMs != null && r.durationMs > 0) {
       outputAll += r.outputTokens;
       durationAll += r.durationMs;
@@ -322,28 +501,28 @@ function groupStats(requests: RequestRow[]) {
 }
 
 /**
- * 确定性内容优先列宽分配（取代 cloneNode 同步回流 + 未达标前 30% 抽税）：
- * - 对话列优先拿到所有可用宽，直至达到宽裕可读上限（≥ 420px / 44% 宽），超出后余量才转为列间距；
- * - 展开任意会话或滚动追加下一页时，列宽零跳动。
+ * 8 列紧凑列宽分配：
+ * 对话 | 时间 | 模型 | 首字 | 命中率 | Tokens | 速度 | 费用
+ * 「首字」仅显示 8.4s 单数字（54px），把约 30px 空间归还给对话名称与模型列。
  */
-function computeRequestColumns(containerW: number, withHours: boolean) {
-  const narrow = containerW < 820;
+function computeRequestColumns(containerW: number) {
+  const narrow = containerW < 840;
   const ultraNarrow = containerW < 720;
-  const timeW = ultraNarrow ? 50 : 84;
-  const modelW = narrow ? 126 : containerW >= 1120 ? 156 : 142;
-  const durW = withHours ? 82 : 68;
-  const hitW = 70;
+  const timeW = ultraNarrow ? 50 : 80;
+  const modelW = narrow ? 136 : containerW >= 1120 ? 174 : 156;
+  const ttftW = 54;
+  const hitW = 68;
   const tokW = narrow ? 84 : 94;
   const spdW = 68;
-  const costW = 74;
+  const costW = 70;
 
-  const fixedSum = timeW + modelW + durW + hitW + tokW + spdW + costW;
+  const fixedSum = timeW + modelW + ttftW + hitW + tokW + spdW + costW;
   const minTitle = 190;
   const floor = fixedSum + minTitle;
 
   if (containerW <= floor) {
     return {
-      widths: [minTitle, timeW, modelW, durW, hitW, tokW, spdW, costW],
+      widths: [minTitle, timeW, modelW, ttftW, hitW, tokW, spdW, costW],
       colGap: 0,
       minWidth: containerW < floor ? floor : undefined,
       compactTime: ultraNarrow,
@@ -351,8 +530,7 @@ function computeRequestColumns(containerW: number, withHours: boolean) {
   }
 
   const availTitle = containerW - fixedSum;
-  // 宽裕目标：确保对话名在常规/宽屏都优先吃满，仅把超宽屏富裕空间转为舒适列间距
-  const titleCap = Math.max(440, Math.round(containerW * 0.46));
+  const titleCap = Math.max(460, Math.round(containerW * 0.48));
   const titleW = Math.min(availTitle, titleCap);
   const extra = availTitle - titleW;
   const colGap = extra > 4 ? extra / 7 : 0;
@@ -362,7 +540,7 @@ function computeRequestColumns(containerW: number, withHours: boolean) {
       titleW,
       timeW + colGap,
       modelW + colGap,
-      durW + colGap,
+      ttftW + colGap,
       hitW + colGap,
       tokW + colGap,
       spdW + colGap,
@@ -374,18 +552,96 @@ function computeRequestColumns(containerW: number, withHours: boolean) {
   };
 }
 
-export function RequestLog({ range, source }: { range: Range; source: SourceFilter }) {
+const STATUS_TABS: { value: "all" | "running"; label: string }[] = [
+  { value: "all", label: "全部" },
+  { value: "running", label: "运行中" },
+];
+
+interface FlyingDelta {
+  id: number;
+  delta: number;
+  color: string;
+  dx: number;
+}
+
+export function RequestLog({
+  range,
+  source,
+  refreshSec = 30,
+  visible = true,
+  prefsReady = true,
+  dashboardLiveSummary = null,
+  drillFilter = null,
+  onClearDrillFilter,
+}: {
+  range: Range;
+  source: SourceFilter;
+  refreshSec?: number;
+  visible?: boolean;
+  prefsReady?: boolean;
+  dashboardLiveSummary?: LiveSessionsSummary | null;
+  drillFilter?: RequestLogDrillFilter | null;
+  onClearDrillFilter?: () => void;
+}) {
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
+  const [searchInput, setSearchInput] = useState("");
+  const [statusTab, setStatusTab] = useState<"all" | "running">("all");
+  const debouncedSearch = useDebouncedValue(searchInput.trim(), 220);
+
   const sentinelRef = useRef<HTMLDivElement>(null);
   const hostRef = useRef<HTMLDivElement>(null);
   const [containerW, setContainerW] = useState(960);
 
-  // 切换范围/数据源时收起旧展开项
-  useEffect(() => {
-    setExpanded(new Set());
-  }, [range.from, range.to, range.lastHours, source]);
+  // 用于把速度列冒出的 +Δtoken 精确平移到同行 Tokens 列
+  const speedCellsRef = useRef<Map<string, HTMLTableCellElement>>(new Map());
+  const tokenCellsRef = useRef<Map<string, HTMLTableCellElement>>(new Map());
+  const prevTotalsRef = useRef<Map<string, number>>(new Map());
+  const baselineReadyRef = useRef(false);
+  const deltaSeqRef = useRef(1);
+  const [flyingDeltas, setFlyingDeltas] = useState<Record<string, FlyingDelta[]>>({});
+  const queryFetchingRef = useRef(false);
 
-  // 统一接入 TanStack Query（key 挂在 ["dashboard", "requests", ...] 下，与全局 invalidate 自动联动）
+  // 响应来自总览/明细/命令面板的下钻筛选
+  useEffect(() => {
+    if (!drillFilter) return;
+    if (drillFilter.status === "running") {
+      setStatusTab("running");
+    } else if (drillFilter.model || drillFilter.project || drillFilter.sessionId || drillFilter.status) {
+      setStatusTab("all");
+    }
+    if (drillFilter.search != null) {
+      setSearchInput(drillFilter.search);
+    }
+    if (drillFilter.sessionId) {
+      setExpanded(new Set([drillFilter.sessionId]));
+    }
+  }, [drillFilter]);
+
+  const filters = useMemo<RequestLogFilters>(() => {
+    const f: RequestLogFilters = {};
+    if (statusTab === "running") f.status = "running";
+    else if (drillFilter?.status && drillFilter.status !== "all" && drillFilter.status !== "completed") {
+      f.status = drillFilter.status;
+    }
+    if (debouncedSearch) f.search = debouncedSearch;
+    if (drillFilter?.model) f.model = drillFilter.model;
+    if (drillFilter?.project) f.project = drillFilter.project;
+    if (drillFilter?.sessionId) f.sessionId = drillFilter.sessionId;
+    return f;
+  }, [statusTab, debouncedSearch, drillFilter?.status, drillFilter?.model, drillFilter?.project, drillFilter?.sessionId]);
+
+  const filterKey = JSON.stringify(filters);
+  const scopeKey = `${source}:${range.from ?? ""}:${range.to ?? ""}:${range.lastHours ?? ""}:${filterKey}`;
+
+  // 切换范围/数据源/筛选时重置展开状态与增量基线（防止切筛选触发假增量飞入）
+  useEffect(() => {
+    setExpanded(drillFilter?.sessionId ? new Set([drillFilter.sessionId]) : new Set());
+    prevTotalsRef.current = new Map();
+    baselineReadyRef.current = false;
+    setFlyingDeltas({});
+  }, [range.from, range.to, range.lastHours, source, filterKey, drillFilter?.sessionId]);
+
+  // 1) 主列表查询：严格跟随顶栏 refreshSec 自动刷新（托盘隐藏时停止，零后台消耗）
   const query = useInfiniteQuery({
     queryKey: [
       "dashboard",
@@ -394,13 +650,53 @@ export function RequestLog({ range, source }: { range: Range; source: SourceFilt
       range.from ?? null,
       range.to ?? null,
       range.lastHours ?? null,
+      filterKey,
     ],
     initialPageParam: 1,
-    queryFn: ({ pageParam }) => api.requests(range, pageParam, PAGE_SIZE, source),
+    queryFn: ({ pageParam }) => api.requests(range, pageParam, PAGE_SIZE, source, filters),
     getNextPageParam: (lastPage) =>
       lastPage.page * lastPage.pageSize < lastPage.total ? lastPage.page + 1 : undefined,
     placeholderData: keepPreviousData,
+    enabled: visible && prefsReady,
+    refetchInterval: visible && prefsReady ? refreshSec * 1000 : false,
+    refetchIntervalInBackground: false,
   });
+
+  // 2) 轻量实时运行态心跳（< 1 ms 内存态）：每 min(refreshSec, 5)s 同步活跃线程数与实时吞吐
+  const liveQuery = useQuery({
+    queryKey: ["dashboard", "liveSessions", source],
+    queryFn: () => api.liveSessions(source),
+    enabled: visible && prefsReady,
+    refetchInterval: visible && prefsReady ? Math.min(refreshSec, 5) * 1000 : false,
+    refetchIntervalInBackground: false,
+  });
+
+  const liveSummary =
+    liveQuery.data ?? query.data?.pages[0]?.liveSummary ?? dashboardLiveSummary ?? null;
+
+  queryFetchingRef.current = query.isFetching;
+  const refetchRequests = query.refetch;
+
+  // 若轻量心跳检测到活跃线程集合变化（含 0→1 新任务启动或 1→0 结束），顺手触发列表静默刷新
+  const liveSigRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!liveSummary) return;
+    const sig = liveSummary.sessions
+      .map((s) => `${s.rootSessionId}:${s.mainRunning ? 1 : 0}:${s.activeSubagents}:${s.isGrace ? 1 : 0}`)
+      .join("|");
+    if (liveSigRef.current !== null && liveSigRef.current !== sig && !queryFetchingRef.current) {
+      void refetchRequests();
+    }
+    liveSigRef.current = sig;
+  }, [liveSummary, refetchRequests]);
+
+  const liveByRoot = useMemo(() => {
+    const map = new Map<string, LiveSessionStatus>();
+    for (const s of liveSummary?.sessions ?? []) {
+      map.set(s.rootSessionId, s);
+    }
+    return map;
+  }, [liveSummary]);
 
   const groups: RequestGroup[] = useMemo(() => {
     const pages = query.data?.pages ?? [];
@@ -416,12 +712,100 @@ export function RequestLog({ range, source }: { range: Range; source: SourceFilt
     return out;
   }, [query.data]);
 
+  // 检测刷新前后各会话/子行的 Token 增量 → 发射「+Δtoken 向左飞入」+ 触发密码锁滚轮延迟落位
+  useEffect(() => {
+    if (!query.data || groups.length === 0) return;
+    const nextTotals = new Map<string, number>();
+    const newlyIncreased: { key: string; delta: number; color: string }[] = [];
+
+    for (const g of groups) {
+      const gKey = `g:${g.sessionId}`;
+      const gTok = g.requests.reduce((sum, r) => sum + r.inputTokens + r.outputTokens, 0);
+      nextTotals.set(gKey, gTok);
+      const prevG = prevTotalsRef.current.get(gKey);
+      if (baselineReadyRef.current && prevG != null && gTok > prevG) {
+        newlyIncreased.push({ key: gKey, delta: gTok - prevG, color: sourceColorVar(g.source) });
+      }
+      if (expanded.has(g.sessionId)) {
+        for (const r of g.requests) {
+          const rKey = `r:${r.id}`;
+          const rTok = r.inputTokens + r.outputTokens;
+          nextTotals.set(rKey, rTok);
+          const prevR = prevTotalsRef.current.get(rKey);
+          if (baselineReadyRef.current && prevR != null && rTok > prevR) {
+            newlyIncreased.push({ key: rKey, delta: rTok - prevR, color: sourceColorVar(g.source) });
+          }
+        }
+      }
+    }
+
+    prevTotalsRef.current = nextTotals;
+    if (!baselineReadyRef.current) {
+      baselineReadyRef.current = true;
+      return;
+    }
+    if (newlyIncreased.length === 0) return;
+
+    const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    if (reduced) return;
+
+    const spawned: { key: string; item: FlyingDelta }[] = [];
+    for (const inc of newlyIncreased) {
+      const sr = speedCellsRef.current.get(inc.key)?.getBoundingClientRect();
+      const tr = tokenCellsRef.current.get(inc.key)?.getBoundingClientRect();
+      let dx = -70;
+      if (sr && tr) {
+        const calc = Math.round(tr.right - 14 - (sr.left + 12));
+        if (calc < -24) dx = calc;
+      }
+      const id = deltaSeqRef.current++;
+      spawned.push({ key: inc.key, item: { id, delta: inc.delta, color: inc.color, dx } });
+    }
+
+    setFlyingDeltas((prev) => {
+      const next = { ...prev };
+      for (const s of spawned) {
+        next[s.key] = [...(next[s.key] ?? []), s.item];
+      }
+      return next;
+    });
+
+    const cleanup = window.setTimeout(() => {
+      const ids = new Set(spawned.map((s) => s.item.id));
+      setFlyingDeltas((prev) => {
+        const next: Record<string, FlyingDelta[]> = {};
+        for (const [k, arr] of Object.entries(prev)) {
+          const kept = arr.filter((x) => !ids.has(x.id));
+          if (kept.length > 0) next[k] = kept;
+        }
+        return next;
+      });
+    }, 700);
+    return () => clearTimeout(cleanup);
+  }, [query.dataUpdatedAt, groups, expanded]);
+
+  const setSpeedCellRef = useCallback(
+    (key: string) => (el: HTMLTableCellElement | null) => {
+      if (el) speedCellsRef.current.set(key, el);
+      else speedCellsRef.current.delete(key);
+    },
+    [],
+  );
+
+  const setTokenCellRef = useCallback(
+    (key: string) => (el: HTMLTableCellElement | null) => {
+      if (el) tokenCellsRef.current.set(key, el);
+      else tokenCellsRef.current.delete(key);
+    },
+    [],
+  );
+
   const total = query.data?.pages[0]?.total ?? 0;
   const loading = query.isPending || query.isFetchingNextPage;
   const hasMore = Boolean(query.hasNextPage);
   const error = query.error ? String(query.error) : null;
 
-  // 监听容器宽度（纯数值计算，零 DOM cloneNode）
+  // 监听容器宽度
   useEffect(() => {
     const el = hostRef.current;
     if (!el) return;
@@ -459,19 +843,6 @@ export function RequestLog({ range, source }: { range: Range; source: SourceFilt
       return next;
     });
 
-  const withHours = useMemo(() => {
-    let max = 0;
-    for (const g of groups) {
-      let sum = 0;
-      for (const r of g.requests) {
-        sum += r.durationMs ?? 0;
-        max = Math.max(max, r.durationMs ?? 0);
-      }
-      max = Math.max(max, sum);
-    }
-    return max >= 3600_000;
-  }, [groups]);
-
   const maxTotal = useMemo(
     () =>
       Math.max(
@@ -481,13 +852,19 @@ export function RequestLog({ range, source }: { range: Range; source: SourceFilt
     [groups],
   );
 
-  const layout = useMemo(
-    () => computeRequestColumns(containerW, withHours),
-    [containerW, withHours],
-  );
-
-  // 单源筛选下每行来源完全相同，自动隐去圆点释放额外宽度给对话名称
+  const layout = useMemo(() => computeRequestColumns(containerW), [containerW]);
   const showSourceDot = source === "all";
+  const nowMs = liveSummary?.sampledAt ?? Date.now();
+  const activeThreads = liveSummary?.totalActiveThreads ?? 0;
+  const activeMain = liveSummary?.mainActiveCount ?? 0;
+  const activeSubs = liveSummary?.subagentActiveCount ?? 0;
+
+  const hasDrillChip = Boolean(
+    drillFilter?.model ||
+      drillFilter?.project ||
+      drillFilter?.sessionId ||
+      (drillFilter?.status && drillFilter.status !== "all" && drillFilter.status !== "running"),
+  );
 
   const emptyState = (text: string, icon = false) => (
     <tr>
@@ -500,11 +877,83 @@ export function RequestLog({ range, source }: { range: Range; source: SourceFilt
     </tr>
   );
 
+  const titleNode = (
+    <span className="inline-flex flex-wrap items-center gap-2">
+      <span>请求日志</span>
+      {total > 0 && (
+        <span className="font-normal text-muted-foreground">
+          {fmtNumber(total)} 个会话
+          {groups.length < total ? ` · 已加载 ${fmtNumber(groups.length)} 个` : ""}
+        </span>
+      )}
+      {activeThreads > 0 && (
+        <Hint
+          className="w-[230px]"
+          openDelay={180}
+          content={
+            <HintText title="运行中对话">
+              点击切换仅看运行中对话（含主对话与并发子智能体）。
+            </HintText>
+          }
+        >
+          <button
+            type="button"
+            onClick={() => setStatusTab((prev) => (prev === "running" ? "all" : "running"))}
+            className={cn(
+              "inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-colors",
+              statusTab === "running"
+                ? "bg-clay text-[var(--accent-contrast)]"
+                : "bg-clay/14 text-clay hover:bg-clay/20",
+            )}
+          >
+            <span
+              className="dot-live size-1.5 rounded-full"
+              style={{ background: "currentColor" }}
+              aria-hidden
+            />
+            <span className="tabular-nums">{activeThreads} 个运行中</span>
+            <span className="font-normal opacity-80 tabular-nums">
+              · {activeMain} 主 / {activeSubs} 子
+            </span>
+          </button>
+        </Hint>
+      )}
+    </span>
+  );
+
+  const headerActions = (
+    <div className="flex flex-wrap items-center gap-2">
+      {hasDrillChip && onClearDrillFilter && (
+        <span className="inline-flex h-7 items-center gap-1 rounded-full border border-clay/30 bg-clay/10 px-2.5 text-[11px] text-clay">
+          <span className="max-w-[160px] truncate">
+            {drillFilter?.label ??
+              drillFilter?.model ??
+              drillFilter?.project ??
+              drillFilter?.sessionId}
+          </span>
+          <button
+            type="button"
+            onClick={onClearDrillFilter}
+            className="inline-flex size-4 items-center justify-center rounded-full hover:bg-clay/20"
+            aria-label="清除下钻筛选"
+          >
+            <X size={10} />
+          </button>
+        </span>
+      )}
+      <SearchInput
+        value={searchInput}
+        onChange={setSearchInput}
+        placeholder="搜索对话 / 模型…"
+        className="w-[168px]"
+        clearLabel="清空搜索"
+      />
+      <Segmented value={statusTab} options={STATUS_TABS} onChange={setStatusTab} />
+    </div>
+  );
+
   return (
-    <Panel
-      title="请求日志"
-      sub={total > 0 ? `${fmtNumber(total)} 个会话 · 已加载 ${fmtNumber(groups.length)} 个` : undefined}
-    >
+    <Panel title={titleNode} actions={headerActions}>
       <div
         ref={hostRef}
         className={cn("-mx-1", layout.minWidth ? "overflow-x-auto" : "overflow-clip")}
@@ -528,7 +977,17 @@ export function RequestLog({ range, source }: { range: Range; source: SourceFilt
               <th className={cn(TH_BASE, "text-left")}>对话</th>
               <th className={cn(TH_BASE, "text-left")}>时间</th>
               <th className={cn(TH_BASE, "text-left")}>模型</th>
-              <th className={TH_NUM}>耗时</th>
+              <th className={TH_NUM}>
+                <Hint
+                  content={
+                    <HintText title="首字延迟 (TTFT)">
+                      会话行显示平均首字等待，子行显示该步首字等待；悬停任意「首字」或「速度」单元可看完整总耗时与解码瀑布。
+                    </HintText>
+                  }
+                >
+                  <span>首字</span>
+                </Hint>
+              </th>
               <th className={cn(TH_BASE, "text-center")}>
                 <Hint content={HIT_RATE_HINT}>
                   <span>命中率</span>
@@ -553,25 +1012,73 @@ export function RequestLog({ range, source }: { range: Range; source: SourceFilt
               const s = groupStats(g.requests);
               const first = g.requests[0];
               const srcColor = sourceColorVar(g.source);
+              const liveInfo = liveByRoot.get(g.sessionId) ?? null;
+              const hasRunningRow = g.requests.some((r) => r.status === "running");
+              const isLive = Boolean(liveInfo) || hasRunningRow;
+              const liveTps = liveInfo?.liveTps ?? 0;
+              const activeSubCount = liveInfo?.activeSubagents ?? 0;
+              const gKey = `g:${g.sessionId}`;
+              const gTokens = s.input + s.output;
+              const gDeltas = flyingDeltas[gKey];
+
               return (
                 <Fragment key={g.sessionId}>
                   <tr
                     className={cn(TR_ROW, "cursor-pointer", open && "bg-accent/30")}
                     onClick={() => toggleGroup(g.sessionId)}
                   >
-                    <td className={cn(TD_BASE, "max-w-0")}>
+                    <td
+                      className={cn(TD_BASE, "max-w-0")}
+                      style={isLive ? { boxShadow: `inset 2px 0 0 ${srcColor}` } : undefined}
+                    >
                       <div className="flex min-w-0 items-center gap-1.5">
                         <span className="inline-flex w-3 shrink-0 items-center text-muted-foreground">
                           {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
                         </span>
-                        {showSourceDot && <SourceDot source={g.source} active className="shrink-0" />}
-                        <span
-                          data-req-title
-                          className="min-w-0 flex-1 truncate text-[12.5px] font-semibold"
-                          title={g.title ? `${g.title}${g.project ? `\n项目：${g.project}` : ""}` : g.sessionId}
+                        {(showSourceDot || isLive) && (
+                          <SourceDot
+                            source={g.source}
+                            active
+                            breathing={isLive}
+                            breatheDurSec={liveDotDurationSec(liveTps)}
+                            className="shrink-0"
+                          />
+                        )}
+                        <ShimmerTitle
+                          active={isLive}
+                          liveTps={liveTps}
+                          className="text-[12.5px] font-semibold"
+                          title={
+                            g.title
+                              ? `${g.title}${g.project ? `\n项目：${g.project}` : ""}${
+                                  isLive
+                                    ? `\n实时吞吐：${liveTps > 5 ? `~${Math.round(liveTps)} tok/s` : "思考等待中"}`
+                                    : ""
+                                }`
+                              : g.sessionId
+                          }
                         >
                           {g.title ?? "(无标题会话)"}
-                        </span>
+                        </ShimmerTitle>
+                        {activeSubCount > 0 && (
+                          <Hint
+                            className="w-[236px]"
+                            openDelay={140}
+                            content={
+                              <HintText title="并发子智能体">
+                                {activeSubCount} 个子智能体正在并行生成，其实时吞吐已汇总到主对话扫光速度与 Tokens 增量。
+                              </HintText>
+                            }
+                          >
+                            <span
+                              onClick={(e) => e.stopPropagation()}
+                              className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-clay/14 px-1.5 py-px font-mono text-[10px] font-medium text-clay tabular-nums"
+                            >
+                              <GitBranch size={10} />
+                              <span>{activeSubCount}</span>
+                            </span>
+                          </Hint>
+                        )}
                         <span className="shrink-0 rounded-full bg-accent px-1.5 py-px text-[10px] text-muted-foreground tabular-nums">
                           {fmtNumber(s.calls)}
                         </span>
@@ -587,7 +1094,7 @@ export function RequestLog({ range, source }: { range: Range; source: SourceFilt
                       {first ? (
                         <TimeCell startedAt={first.startedAt} compact={layout.compactTime} />
                       ) : (
-                        <span className="text-muted-foreground/50">—</span>
+                        <EmptyDash />
                       )}
                     </td>
                     <td className={cn(TD_BASE, "max-w-0")}>
@@ -605,7 +1112,7 @@ export function RequestLog({ range, source }: { range: Range; source: SourceFilt
                               </HintText>
                             }
                           >
-                            <span className="min-w-0 truncate rounded bg-accent/70 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                            <span className="inline-block max-w-full truncate rounded bg-accent/70 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
                               {shortModelId(s.modelUsage.primary.modelId)}
                             </span>
                           </Hint>
@@ -628,37 +1135,43 @@ export function RequestLog({ range, source }: { range: Range; source: SourceFilt
                         )}
                       </div>
                     </td>
+                    {/* 首字列：仅显示 8.4s 紧凑数字，悬停可看完整耗时+首字构成 */}
                     <td className={TD_NUM}>
                       <Hint
                         content={
-                          <DurationBreakdownCard
+                          <SpeedDurationCard
                             data={{
                               kind: "session",
                               totalMs: s.totalDuration,
                               ttftSumMs: s.ttftSum,
                               ttftCount: s.ttftCount,
                               requests: s.calls,
+                              speed: s.speed,
+                              decode: s.decode,
+                              liveInfo,
                             }}
                           />
                         }
-                        className="w-[200px]"
+                        className="w-[224px]"
                         align="end"
                         openDelay={180}
                       >
-                        <div className="flex w-full flex-col items-end leading-tight">
-                          <span className="text-[11.5px] text-muted-foreground">
-                            <Duration ms={s.totalDuration} withHours={withHours} />
-                          </span>
-                          <span className="text-[10px] text-muted-foreground">首 {fmtSeconds(s.ttft)}</span>
-                        </div>
+                        <span className="block w-full text-right text-[11.5px] text-muted-foreground tabular-nums">
+                          {fmtSeconds(s.ttft)}
+                        </span>
                       </Hint>
                     </td>
                     <td className={cn(TD_BASE, "text-center")}>
                       <HitRatePill read={s.cacheRead} input={s.input} write={s.cacheCreate} />
                     </td>
-                    <td className={TD_NUM}>
+                    <td ref={setTokenCellRef(gKey)} className={TD_NUM}>
                       <div className="flex w-full flex-col items-end gap-1">
-                        <span>{fmtTokens(s.input + s.output)}</span>
+                        <OdometerTokens
+                          key={`${gKey}:${scopeKey}`}
+                          value={gTokens}
+                          accentColor={srcColor}
+                          rollDelayMs={380}
+                        />
                         <StackBar
                           segments={[
                             { value: s.cacheRead, color: srcColor },
@@ -670,11 +1183,53 @@ export function RequestLog({ range, source }: { range: Range; source: SourceFilt
                         />
                       </div>
                     </td>
-                    <td className={TD_NUM}>
-                      <div className="flex flex-col items-end leading-tight">
-                        <span>{fmtSpeed(s.speed)}</span>
-                        <span className="text-[10px] text-muted-foreground">解 {fmtSpeed(s.decode)}</span>
-                      </div>
+                    <td
+                      ref={setSpeedCellRef(gKey)}
+                      className={cn(TD_NUM, "relative overflow-visible")}
+                    >
+                      <Hint
+                        content={
+                          <SpeedDurationCard
+                            data={{
+                              kind: "session",
+                              totalMs: s.totalDuration,
+                              ttftSumMs: s.ttftSum,
+                              ttftCount: s.ttftCount,
+                              requests: s.calls,
+                              speed: s.speed,
+                              decode: s.decode,
+                              liveInfo,
+                            }}
+                          />
+                        }
+                        className="w-[224px]"
+                        align="end"
+                        openDelay={160}
+                      >
+                        <div className="flex flex-col items-end leading-tight">
+                          <span>{fmtSpeed(s.speed)}</span>
+                          <span className="text-[10px] text-muted-foreground">
+                            解 {fmtSpeed(s.decode)}
+                          </span>
+                        </div>
+                      </Hint>
+                      {gDeltas?.map((fd) => (
+                        <span
+                          key={fd.id}
+                          className="delta-fly rounded-full border border-border bg-popover px-1.5 py-px font-mono text-[10.5px] font-semibold shadow-md"
+                          style={
+                            {
+                              right: "8px",
+                              top: "50%",
+                              marginTop: "-10px",
+                              color: fd.color,
+                              "--fly-dx": `${fd.dx}px`,
+                            } as CSSProperties
+                          }
+                        >
+                          {fmtDeltaTokens(fd.delta)}
+                        </span>
+                      ))}
                     </td>
                     <td className={TD_NUM}>
                       <SplitCost usd={s.costUsd} cny={s.costCny} />
@@ -684,15 +1239,66 @@ export function RequestLog({ range, source }: { range: Range; source: SourceFilt
                   {open &&
                     g.requests.map((r, i) => {
                       const child = isSubagentRow(r);
+                      const rowRunning = r.status === "running";
                       const tokenTotal = r.inputTokens + r.outputTokens;
                       const agentName = shortAgentName(r.agent);
+                      const childLiveTps = rowRunning
+                        ? child && r.sessionId
+                          ? (liveInfo?.subagentTps[r.sessionId] ?? 0)
+                          : liveInfo && !liveInfo.isGrace
+                            ? Math.max(
+                                0,
+                                liveInfo.liveTps -
+                                  Object.values(liveInfo.subagentTps).reduce((a, b) => a + b, 0),
+                              )
+                            : 0
+                        : 0;
+                      const action = buildChildAction(r, child, rowRunning);
+                      const modelMeta = buildChildModelMeta(r, rowRunning, nowMs);
+                      const rKey = `r:${r.id}`;
+                      const rDeltas = flyingDeltas[rKey];
+                      const elapsedRunningMs = rowRunning ? Math.max(0, nowMs - r.startedAt) : null;
+
                       return (
                         <tr key={r.id} className={cn(TR_CHILD, child && "bg-accent/15")}>
                           <td className={cn(TD_BASE, "max-w-0")}>
-                            <div className={cn("flex min-w-0 items-center gap-1.5", child ? "pl-5" : "pl-3")}>
-                              {child && <span className="h-3.5 w-px shrink-0 bg-clay/45" aria-hidden />}
-                              <StatusDot kind={statusKind(r.status)} title={statusLabel(r.status)} />
-                              <span className="shrink-0 font-mono text-[10px] text-muted-foreground/80 tabular-nums">
+                            <div
+                              className={cn(
+                                "flex min-w-0 items-center gap-1.5",
+                                child ? "pl-5" : "pl-3",
+                              )}
+                            >
+                              {child && (
+                                <span
+                                  className="h-3.5 w-[1.5px] shrink-0 rounded-full"
+                                  style={{ background: srcColor, opacity: 0.55 }}
+                                  aria-hidden
+                                />
+                              )}
+                              {rowRunning ? (
+                                <span
+                                  className="dot-live size-1.5 shrink-0 rounded-full"
+                                  style={
+                                    {
+                                      background: srcColor,
+                                      "--dot-dur": `${liveDotDurationSec(childLiveTps)}s`,
+                                    } as CSSProperties
+                                  }
+                                  title="进行中"
+                                />
+                              ) : (
+                                <StatusDot kind={statusKind(r.status)} title={statusLabel(r.status)} />
+                              )}
+                              <span
+                                className={cn(
+                                  "shrink-0 font-mono text-[10px] tabular-nums",
+                                  r.status === "error"
+                                    ? "text-danger"
+                                    : rowRunning
+                                      ? "text-foreground/85"
+                                      : "text-muted-foreground/80",
+                                )}
+                              >
                                 #{String(i + 1).padStart(2, "0")}
                               </span>
                               {(r.callCount ?? 1) > 1 && (
@@ -703,73 +1309,244 @@ export function RequestLog({ range, source }: { range: Range; source: SourceFilt
                                   ×{fmtNumber(r.callCount ?? 1)}
                                 </span>
                               )}
-                              {agentName && (
-                                <span
-                                  className="min-w-0 truncate rounded bg-accent/60 px-1.5 py-px font-mono text-[10px] text-muted-foreground"
-                                  title={r.agent ?? undefined}
-                                >
-                                  {agentName}
-                                </span>
+                              {child && agentName && (
+                                <>
+                                  <span
+                                    className="shrink-0 max-w-[140px] truncate font-mono text-[10.5px] text-foreground/80"
+                                    title={r.agent ?? undefined}
+                                  >
+                                    {agentName}
+                                  </span>
+                                  <span className="shrink-0 text-muted-foreground/45">·</span>
+                                </>
                               )}
-                              {child && (
-                                <span className="shrink-0 text-[10px] text-muted-foreground/75">子智能体</span>
+                              {action.warnPart && (
+                                <>
+                                  <span className="shrink-0 text-[11px] text-warn">
+                                    {action.warnPart}
+                                  </span>
+                                  <span className="shrink-0 text-muted-foreground/45">·</span>
+                                </>
+                              )}
+                              {rowRunning ? (
+                                <ShimmerTitle
+                                  active
+                                  liveTps={childLiveTps}
+                                  className="text-[11.5px] font-medium"
+                                  title={action.primary}
+                                >
+                                  {action.primary}
+                                </ShimmerTitle>
+                              ) : action.toolHint && action.toolHint.length > 0 ? (
+                                <Hint
+                                  className="w-[240px]"
+                                  openDelay={220}
+                                  content={
+                                    <div>
+                                      <div className="text-[10px] font-medium text-muted-foreground">
+                                        本步工具调用
+                                      </div>
+                                      <div className="mt-1.5 space-y-1 text-[11px]">
+                                        {action.toolHint.map((t) => (
+                                          <div
+                                            key={t.name}
+                                            className="flex items-baseline justify-between gap-3"
+                                          >
+                                            <span
+                                              className={cn(
+                                                "min-w-0 truncate font-mono",
+                                                t.errors > 0
+                                                  ? "text-danger"
+                                                  : t.cancelled > 0
+                                                    ? "text-warn"
+                                                    : "text-foreground/90",
+                                              )}
+                                            >
+                                              {t.name}
+                                              {t.count > 1 ? ` ×${t.count}` : ""}
+                                            </span>
+                                            <span className="shrink-0 font-mono text-[10px] text-muted-foreground tabular-nums">
+                                              {t.maxMs != null ? fmtDuration(t.maxMs) : "—"}
+                                            </span>
+                                          </div>
+                                        ))}
+                                      </div>
+                                    </div>
+                                  }
+                                >
+                                  <span
+                                    className={cn(
+                                      "min-w-0 flex-1 truncate text-[11px] text-foreground/75",
+                                      action.isMono && "font-mono",
+                                    )}
+                                  >
+                                    {action.primary}
+                                  </span>
+                                </Hint>
+                              ) : (
+                                <span
+                                  className={cn(
+                                    "min-w-0 flex-1 truncate text-[11.5px]",
+                                    r.status === "error"
+                                      ? "text-danger"
+                                      : r.status === "cancelled"
+                                        ? "text-warn"
+                                        : "text-muted-foreground",
+                                  )}
+                                  title={r.errorMessage ?? action.primary}
+                                >
+                                  {action.primary}
+                                </span>
                               )}
                             </div>
                           </td>
                           <td className={TD_BASE}>
                             <TimeCell startedAt={r.startedAt} compact={layout.compactTime} />
                           </td>
+                          {/* 模型列：紧凑短名胶囊 + 右侧轻量元标签（思64% / 重试 / 进行中耗时） */}
                           <td className={cn(TD_BASE, "max-w-0")}>
-                            <span
-                              className="block truncate rounded bg-accent/70 px-1.5 py-0.5 font-mono text-[10px] text-foreground/90"
-                              title={r.modelId}
-                            >
-                              {shortModelId(r.modelId)}
-                            </span>
+                            <div className="flex min-w-0 items-center gap-1.5">
+                              <span
+                                className="inline-block max-w-full truncate rounded bg-accent/70 px-1.5 py-0.5 font-mono text-[10px] text-foreground/90"
+                                title={r.modelId}
+                              >
+                                {shortModelId(r.modelId)}
+                              </span>
+                              {modelMeta && (
+                                <span
+                                  title={modelMeta.title}
+                                  className={cn(
+                                    "shrink-0 font-mono text-[10px] tabular-nums",
+                                    modelMeta.tone === "danger"
+                                      ? "text-danger"
+                                      : modelMeta.tone === "warn"
+                                        ? "text-warn"
+                                        : modelMeta.tone === "live"
+                                          ? "text-clay"
+                                          : "text-muted-foreground",
+                                  )}
+                                >
+                                  {modelMeta.text}
+                                </span>
+                              )}
+                            </div>
                           </td>
+                          {/* 首字列：仅显示 5.1s 数字 */}
                           <td className={TD_NUM}>
                             <Hint
                               content={
-                                <DurationBreakdownCard
+                                <SpeedDurationCard
                                   data={{
                                     kind: "request",
                                     durationMs: r.durationMs,
                                     ttftMs: r.timeToFirstTokenMs,
                                     maxMs: s.maxDuration,
                                     status: r.status,
+                                    speed: r.tokensPerSec,
+                                    decode: r.decodeTokensPerSec,
+                                    liveTps: rowRunning ? childLiveTps : null,
+                                    elapsedMs: elapsedRunningMs,
                                   }}
                                 />
                               }
-                              className="w-[200px]"
+                              className="w-[224px]"
                               align="end"
                               openDelay={180}
                             >
-                              <div className="flex w-full flex-col items-end leading-tight">
-                                <span className="text-[11.5px]">
-                                  <Duration ms={r.durationMs} withHours={withHours} />
-                                </span>
-                                <span className="text-[10px] text-muted-foreground">
-                                  首 {fmtSeconds(r.timeToFirstTokenMs)}
-                                </span>
-                              </div>
+                              <span className="block w-full text-right text-[11.5px] text-muted-foreground tabular-nums">
+                                {fmtSeconds(r.timeToFirstTokenMs)}
+                              </span>
                             </Hint>
                           </td>
                           <td className={cn(TD_BASE, "text-center")}>
-                            <HitRatePill
-                              read={r.cacheReadTokens}
-                              input={r.inputTokens}
-                              write={r.cacheCreateTokens}
-                            />
+                            {rowRunning && r.inputTokens === 0 ? (
+                              <EmptyDash className="text-[11px]" />
+                            ) : (
+                              <HitRatePill
+                                read={r.cacheReadTokens}
+                                input={r.inputTokens}
+                                write={r.cacheCreateTokens}
+                              />
+                            )}
                           </td>
-                          <td className={TD_NUM}>{fmtTokens(tokenTotal)}</td>
-                          <td className={TD_NUM}>
-                            <div className="flex flex-col items-end leading-tight">
-                              <span>{fmtSpeed(r.tokensPerSec)}</span>
-                              <span className="text-[10px] text-muted-foreground">解 {fmtSpeed(r.decodeTokensPerSec)}</span>
-                            </div>
+                          <td ref={setTokenCellRef(rKey)} className={TD_NUM}>
+                            {rowRunning && tokenTotal === 0 ? (
+                              <EmptyDash />
+                            ) : (
+                              <OdometerTokens
+                                key={`${rKey}:${scopeKey}`}
+                                value={tokenTotal}
+                                accentColor={srcColor}
+                                rollDelayMs={380}
+                              />
+                            )}
+                          </td>
+                          <td
+                            ref={setSpeedCellRef(rKey)}
+                            className={cn(TD_NUM, "relative overflow-visible")}
+                          >
+                            <Hint
+                              content={
+                                <SpeedDurationCard
+                                  data={{
+                                    kind: "request",
+                                    durationMs: r.durationMs,
+                                    ttftMs: r.timeToFirstTokenMs,
+                                    maxMs: s.maxDuration,
+                                    status: r.status,
+                                    speed: r.tokensPerSec,
+                                    decode: r.decodeTokensPerSec,
+                                    liveTps: rowRunning ? childLiveTps : null,
+                                    elapsedMs: elapsedRunningMs,
+                                  }}
+                                />
+                              }
+                              className="w-[224px]"
+                              align="end"
+                              openDelay={160}
+                            >
+                              {rowRunning ? (
+                                <div className="flex flex-col items-end leading-tight">
+                                  <span className="text-[11px] text-foreground/80">
+                                    {elapsedRunningMs != null
+                                      ? fmtElapsedCompact(elapsedRunningMs)
+                                      : "进行中"}
+                                  </span>
+                                  <span className="text-[9.5px] text-muted-foreground">在途</span>
+                                </div>
+                              ) : (
+                                <div className="flex flex-col items-end leading-tight">
+                                  <span>{fmtSpeed(r.tokensPerSec)}</span>
+                                  <span className="text-[10px] text-muted-foreground">
+                                    解 {fmtSpeed(r.decodeTokensPerSec)}
+                                  </span>
+                                </div>
+                              )}
+                            </Hint>
+                            {rDeltas?.map((fd) => (
+                              <span
+                                key={fd.id}
+                                className="delta-fly rounded-full border border-border bg-popover px-1.5 py-px font-mono text-[10px] font-semibold shadow-md"
+                                style={
+                                  {
+                                    right: "8px",
+                                    top: "50%",
+                                    marginTop: "-9px",
+                                    color: fd.color,
+                                    "--fly-dx": `${fd.dx}px`,
+                                  } as CSSProperties
+                                }
+                              >
+                                {fmtDeltaTokens(fd.delta)}
+                              </span>
+                            ))}
                           </td>
                           <td className={TD_NUM}>
-                            <SplitCost singleCost={r.cost} singleCurrency={r.currency} />
+                            {rowRunning ? (
+                              <EmptyDash />
+                            ) : (
+                              <SplitCost singleCost={r.cost} singleCurrency={r.currency} />
+                            )}
                           </td>
                         </tr>
                       );
@@ -786,7 +1563,17 @@ export function RequestLog({ range, source }: { range: Range; source: SourceFilt
                   </td>
                 </tr>
               ))}
-            {!query.isPending && groups.length === 0 && !error && emptyState("该时间范围内没有数据", true)}
+            {!query.isPending &&
+              groups.length === 0 &&
+              !error &&
+              emptyState(
+                statusTab === "running"
+                  ? "当前没有正在运行的对话"
+                  : searchInput || hasDrillChip
+                    ? "没有匹配当前筛选条件的会话"
+                    : "该时间范围内没有数据",
+                true,
+              )}
             {error && emptyState(`加载失败：${error}`)}
           </tbody>
         </table>

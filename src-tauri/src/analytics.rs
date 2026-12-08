@@ -184,7 +184,9 @@ struct CompactToolRow {
 struct InFlightRow {
     started_at: i64,
     raw_session_idx: u32,
+    root_session_idx: u32,
     model_idx: u16,
+    is_subagent: bool,
 }
 
 #[derive(Clone)]
@@ -203,6 +205,10 @@ struct PartitionData {
     projects: Vec<String>,
     tool_names: Vec<String>,
     errors: Vec<ErrorInfo>,
+    /// raw_session_idx -> 带前缀会话 id（如 "ag:xxx"），供实时运行态按子/主会话匹配
+    raw_session_ids: Vec<String>,
+    /// root_session_idx -> 带前缀根会话 id，供实时运行态汇总子智能体吞吐到主对话
+    root_session_ids: Vec<String>,
     rows: Vec<CompactModelRow>,
     /// 尚未落库的进行中请求（独立存放，绝不污染 summary / trend / cost / errors / latency / activity）
     in_flight: Vec<InFlightRow>,
@@ -220,6 +226,8 @@ impl PartitionData {
             projects: Vec::new(),
             tool_names: Vec::new(),
             errors: Vec::new(),
+            raw_session_ids: Vec::new(),
+            root_session_ids: Vec::new(),
             rows: Vec::new(),
             in_flight: Vec::new(),
             tools: Vec::new(),
@@ -676,6 +684,7 @@ impl AnalyticsEngine {
                 let mut payload = cached.payload.clone();
                 payload.token_rate = rate_window_sec
                     .map(|w| self.compute_token_rate(filter, w.clamp(1, 86_400), rate_now));
+                payload.live_summary = Some(self.query_live_sessions(filter, rate_now));
                 payload.sources = sources;
                 payload.capabilities = capabilities;
                 return payload;
@@ -780,6 +789,14 @@ impl AnalyticsEngine {
         let mut pm_err_map: HashMap<(usize, String, String), i64> = HashMap::new();
 
         // errors
+        #[derive(Default)]
+        struct ErrGroupAcc {
+            count: i64,
+            sample_message: Option<String>,
+            sources: BTreeSet<String>,
+            models: BTreeSet<String>,
+            last_seen_at: Option<i64>,
+        }
         let mut err_total = 0i64;
         let mut err_completed = 0i64;
         let mut err_error = 0i64;
@@ -787,7 +804,7 @@ impl AnalyticsEngine {
         let mut err_cancelled_by_user = 0i64;
         let mut err_retried = 0i64;
         let mut err_ctx_exceeded = 0i64;
-        let mut err_groups: HashMap<(Option<String>, Option<String>), (i64, Option<String>)> =
+        let mut err_groups: HashMap<(Option<String>, Option<String>), ErrGroupAcc> =
             HashMap::new();
 
         // latency: (src_idx, model_id) -> LatAcc
@@ -936,16 +953,22 @@ impl AnalyticsEngine {
                     let info = &part.errors[r.error_idx as usize];
                     let g = err_groups
                         .entry((info.error_type.clone(), info.error_code.clone()))
-                        .or_insert((0, None));
-                    g.0 += calls;
+                        .or_default();
+                    g.count += calls;
+                    g.sources.insert(src_id.as_str().to_string());
+                    g.models.insert(part.models[r.model_idx as usize].clone());
+                    g.last_seen_at = Some(match g.last_seen_at {
+                        Some(cur) => cur.max(r.started_at),
+                        None => r.started_at,
+                    });
                     if let Some(msg) = &info.error_message {
-                        match &mut g.1 {
+                        match &mut g.sample_message {
                             Some(cur) => {
                                 if msg > cur {
                                     *cur = msg.clone();
                                 }
                             }
-                            None => g.1 = Some(msg.clone()),
+                            None => g.sample_message = Some(msg.clone()),
                         }
                     }
                 }
@@ -1788,11 +1811,14 @@ impl AnalyticsEngine {
         // errors
         let mut error_group_vec: Vec<ErrorGroup> = err_groups
             .into_iter()
-            .map(|((et, ec), (count, sample_message))| ErrorGroup {
+            .map(|((et, ec), acc)| ErrorGroup {
                 error_type: et.unwrap_or_default(),
                 error_code: ec.unwrap_or_default(),
-                count,
-                sample_message,
+                count: acc.count,
+                sample_message: acc.sample_message,
+                sources: acc.sources.into_iter().collect(),
+                models: acc.models.into_iter().collect(),
+                last_seen_at: acc.last_seen_at,
             })
             .collect();
         error_group_vec.sort_by(|a, b| {
@@ -1889,9 +1915,11 @@ impl AnalyticsEngine {
                 .then_with(|| a.source.cmp(&b.source))
         });
 
-        // token_rate
+        // token_rate + previous_summary + live_summary
         let token_rate = rate_window_sec
             .map(|w| self.compute_token_rate(filter, w.clamp(1, 86_400), rate_now));
+        let previous_summary = self.compute_previous_summary(range, filter, cfg, rate_now);
+        let live_summary = Some(self.query_live_sessions(filter, rate_now));
 
         DashboardPayload {
             summary,
@@ -1911,7 +1939,533 @@ impl AnalyticsEngine {
             source_totals,
             capabilities,
             token_rate,
+            previous_summary,
+            live_summary,
         }
+    }
+
+    /// 计算上一等长周期的 Summary（供总览 KPI 卡展示真实环比，取代截半补零导致的假红跌）。
+    /// - 范围无起点（如「全部」）返回 None；
+    /// - 「今天」（to=None 且跨度 < 24h）严格对齐昨日同时段 `[from - 24h, now - 24h]`；
+    /// - 其余有限区间取 `[from - span, from - 1]`。
+    fn compute_previous_summary(
+        &mut self,
+        range: &Range,
+        filter: SourceFilter,
+        cfg: &PricingConfig,
+        now: i64,
+    ) -> Option<Summary> {
+        let from = range.from?;
+        let to = range.to.unwrap_or(now);
+        if to <= from {
+            return None;
+        }
+        let span = to - from;
+        let prev_range = if range.to.is_none() && span < 86_400_000 {
+            Range {
+                from: Some(from - 86_400_000),
+                to: Some(now - 86_400_000),
+            }
+        } else {
+            Range {
+                from: Some(from - span),
+                to: Some(from - 1),
+            }
+        };
+
+        let rate = cfg.usd_cny_rate;
+        let mut sum_requests = 0i64;
+        let mut sum_sessions: HashSet<u64> = HashSet::new();
+        let mut sum_input = 0i64;
+        let mut sum_output = 0i64;
+        let mut sum_reasoning = 0i64;
+        let mut sum_cache_read = 0i64;
+        let mut sum_cache_create = 0i64;
+        let mut sum_speed_dur = 0i64;
+        let mut sum_speed_out = 0i64;
+        let mut sum_decode_dur = 0i64;
+        let mut sum_decode_out = 0i64;
+        let mut sum_cost = 0.0f64;
+        let mut sum_cost_cny_usd = 0.0f64;
+        let mut sum_savings = 0.0f64;
+        let mut sum_savings_usd = 0.0f64;
+        let mut sum_savings_cny_usd = 0.0f64;
+        let mut unpriced_models: BTreeSet<String> = BTreeSet::new();
+
+        for part_idx in 0..PART_COUNT {
+            let part = &self.partitions[part_idx];
+            if !filter.includes(part.part_id.source()) {
+                continue;
+            }
+            let rows = part.model_slice(&prev_range);
+            if rows.is_empty() {
+                continue;
+            }
+            let src_key_hi = (part.part_id.source_idx() as u64) << 32;
+            let compiled: Vec<CompiledPrice> = part
+                .models
+                .iter()
+                .map(|m| CompiledPrice::compile(cfg, m))
+                .collect();
+            for r in rows {
+                if r.status != STATUS_COMPLETED {
+                    continue;
+                }
+                let rt = self.time_cache.resolve(r.started_at);
+                let calls = r.call_count as i64;
+                let rc = compiled[r.model_idx as usize].eval(
+                    rt.minute_of_day,
+                    r.input_tokens,
+                    r.output_tokens,
+                    r.cache_read,
+                    r.cache_write,
+                    calls,
+                );
+                if !rc.priced {
+                    unpriced_models.insert(part.models[r.model_idx as usize].clone());
+                }
+                sum_cost += rc.cost;
+                sum_savings += rc.saving;
+                if rc.priced {
+                    if rc.is_cny {
+                        sum_cost_cny_usd += rc.cost;
+                        sum_savings_cny_usd += rc.saving;
+                    } else {
+                        sum_savings_usd += rc.saving;
+                    }
+                }
+                if !r.has_session() {
+                    continue;
+                }
+                sum_requests += calls;
+                sum_sessions.insert(src_key_hi | (r.root_session_idx as u64));
+                sum_input += r.input_tokens;
+                sum_output += r.output_tokens;
+                sum_reasoning += r.reasoning_tokens;
+                sum_cache_read += r.cache_read;
+                sum_cache_create += r.cache_write;
+                if let Some(d) = r.duration() {
+                    if d > 0 {
+                        sum_speed_dur += d;
+                        sum_speed_out += r.output_tokens;
+                    }
+                    if let Some(t) = r.ttft() {
+                        if d > t && d - t >= r.output_tokens {
+                            sum_decode_dur += d - t;
+                            sum_decode_out += r.output_tokens;
+                        }
+                    }
+                }
+            }
+        }
+
+        Some(Summary {
+            requests: sum_requests,
+            sessions: sum_sessions.len() as i64,
+            input_tokens: sum_input,
+            output_tokens: sum_output,
+            reasoning_tokens: sum_reasoning,
+            cache_read_tokens: sum_cache_read,
+            cache_create_tokens: sum_cache_create,
+            tokens_per_sec: weighted_tokens_per_sec(sum_speed_out, Some(sum_speed_dur)),
+            decode_tokens_per_sec: weighted_tokens_per_sec(sum_decode_out, Some(sum_decode_dur)),
+            cost: sum_cost,
+            cost_usd: sum_cost - sum_cost_cny_usd,
+            cost_cny: sum_cost_cny_usd * rate,
+            cache_savings: sum_savings,
+            cache_savings_usd: sum_savings_usd,
+            cache_savings_cny: sum_savings_cny_usd * rate,
+            unpriced_models: unpriced_models.into_iter().collect(),
+        })
+    }
+
+    /// 全局实时运行态快照（纯内存，< 0.5 ms）：
+    /// - 严格在途请求（status='running' + Claude 未匹配 api_request，10 分钟防僵死 + 同会话后行覆盖守卫）；
+    /// - 多路并发子智能体实时吞吐汇总进主对话 `live_tps`，并单独保留 `subagent_tps` 供展开子行各自扫光；
+    /// - L2 15 秒工具间隙宽限期：非严格 running 但 15s 内刚完成调用的根会话保持温和思考扫光，消除闪烁。
+    pub fn query_live_sessions(&self, filter: SourceFilter, now: i64) -> LiveSessionsSummary {
+        const MAX_INFLIGHT_MS: i64 = 10 * 60 * 1000;
+        const GRACE_MS: i64 = 15 * 1000;
+
+        let mut live_in_flight: Vec<(usize, InFlightRow)> = Vec::new();
+        for (pidx, part) in self.partitions.iter().enumerate() {
+            if !filter.includes(part.part_id.source()) || part.in_flight.is_empty() {
+                continue;
+            }
+            let hi_now = part.rows.partition_point(|r| r.started_at < now);
+            for &inf in &part.in_flight {
+                if inf.started_at <= 0
+                    || inf.started_at >= now
+                    || now - inf.started_at > MAX_INFLIGHT_MS
+                {
+                    continue;
+                }
+                let lo_after =
+                    part.rows[..hi_now].partition_point(|r| r.started_at <= inf.started_at);
+                let superseded = part.rows[lo_after..hi_now]
+                    .iter()
+                    .any(|r| r.raw_session_idx == inf.raw_session_idx);
+                if superseded {
+                    continue;
+                }
+                live_in_flight.push((pidx, inf));
+            }
+        }
+
+        let mut rate_tables: HashMap<usize, (HashMap<u16, (f64, i64)>, (f64, i64))> =
+            HashMap::new();
+        for &(pidx, _) in &live_in_flight {
+            rate_tables
+                .entry(pidx)
+                .or_insert_with(|| build_causal_model_rates(&self.partitions[pidx], now));
+        }
+
+        struct LiveAcc {
+            source: String,
+            main_running: bool,
+            active_subagents: i64,
+            active_subagent_ids: BTreeSet<String>,
+            live_tps: f64,
+            subagent_tps: BTreeMap<String, f64>,
+            oldest_ms: i64,
+            is_grace: bool,
+        }
+        let mut by_root: HashMap<String, LiveAcc> = HashMap::new();
+
+        for (pidx, inf) in live_in_flight {
+            let part = &self.partitions[pidx];
+            let Some(root_sid) = part.root_session_ids.get(inf.root_session_idx as usize) else {
+                continue;
+            };
+            let raw_sid = part
+                .raw_session_ids
+                .get(inf.raw_session_idx as usize)
+                .cloned()
+                .unwrap_or_else(|| root_sid.clone());
+            let elapsed = (now - inf.started_at).max(0);
+            let (per_model, fallback_rate) = &rate_tables[&pidx];
+            let (rate_tps, med_ttft_ms) = per_model
+                .get(&inf.model_idx)
+                .copied()
+                .unwrap_or(*fallback_rate);
+            // 超过模型近期首字中位数才记入实时生成吞吐，此前按思考等待 0.0 tok/s 处理
+            let thread_tps = if elapsed >= med_ttft_ms && rate_tps > 0.0 {
+                rate_tps
+            } else {
+                0.0
+            };
+
+            let acc = by_root.entry(root_sid.clone()).or_insert_with(|| LiveAcc {
+                source: part.part_id.source().as_str().to_string(),
+                main_running: false,
+                active_subagents: 0,
+                active_subagent_ids: BTreeSet::new(),
+                live_tps: 0.0,
+                subagent_tps: BTreeMap::new(),
+                oldest_ms: 0,
+                is_grace: false,
+            });
+            acc.oldest_ms = acc.oldest_ms.max(elapsed);
+            acc.live_tps += thread_tps;
+            if inf.is_subagent {
+                acc.active_subagents += 1;
+                acc.active_subagent_ids.insert(raw_sid.clone());
+                *acc.subagent_tps.entry(raw_sid).or_insert(0.0) += thread_tps;
+            } else {
+                acc.main_running = true;
+            }
+        }
+
+        // L2 工具执行间隙 15s 宽限期：最近 15s 刚落库完成的根会话保持静默呼吸与慢扫光
+        let grace_floor = now - GRACE_MS;
+        let scan_floor = now - MAX_INFLIGHT_MS;
+        for part in &self.partitions {
+            if !filter.includes(part.part_id.source()) || part.rows.is_empty() {
+                continue;
+            }
+            let lo = part.rows.partition_point(|r| r.started_at < scan_floor);
+            let hi = part.rows.partition_point(|r| r.started_at <= now);
+            for r in &part.rows[lo..hi] {
+                if r.status != STATUS_COMPLETED || r.call_count != 1 || !r.has_session() {
+                    continue;
+                }
+                let end = r.started_at + r.duration().unwrap_or(0);
+                if end < grace_floor || end > now {
+                    continue;
+                }
+                let Some(root_sid) = part.root_session_ids.get(r.root_session_idx as usize) else {
+                    continue;
+                };
+                if by_root.contains_key(root_sid) {
+                    continue;
+                }
+                by_root.insert(
+                    root_sid.clone(),
+                    LiveAcc {
+                        source: part.part_id.source().as_str().to_string(),
+                        main_running: true,
+                        active_subagents: 0,
+                        active_subagent_ids: BTreeSet::new(),
+                        live_tps: 0.0,
+                        subagent_tps: BTreeMap::new(),
+                        oldest_ms: (now - end).max(0),
+                        is_grace: true,
+                    },
+                );
+            }
+        }
+
+        let mut sessions: Vec<LiveSessionStatus> = by_root
+            .into_iter()
+            .map(|(root_session_id, a)| LiveSessionStatus {
+                root_session_id,
+                source: a.source,
+                main_running: a.main_running,
+                active_subagents: a.active_subagents,
+                active_subagent_ids: a.active_subagent_ids.into_iter().collect(),
+                live_tps: a.live_tps,
+                subagent_tps: a.subagent_tps,
+                oldest_ms: a.oldest_ms,
+                is_grace: a.is_grace,
+            })
+            .collect();
+        sessions.sort_by(|a, b| {
+            a.is_grace
+                .cmp(&b.is_grace)
+                .then_with(|| {
+                    b.live_tps
+                        .partial_cmp(&a.live_tps)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| b.oldest_ms.cmp(&a.oldest_ms))
+        });
+
+        let main_active_count = sessions.iter().filter(|s| s.main_running).count() as i64;
+        let subagent_active_count: i64 = sessions.iter().map(|s| s.active_subagents).sum();
+        let active_conversations = sessions.len() as i64;
+
+        LiveSessionsSummary {
+            sampled_at: now,
+            total_active_threads: main_active_count + subagent_active_count,
+            active_conversations,
+            main_active_count,
+            subagent_active_count,
+            sessions,
+        }
+    }
+
+    /// 内存级请求日志分页索引（~3–8 ms，绕开 SQLite 44 万行全表 JOIN + COUNT(DISTINCT)）：
+    /// 覆盖常规浏览、状态筛选（all/running/completed/error/cancelled）及模型/项目下钻；
+    /// 仅当包含全文 search 或显式 session_id 时返回 None 交由 SQL 精准匹配。
+    #[allow(clippy::too_many_arguments)]
+    pub fn query_request_log_page_ids(
+        &self,
+        range: &Range,
+        filter: SourceFilter,
+        filters: &RequestLogFilters,
+        live_summary: &LiveSessionsSummary,
+        page: i64,
+        page_size: i64,
+        now: i64,
+    ) -> Option<(i64, Vec<String>)> {
+        if filters
+            .search
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+            || filters
+                .session_id
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty())
+        {
+            return None;
+        }
+
+        const MAX_INFLIGHT_MS: i64 = 10 * 60 * 1000;
+        let live_floor = now - MAX_INFLIGHT_MS;
+        let status_filter = filters
+            .status
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "all");
+        let model_pat = filters
+            .model
+            .as_deref()
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty());
+        let proj_pat = filters
+            .project
+            .as_deref()
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty());
+
+        let live_roots: HashSet<&str> = live_summary
+            .sessions
+            .iter()
+            .map(|s| s.root_session_id.as_str())
+            .collect();
+
+        // root_session_id -> (is_live, last_active_started_at)
+        let mut by_root: HashMap<String, (bool, i64)> = HashMap::new();
+
+        for part in &self.partitions {
+            if !filter.includes(part.part_id.source()) {
+                continue;
+            }
+            let n_roots = part.root_session_ids.len();
+            if n_roots == 0 {
+                continue;
+            }
+            let model_ok: Vec<bool> = match &model_pat {
+                Some(pat) => part
+                    .models
+                    .iter()
+                    .map(|m| m.to_lowercase().contains(pat))
+                    .collect(),
+                None => vec![true; part.models.len()],
+            };
+            let proj_ok: Vec<bool> = match &proj_pat {
+                Some(pat) => part
+                    .projects
+                    .iter()
+                    .map(|p| p.to_lowercase().contains(pat))
+                    .collect(),
+                None => vec![true; part.projects.len()],
+            };
+
+            let mut local_last = vec![i64::MIN; n_roots];
+            let mut local_live = vec![false; n_roots];
+
+            if status_filter != Some("running") {
+                for r in part.model_slice(range) {
+                    if !r.has_session() {
+                        continue;
+                    }
+                    let status_ok = match status_filter {
+                        Some("completed") => r.status == STATUS_COMPLETED,
+                        Some("error") => r.status == STATUS_ERROR,
+                        Some("cancelled") => r.status == STATUS_CANCELLED,
+                        _ => {
+                            r.status == STATUS_COMPLETED
+                                || r.status == STATUS_ERROR
+                                || r.status == STATUS_CANCELLED
+                        }
+                    };
+                    if !status_ok {
+                        continue;
+                    }
+                    if !model_ok.get(r.model_idx as usize).copied().unwrap_or(false)
+                        || !proj_ok.get(r.project_idx as usize).copied().unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    let ri = r.root_session_idx as usize;
+                    if ri < n_roots && r.started_at > local_last[ri] {
+                        local_last[ri] = r.started_at;
+                    }
+                }
+            }
+
+            // 在途运行行（含 Claude 合成在途）：在 all / running 视图下纳入并标记置顶
+            if matches!(status_filter, None | Some("running")) && !part.in_flight.is_empty() {
+                let hi_now = part.rows.partition_point(|r| r.started_at < now);
+                for &inf in &part.in_flight {
+                    if inf.started_at < live_floor || inf.started_at >= now {
+                        continue;
+                    }
+                    if let Some(f) = range.from {
+                        if inf.started_at < f {
+                            continue;
+                        }
+                    }
+                    if let Some(t) = range.to {
+                        if inf.started_at > t {
+                            continue;
+                        }
+                    }
+                    if !model_ok.get(inf.model_idx as usize).copied().unwrap_or(false) {
+                        continue;
+                    }
+                    // 防僵死二次守卫
+                    let lo_after =
+                        part.rows[..hi_now].partition_point(|r| r.started_at <= inf.started_at);
+                    let superseded = part.rows[lo_after..hi_now]
+                        .iter()
+                        .any(|r| r.raw_session_idx == inf.raw_session_idx);
+                    if superseded {
+                        continue;
+                    }
+                    let ri = inf.root_session_idx as usize;
+                    if ri < n_roots {
+                        local_live[ri] = true;
+                        if inf.started_at > local_last[ri] {
+                            local_last[ri] = inf.started_at;
+                        }
+                    }
+                }
+            }
+
+            // L2 宽限期活跃根会话：在 running 筛选下也命中（保证与运行中角标计数一致）
+            if status_filter == Some("running") && model_pat.is_none() && proj_pat.is_none() {
+                for r in part.model_slice(range) {
+                    if !r.has_session() || r.status != STATUS_COMPLETED {
+                        continue;
+                    }
+                    let ri = r.root_session_idx as usize;
+                    if ri < n_roots {
+                        let rid = &part.root_session_ids[ri];
+                        if live_roots.contains(rid.as_str()) {
+                            local_live[ri] = true;
+                            if r.started_at > local_last[ri] {
+                                local_last[ri] = r.started_at;
+                            }
+                        }
+                    }
+                }
+            }
+
+            for ri in 0..n_roots {
+                let last = local_last[ri];
+                if last == i64::MIN {
+                    continue;
+                }
+                let rid = &part.root_session_ids[ri];
+                if rid.is_empty() {
+                    continue;
+                }
+                let is_live = local_live[ri] || live_roots.contains(rid.as_str());
+                let entry = by_root.entry(rid.clone()).or_insert((false, i64::MIN));
+                entry.0 |= is_live;
+                if last > entry.1 {
+                    entry.1 = last;
+                }
+            }
+        }
+
+        let total = by_root.len() as i64;
+        if total == 0 {
+            return Some((0, Vec::new()));
+        }
+        let mut sorted: Vec<(String, bool, i64)> = by_root
+            .into_iter()
+            .map(|(id, (live, last))| (id, live, last))
+            .collect();
+        sorted.sort_unstable_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+
+        let offset = ((page - 1).max(0) * page_size) as usize;
+        let limit = page_size.max(1) as usize;
+        let page_ids = sorted
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(|(id, _, _)| id)
+            .collect();
+        Some((total, page_ids))
     }
 
     /// 按近 15 分钟已完成请求时长 p90 自动建议采样窗口（量化到 30/60/120/180s 阶梯）。
@@ -2696,6 +3250,20 @@ impl CompiledPrice {
             };
         };
         let is_cny = pricing::is_cny_currency(entry.currency.as_deref());
+        // 不计价:与 pricing.rs::row_cost_at_minute_for_calls 同口径——priced 为 true 才不会进
+        // unpriced_models 集合;四项 base 归 0 让 eval 自然算出 0 费用。必须先于全 0 判定。
+        if entry.exempt == Some(true) {
+            return CompiledPrice {
+                priced: true,
+                is_cny,
+                base_in: 0.0,
+                base_out: 0.0,
+                base_read: 0.0,
+                base_write: 0.0,
+                peak: None,
+                long_context: None,
+            };
+        }
         if entry.input == 0.0
             && entry.output == 0.0
             && entry.cache_read == 0.0
@@ -3266,8 +3834,13 @@ fn load_partition(
             }
 
             if status_str == "running" {
-                let (_, raw_session_idx, _, _) =
+                let (_, raw_session_idx, root_session_idx, _) =
                     sessions.resolve(prefix, &sid, &mut extra_roots, &mut extra_raws);
+                let is_subagent = sessions
+                    .by_id
+                    .get(&sid)
+                    .and_then(|x| x.0.as_ref())
+                    .is_some();
                 let model_idx = if let Some(&idx) = model_intern.get(&model_id) {
                     idx
                 } else {
@@ -3279,7 +3852,9 @@ fn load_partition(
                 part.in_flight.push(InFlightRow {
                     started_at,
                     raw_session_idx,
+                    root_session_idx,
                     model_idx,
+                    is_subagent,
                 });
                 continue;
             }
@@ -3442,8 +4017,13 @@ fn load_partition(
                 if matched {
                     continue;
                 }
-                let (_, raw_session_idx, _, _) =
+                let (_, raw_session_idx, root_session_idx, _) =
                     sessions.resolve(prefix, &sid, &mut extra_roots, &mut extra_raws);
+                let is_subagent = sessions
+                    .by_id
+                    .get(&sid)
+                    .and_then(|x| x.0.as_ref())
+                    .is_some();
                 let model_idx = if let Some(&idx) = model_intern.get(&model_id) {
                     idx
                 } else {
@@ -3455,7 +4035,9 @@ fn load_partition(
                 part.in_flight.push(InFlightRow {
                     started_at,
                     raw_session_idx,
+                    root_session_idx,
                     model_idx,
+                    is_subagent,
                 });
             }
         }
@@ -3494,6 +4076,20 @@ fn load_partition(
         }
     }
     part.tools.sort_unstable_by_key(|r| r.started_at);
+
+    // 反向索引 raw/root session idx -> 带前缀字符串（约数千项，供实时运行态秒级查表）
+    part.raw_session_ids = vec![String::new(); sessions.raw_ids.len() + extra_raws.len()];
+    for (k, &idx) in sessions.raw_ids.iter().chain(extra_raws.iter()) {
+        if let Some(slot) = part.raw_session_ids.get_mut(idx as usize) {
+            *slot = k.clone();
+        }
+    }
+    part.root_session_ids = vec![String::new(); sessions.root_ids.len() + extra_roots.len()];
+    for (k, &idx) in sessions.root_ids.iter().chain(extra_roots.iter()) {
+        if let Some(slot) = part.root_session_ids.get_mut(idx as usize) {
+            *slot = k.clone();
+        }
+    }
 
     Ok(part)
 }
@@ -4152,19 +4748,25 @@ mod tests {
         ag_part.in_flight.push(InFlightRow {
             started_at: now - 60_000,
             raw_session_idx: 10,
+            root_session_idx: 10,
             model_idx: 0,
+            is_subagent: false,
         });
         // 2) 陈旧僵死（已超 10min）-> 应过滤
         ag_part.in_flight.push(InFlightRow {
             started_at: now - 700_000,
             raw_session_idx: 11,
+            root_session_idx: 11,
             model_idx: 0,
+            is_subagent: false,
         });
         // 3) 已被同会话 99 更新请求推进覆盖 -> 应过滤
         ag_part.in_flight.push(InFlightRow {
             started_at: now - 120_000,
             raw_session_idx: 99,
+            root_session_idx: 99,
             model_idx: 0,
+            is_subagent: false,
         });
 
         let rate = engine.compute_token_rate(SourceFilter::Antigravity, 30, now);
@@ -4183,5 +4785,125 @@ mod tests {
         assert!(est > 95.0 && est < 115.0, "expected duration-weighted ~103 tok/s, got {est}");
         assert_eq!(rate.estimated_active_ms, 30_000);
         assert!(rate.estimated_in_flight_output > 2800 && rate.estimated_in_flight_output < 3400);
+    }
+
+    #[test]
+    fn live_sessions_aggregates_parallel_subagents_and_l2_grace() {
+        let mut engine = AnalyticsEngine::new();
+        let now = 8_000_000i64;
+        let ag_part = &mut engine.partitions[PartId::Antigravity as usize];
+        ag_part.models.push("gemini-4-neon".into());
+        // root 0 = ag:root-a, root 1 = ag:root-grace
+        ag_part.root_session_ids = vec!["ag:root-a".into(), "ag:root-grace".into()];
+        // raw 0 = ag:root-a, raw 1 = ag:sub-1, raw 2 = ag:sub-2, raw 3 = ag:sub-3, raw 4 = ag:root-grace
+        ag_part.raw_session_ids = vec![
+            "ag:root-a".into(),
+            "ag:sub-1".into(),
+            "ag:sub-2".into(),
+            "ag:sub-3".into(),
+            "ag:root-grace".into(),
+        ];
+
+        // 历史速率约 100 tok/s，中位 TTFT 4s
+        ag_part.rows.push(make_row(now - 200_000, 14_000, Some(4_000), 1_000, 0, 0));
+        // ag:root-grace 8 秒前刚完成一步 -> 应进入 L2 宽限期
+        let mut grace_row = make_row(now - 18_000, 10_000, Some(4_000), 600, 0, 4);
+        grace_row.root_session_idx = 1;
+        ag_part.rows.push(grace_row);
+        ag_part.rows.sort_unstable_by_key(|r| r.started_at);
+
+        // 3 个并行子智能体都归属 ag:root-a
+        for raw_idx in [1u32, 2, 3] {
+            ag_part.in_flight.push(InFlightRow {
+                started_at: now - 30_000,
+                raw_session_idx: raw_idx,
+                root_session_idx: 0,
+                model_idx: 0,
+                is_subagent: true,
+            });
+        }
+
+        let live = engine.query_live_sessions(SourceFilter::Antigravity, now);
+        assert_eq!(live.active_conversations, 2);
+        assert_eq!(live.subagent_active_count, 3);
+        assert_eq!(live.main_active_count, 1); // root-grace L2
+        assert_eq!(live.total_active_threads, 4);
+        let root_a = live.sessions.iter().find(|s| s.root_session_id == "ag:root-a").unwrap();
+        assert!(!root_a.is_grace);
+        assert_eq!(root_a.active_subagents, 3);
+        // 3 路子智能体并发吞吐必须汇总进主对话：约 3 × 100 = 300 tok/s
+        assert!(root_a.live_tps > 260.0 && root_a.live_tps < 340.0, "got {}", root_a.live_tps);
+        assert_eq!(root_a.subagent_tps.len(), 3);
+
+        let root_g = live.sessions.iter().find(|s| s.root_session_id == "ag:root-grace").unwrap();
+        assert!(root_g.is_grace);
+        assert_eq!(root_g.live_tps, 0.0);
+    }
+
+    #[test]
+    #[ignore = "benchmarks live Request Log fast path on real dsh-index.sqlite"]
+    fn benchmark_live_request_log_fast_path() {
+        let appdata = std::env::var("APPDATA").unwrap();
+        let dir = std::path::PathBuf::from(appdata).join("io.github.laomushan.agents-dashboard");
+        let index_path = dir.join("dsh-index.sqlite");
+        let pricing_path = dir.join("pricing.json");
+        let mut engine = AnalyticsEngine::new();
+        let versions = [2u64; PART_COUNT];
+        engine.sync_partitions(&index_path, versions).unwrap();
+
+        let now = crate::queries::now_ms();
+        let range = Range::default(); // ALL TIME (441k rows!)
+        let filters = RequestLogFilters::default();
+
+        let t0 = std::time::Instant::now();
+        let live = engine.query_live_sessions(SourceFilter::All, now);
+        let t1 = std::time::Instant::now();
+        let pre = engine.query_request_log_page_ids(
+            &range,
+            SourceFilter::All,
+            &filters,
+            &live,
+            1,
+            15,
+            now,
+        );
+        let t2 = std::time::Instant::now();
+        let conn = crate::unified::open_index_query(&index_path, SourceFilter::All).unwrap();
+        let t3 = std::time::Instant::now();
+        let resp = crate::queries::get_request_log_filtered(
+            &conn,
+            &range,
+            1,
+            15,
+            &pricing_path,
+            &filters,
+            Some(live.clone()),
+            pre,
+        )
+        .unwrap();
+        let t4 = std::time::Instant::now();
+
+        let tools_attached: usize = resp
+            .groups
+            .iter()
+            .flat_map(|g| g.requests.iter())
+            .filter(|r| !r.tools.is_empty())
+            .count();
+        eprintln!(
+            "ALL-TIME fast path: live={:?} page_ids={:?} open_idx={:?} fetch_15={:?} TOTAL={:?} | total_roots={} groups={} tools_steps={} active_threads={} (main={}, sub={})",
+            t1 - t0,
+            t2 - t1,
+            t3 - t2,
+            t4 - t3,
+            t4 - t0,
+            resp.total,
+            resp.groups.len(),
+            tools_attached,
+            live.total_active_threads,
+            live.main_active_count,
+            live.subagent_active_count,
+        );
+        assert!(resp.total > 0);
+        assert_eq!(resp.groups.len(), 15);
     }
 }
