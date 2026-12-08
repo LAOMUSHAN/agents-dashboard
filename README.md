@@ -11,7 +11,7 @@ Agents Dashboard 是一个本地优先的多 AI 编码代理用量与实时监�
 
 ## 界面预览
 
-> 以下截图使用模拟演示数据，按应用**默认窗口尺寸（`1112 × 790`）**渲染。
+> 以下截图使用本机真实数据，按应用**默认窗口尺寸（`1112 × 790`）**渲染（请求日志中的对话标题已做脱敏处理）。
 
 ### 总览
 
@@ -164,7 +164,7 @@ src-tauri/src/  Rust 后端：analytics.rs（内存分析与实时会话引擎�
                 unified.rs（多源聚合视图）、pricing.rs（逐请求计价）、window_state.rs（窗口状态）、
                 以及 zcode / codex / dsh / claude / antigravity / hermes / mimo 7 个数据源索引器
 shared/         前后端共享 TypeScript 类型定义（与 Rust types.rs 对应）
-docs/           README 界面截图（1112×790 模拟数据）与历史设计文档
+docs/           README 界面截图（1112×790）与历史设计文档
 ```
 
 ## 与上游的差异
