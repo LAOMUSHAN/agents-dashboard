@@ -25,7 +25,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const SCHEMA_VERSION: &str = "1";
+const SCHEMA_VERSION: &str = "2";
 const DEFAULT_BUDGET_MS: u64 = 250;
 
 const STEP_USER_INPUT: u64 = 14;
@@ -35,6 +35,8 @@ const STEP_CHECKPOINT: u64 = 23;
 
 const STATUS_RUNNING: i64 = 2;
 const STATUS_DONE: i64 = 3;
+/// CHECKPOINT 上下文压缩清理后的已完成态（metadata.#9 用量与 #4 工具信息完整保留）
+const STATUS_CLEARED: i64 = 5;
 const STATUS_CANCELED: i64 = 6;
 const STATUS_ERROR: i64 = 7;
 const STATUS_GENERATING: i64 = 8;
@@ -298,7 +300,7 @@ impl AntigravityIndexer {
             if unchanged && !effective_full {
                 continue;
             }
-            if !effective_full && started.elapsed() > self.budget {
+            if !effective_full && parsed_files > 0 && started.elapsed() > self.budget {
                 break;
             }
             let summary = summaries.get(&f.session_id);
@@ -1085,8 +1087,10 @@ fn index_conversation_db(
     // 3. 读取 steps
     let mut raw_steps: Vec<RawStep> = Vec::new();
     if tables.contains("steps") {
+        // 仅 USER_INPUT(14) 与 ERROR_MESSAGE(17) 需要读取 step_payload，跳过其余大体积载荷以加速全量重建与超大单库扫描
         let mut stmt = src.prepare(
-            "SELECT idx, step_type, status, metadata, error_details, step_payload
+            "SELECT idx, step_type, status, metadata, error_details,
+                    CASE WHEN step_type IN (14, 17) THEN step_payload ELSE NULL END
              FROM steps ORDER BY idx ASC",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -1572,7 +1576,10 @@ fn index_conversation_db(
                     ce,
                     uc,
                 )
-            } else if s.status == STATUS_DONE || s.step_type == STEP_CHECKPOINT {
+            } else if s.status == STATUS_DONE
+                || s.status == STATUS_CLEARED
+                || s.step_type == STEP_CHECKPOINT
+            {
                 ("completed".to_string(), None, None, None, 0, false)
             } else {
                 continue;
@@ -1986,7 +1993,7 @@ fn api_provider_id(enum_val: u64) -> &'static str {
 
 fn map_step_status(status: i64) -> Option<&'static str> {
     match status {
-        STATUS_DONE => Some("completed"),
+        STATUS_DONE | STATUS_CLEARED => Some("completed"),
         STATUS_ERROR => Some("error"),
         STATUS_CANCELED | STATUS_INTERRUPTED => Some("cancelled"),
         _ => None,
@@ -3011,6 +3018,285 @@ mod tests {
         assert_eq!(status, "running");
         assert_eq!(model_id, "gemini-4-neon");
         assert_eq!(dur, None);
+
+        drop(idx);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn indexes_checkpoint_cleared_status_steps_and_upgrades_schema() {
+        let dir = temp_dir("cleared-status");
+        let root = dir.join("antigravity");
+        let conv_dir = root.join("conversations");
+        fs::create_dir_all(&conv_dir).unwrap();
+
+        let db_path = conv_dir.join("sess-cleared.db");
+        let src = Connection::open(&db_path).unwrap();
+        src.execute_batch(
+            "CREATE TABLE steps (
+                idx INTEGER PRIMARY KEY,
+                step_type INTEGER NOT NULL,
+                status INTEGER NOT NULL,
+                metadata BLOB,
+                error_details BLOB,
+                step_payload BLOB
+             );
+             CREATE TABLE gen_metadata (
+                idx INTEGER PRIMARY KEY,
+                data BLOB,
+                size INTEGER DEFAULT 0
+             );",
+        )
+        .unwrap();
+
+        // step 0: USER_INPUT (status=5), payload 携带标题
+        let user_payload = pb_bytes(19, &pb_bytes(2, b"Long session title"));
+        src.execute(
+            "INSERT INTO steps VALUES(0, ?1, ?2, ?3, NULL, ?4)",
+            params![
+                STEP_USER_INPUT as i64,
+                STATUS_CLEARED,
+                pb_bytes(1, &pb_ts(1_700_000_000, 0)),
+                user_payload,
+            ],
+        )
+        .unwrap();
+
+        // step 1: CHECKPOINT 压缩前的 PLANNER_RESPONSE (status=5)，含主 usage 与一条失败 retry
+        let cleared_usage = [
+            pb_varint(1, 1535),
+            pb_varint(2, 1200),
+            pb_varint(3, 300),
+            pb_varint(5, 8800),
+            pb_varint(6, 24),
+            pb_bytes(7, b"bot-cleared-1"),
+            pb_varint(9, 100),
+            pb_varint(10, 200),
+            pb_bytes(11, b"resp-cleared-1"),
+        ]
+        .concat();
+        let retry_usage = [
+            pb_varint(1, 1535),
+            pb_varint(2, 500),
+            pb_varint(3, 20),
+            pb_varint(5, 1000),
+            pb_varint(6, 24),
+            pb_bytes(7, b"bot-cleared-retry"),
+            pb_varint(9, 5),
+            pb_varint(10, 15),
+            pb_bytes(11, b"resp-cleared-retry"),
+        ]
+        .concat();
+        let retry_info = [
+            pb_bytes(2, &retry_usage),
+            pb_bytes(3, b"RESOURCE_EXHAUSTED (code 429)"),
+        ]
+        .concat();
+        let step1_meta = [
+            pb_bytes(1, &pb_ts(1_700_000_010, 0)),
+            pb_bytes(9, &cleared_usage),
+            pb_varint(11, 1535),
+            pb_bytes(12, b"exec-cleared-1"),
+            pb_bytes(28, &retry_info),
+        ]
+        .concat();
+        let gen1 = [
+            pb_bytes(
+                1,
+                &[
+                    pb_varint(3, 1535),
+                    pb_bytes(4, &cleared_usage),
+                    pb_bytes(11, &pb_ts(1, 500_000_000)),
+                    pb_bytes(12, &pb_ts(2, 500_000_000)),
+                    pb_bytes(19, b"gemini-4-neon-xhigh"),
+                ]
+                .concat(),
+            ),
+            pb_bytes(2, &[1u8]),
+            pb_bytes(4, b"exec-cleared-1"),
+        ]
+        .concat();
+        src.execute(
+            "INSERT INTO steps VALUES(1, ?1, ?2, ?3, NULL, ?4)",
+            params![
+                STEP_PLANNER_RESPONSE as i64,
+                STATUS_CLEARED,
+                step1_meta,
+                vec![b'x'; 2048],
+            ],
+        )
+        .unwrap();
+        src.execute("INSERT INTO gen_metadata VALUES(0, ?1, 0)", params![gen1])
+            .unwrap();
+
+        // step 2: CHECKPOINT 压缩前的现代工具步骤 (step_type=132, status=5)
+        let cleared_tool_meta = [
+            pb_bytes(1, &pb_ts(1_700_000_020, 0)),
+            pb_bytes(
+                4,
+                &[pb_bytes(1, b"call-cleared"), pb_bytes(2, b"read_file")].concat(),
+            ),
+            pb_bytes(32, &pb_ts(1_700_000_021, 0)),
+            pb_bytes(8, &pb_ts(1_700_000_024, 0)),
+        ]
+        .concat();
+        src.execute(
+            "INSERT INTO steps VALUES(2, 132, ?1, ?2, NULL, ?3)",
+            params![STATUS_CLEARED, cleared_tool_meta, vec![b'y'; 4096]],
+        )
+        .unwrap();
+
+        // step 3: 压缩前无 usage 的 PLANNER_RESPONSE (status=5) + step 4: ERROR_MESSAGE (status=5)
+        let err_planner_meta = [
+            pb_bytes(1, &pb_ts(1_700_000_030, 0)),
+            pb_varint(11, 1535),
+        ]
+        .concat();
+        let err_payload = pb_bytes(
+            24,
+            &pb_bytes(
+                3,
+                &pb_bytes(2, b"API error: unexpected EOF"),
+            ),
+        );
+        src.execute(
+            "INSERT INTO steps VALUES(3, ?1, ?2, ?3, NULL, NULL)",
+            params![STEP_PLANNER_RESPONSE as i64, STATUS_CLEARED, err_planner_meta],
+        )
+        .unwrap();
+        src.execute(
+            "INSERT INTO steps VALUES(4, ?1, ?2, ?3, NULL, ?4)",
+            params![
+                STEP_ERROR_MESSAGE as i64,
+                STATUS_CLEARED,
+                pb_bytes(1, &pb_ts(1_700_000_031, 0)),
+                err_payload,
+            ],
+        )
+        .unwrap();
+
+        // step 5: CHECKPOINT 压缩后的正常已完成 PLANNER_RESPONSE (status=3)
+        let done_usage = [
+            pb_varint(1, 1535),
+            pb_varint(2, 400),
+            pb_varint(3, 100),
+            pb_varint(5, 2000),
+            pb_varint(6, 24),
+            pb_bytes(7, b"bot-done-1"),
+            pb_varint(9, 30),
+            pb_varint(10, 70),
+            pb_bytes(11, b"resp-done-1"),
+        ]
+        .concat();
+        let step5_meta = [
+            pb_bytes(1, &pb_ts(1_700_000_040, 0)),
+            pb_bytes(8, &pb_ts(1_700_000_043, 0)),
+            pb_bytes(9, &done_usage),
+            pb_varint(11, 1535),
+        ]
+        .concat();
+        src.execute(
+            "INSERT INTO steps VALUES(5, ?1, ?2, ?3, NULL, NULL)",
+            params![STEP_PLANNER_RESPONSE as i64, STATUS_DONE, step5_meta],
+        )
+        .unwrap();
+        drop(src);
+
+        // 模拟旧版 schema_version="1" 且共享索引库里存在其他来源表
+        let index_path = dir.join("dsh-index.sqlite");
+        {
+            let pre = Connection::open(&index_path).unwrap();
+            pre.execute_batch(
+                "CREATE TABLE other_source_sentinel (k TEXT PRIMARY KEY);
+                 INSERT INTO other_source_sentinel VALUES('keep-me');
+                 CREATE TABLE antigravity_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO antigravity_meta VALUES('schema_version', '1');
+                 CREATE TABLE antigravity_files (path TEXT PRIMARY KEY);
+                 INSERT INTO antigravity_files VALUES('stale');",
+            )
+            .unwrap();
+        }
+
+        let mut indexer = AntigravityIndexer::new(vec![root], index_path.clone());
+        let stats = indexer.ensure_fresh(false).unwrap();
+        assert!(stats.full_rebuild, "schema upgrade should trigger full rebuild");
+        assert_eq!(stats.sessions, 1);
+        // step 1 主调用(completed) + step 1 失败 retry(error) + step 3 无 usage 错误(error) + step 5(completed)
+        assert_eq!(stats.requests, 4);
+        assert_eq!(stats.tools, 1);
+
+        let idx = Connection::open(&index_path).unwrap();
+        let ver: String = idx
+            .query_row(
+                "SELECT value FROM antigravity_meta WHERE key='schema_version'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ver, SCHEMA_VERSION);
+
+        let sentinel: String = idx
+            .query_row("SELECT k FROM other_source_sentinel", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(sentinel, "keep-me");
+
+        let title: Option<String> = idx
+            .query_row(
+                "SELECT title FROM antigravity_session WHERE id='sess-cleared'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(title.as_deref(), Some("Long session title"));
+
+        let (s1_status, s1_in, s1_cr, s1_out, s1_model, s1_dur, s1_ttft): (
+            String,
+            i64,
+            i64,
+            i64,
+            String,
+            i64,
+            i64,
+        ) = idx
+            .query_row(
+                "SELECT status, input_tokens, cache_read_input_tokens, output_tokens,
+                        model_id, duration_ms, time_to_first_token_ms
+                 FROM antigravity_model_usage WHERE id='sess-cleared:step:1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+            )
+            .unwrap();
+        assert_eq!(s1_status, "completed");
+        assert_eq!((s1_in, s1_cr, s1_out), (10000, 8800, 300));
+        assert_eq!(s1_model, "gemini-4-neon");
+        assert_eq!((s1_dur, s1_ttft), (4000, 1500));
+
+        let retry_status: String = idx
+            .query_row(
+                "SELECT status FROM antigravity_model_usage WHERE id='sess-cleared:step:1:r1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(retry_status, "error");
+
+        let s3_status: String = idx
+            .query_row(
+                "SELECT status FROM antigravity_model_usage WHERE id='sess-cleared:step:3'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(s3_status, "error");
+
+        let (t_name, t_status, t_dur): (String, String, i64) = idx
+            .query_row(
+                "SELECT tool_name, status, duration_ms FROM antigravity_tool_usage WHERE id='sess-cleared:tool:2'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((t_name.as_str(), t_status.as_str(), t_dur), ("read_file", "completed", 3000));
 
         drop(idx);
         let _ = fs::remove_dir_all(&dir);
