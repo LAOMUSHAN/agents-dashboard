@@ -1,6 +1,125 @@
 import type { TrendGranularity, TrendPoint, TrendSeriesValue } from "../../shared/types";
+import type { Range } from "../api";
 import type { ViewRequest } from "../data/requests";
 import { DAY_MS, startOfDay } from "./day";
+
+export interface DrillTimeRange {
+  from: number;
+  to: number;
+  label: string;
+}
+
+export interface TimeBounds {
+  from?: number;
+  to?: number;
+}
+
+/** 将快照里的 Range（含 lastHours 相对窗口）解析成可用于裁切桶边界的绝对起止毫秒 */
+export function resolveSnapshotBounds(
+  range: Range | undefined,
+  anchorMs?: number,
+): TimeBounds | undefined {
+  if (!range) return undefined;
+  if (range.lastHours) {
+    const end = anchorMs && anchorMs > 0 ? anchorMs : Date.now();
+    return { from: end - range.lastHours * 3_600_000, to: end };
+  }
+  if (range.from == null && range.to == null) return undefined;
+  return { from: range.from, to: range.to };
+}
+
+function clampBounds(start: number, end: number, clamp?: TimeBounds): { from: number; to: number } {
+  if (!clamp) return { from: start, to: end };
+  const f = clamp.from != null ? Math.max(start, clamp.from) : start;
+  const t = clamp.to != null ? Math.min(end, clamp.to) : end;
+  return f <= t ? { from: f, to: t } : { from: start, to: end };
+}
+
+/**
+ * 将后端趋势桶键转换为本地时区精确闭区间 [from, to]（毫秒）与展示标签。
+ * 支持：
+ * - 小时桶 "YYYY-MM-DDTHH:00:00"
+ * - 日桶   "YYYY-MM-DD"
+ * - 周桶   "WYYYY-MM-DD"（周一 00:00 ~ 周日 23:59:59.999）
+ * - 月桶   "YYYY-MM"
+ */
+export function bucketToTimeRange(bucket: string, clamp?: TimeBounds): DrillTimeRange | null {
+  const mHour = bucket.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):00:00$/);
+  if (mHour) {
+    const y = +mHour[1];
+    const mo = +mHour[2];
+    const d = +mHour[3];
+    const h = +mHour[4];
+    const start = new Date(y, mo - 1, d, h, 0, 0, 0).getTime();
+    const end = new Date(y, mo - 1, d, h, 59, 59, 999).getTime();
+    const { from, to } = clampBounds(start, end, clamp);
+    return {
+      from,
+      to,
+      label: `${mHour[2]}-${mHour[3]} ${mHour[4]}:00–${pad2(h + 1)}:00`,
+    };
+  }
+
+  const mWeek = bucket.match(/^W(\d{4})-(\d{2})-(\d{2})$/);
+  if (mWeek) {
+    const y = +mWeek[1];
+    const mo = +mWeek[2];
+    const d = +mWeek[3];
+    const start = new Date(y, mo - 1, d, 0, 0, 0, 0).getTime();
+    const endDate = new Date(y, mo - 1, d + 6, 23, 59, 59, 999);
+    const { from, to } = clampBounds(start, endDate.getTime(), clamp);
+    return {
+      from,
+      to,
+      label: `${mWeek[2]}-${mWeek[3]} ~ ${pad2(endDate.getMonth() + 1)}-${pad2(endDate.getDate())}（周）`,
+    };
+  }
+
+  const mDay = bucket.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (mDay) {
+    const y = +mDay[1];
+    const mo = +mDay[2];
+    const d = +mDay[3];
+    const start = new Date(y, mo - 1, d, 0, 0, 0, 0).getTime();
+    const end = new Date(y, mo - 1, d, 23, 59, 59, 999).getTime();
+    const { from, to } = clampBounds(start, end, clamp);
+    return {
+      from,
+      to,
+      label: `${mDay[2]}-${mDay[3]} 全天`,
+    };
+  }
+
+  const mMonth = bucket.match(/^(\d{4})-(\d{2})$/);
+  if (mMonth) {
+    const y = +mMonth[1];
+    const mo = +mMonth[2];
+    const start = new Date(y, mo - 1, 1, 0, 0, 0, 0).getTime();
+    const end = new Date(y, mo, 0, 23, 59, 59, 999).getTime();
+    const { from, to } = clampBounds(start, end, clamp);
+    return {
+      from,
+      to,
+      label: `${mMonth[1]}年${mo}月`,
+    };
+  }
+
+  return null;
+}
+
+/** 本地日期 + 小时(0-23) → 精确 1 小时闭区间 */
+export function dayHourToTimeRange(
+  day: string,
+  hour: number,
+  clamp?: TimeBounds,
+): DrillTimeRange | null {
+  return bucketToTimeRange(`${day}T${pad2(hour)}:00:00`, clamp);
+}
+
+/** 本地日期 "YYYY-MM-DD" → 精确全天闭区间 */
+export function dayToTimeRange(day: string, clamp?: TimeBounds): DrillTimeRange | null {
+  return bucketToTimeRange(day, clamp);
+}
 
 export interface GranularityOption {
   value: TrendGranularity;

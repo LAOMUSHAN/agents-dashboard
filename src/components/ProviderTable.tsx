@@ -47,6 +47,7 @@ import {
   TR_ROW,
 } from "./ui/data-table";
 import { cn } from "@/lib/utils";
+import type { RequestLogDrillFilter } from "./RequestLog";
 
 type Dim = "provider" | "model" | "project";
 type SortCol = "requests" | "hitRate" | "total" | "speed" | "ttft" | "cost" | "errors";
@@ -112,6 +113,10 @@ type Row = {
   /** 聚合前的原始条目列表（按 tokens 降序），供首列数字备注与 Tokens 列悬停卡片展开展示 */
   preAggItems?: PreAggEntry[];
   preAggKind?: string;
+  /** 精确下钻用的原始模型 id 列表（覆盖聚合别名变体） */
+  rawModelIds?: string[];
+  /** 精确下钻用的带前缀供应商 id 列表 */
+  rawProviderIds?: string[];
   children?: Row[];
 };
 
@@ -268,6 +273,7 @@ function mergeProviderChildModels(
       priced: !anyUnpriced,
       bySource: distinctSources.length > 1 ? bySource : undefined,
       preAggKind: list.length > 1 ? "同种模型聚合" : undefined,
+      rawModelIds: [...new Set(list.map((x) => x.model.modelId))],
       preAggItems:
         list.length > 1
           ? list.map((x, idx) => ({
@@ -687,7 +693,7 @@ export function ProviderTable({
   onModelGroupingChange?: (next: BreakdownModelMode) => void;
   providerGrouping?: BreakdownProviderMode;
   onProviderGroupingChange?: (next: BreakdownProviderMode) => void;
-  onDrillToLog?: (filter: { model?: string; project?: string; status?: "error"; label: string }) => void;
+  onDrillToLog?: (filter: RequestLogDrillFilter) => void;
   onOpenPricing?: (modelId?: string) => void;
 }) {
   const [dim, setDim] = useState<Dim>("model");
@@ -768,11 +774,13 @@ export function ProviderTable({
             costCny: p.costCny,
             sortCost: p.cost,
             errors: p.errors,
+            rawProviderIds: [p.providerId],
             children: p.models.map((m) => ({
               key: `${rowKey}/${m.modelId}`,
               label: m.modelId,
               source: p.source,
               title: m.modelId,
+              rawModelIds: [m.modelId],
               requests: m.requests,
               sessions: m.sessions,
               cacheRead: m.cacheReadTokens,
@@ -877,6 +885,7 @@ export function ProviderTable({
           sortCost,
           errors,
           bySource: distinctSources.length > 1 ? bySource : undefined,
+          rawProviderIds: [...new Set(list.map((p) => p.providerId))],
           preAggKind: "同名供应商聚合",
           preAggItems: list.map((p) => ({
             key: `${p.source}:${p.providerId}`,
@@ -917,6 +926,7 @@ export function ProviderTable({
           sortCost: m.cost,
           errors: m.errors,
           priced: m.priced,
+          rawModelIds: [m.modelId],
         }));
       }
 
@@ -1004,6 +1014,7 @@ export function ProviderTable({
           errors,
           priced: !anyUnpriced,
           bySource: distinctSources.length > 1 ? bySource : undefined,
+          rawModelIds: [...new Set(list.map((m) => m.modelId))],
           preAggKind: "同种模型聚合",
           preAggItems: list.map((m) => ({
             key: `${m.source}:${m.modelId}`,
@@ -1240,9 +1251,17 @@ export function ProviderTable({
                 }
                 if (!canDrillRow || !onDrillToLog) return;
                 if (dim === "model") {
-                  onDrillToLog({ model: r.label, label: `模型：${r.label}` });
+                  onDrillToLog({
+                    models: r.rawModelIds && r.rawModelIds.length > 0 ? r.rawModelIds : [r.label],
+                    modelLabel: r.label,
+                    label: `模型：${r.label}`,
+                  });
                 } else if (dim === "project") {
-                  onDrillToLog({ project: r.title || r.label, label: `项目：${r.label}` });
+                  onDrillToLog({
+                    project: r.title || r.label,
+                    projectLabel: r.label,
+                    label: `项目：${r.label}`,
+                  });
                 }
               };
 
@@ -1387,11 +1406,26 @@ export function ProviderTable({
                             onClick={(e) => {
                               e.stopPropagation();
                               if (dim === "model") {
-                                onDrillToLog({ model: r.label, status: "error", label: `错误 · ${r.label}` });
+                                onDrillToLog({
+                                  models: r.rawModelIds && r.rawModelIds.length > 0 ? r.rawModelIds : [r.label],
+                                  modelLabel: r.label,
+                                  status: "error",
+                                  label: `错误 · ${r.label}`,
+                                });
                               } else if (dim === "project") {
-                                onDrillToLog({ project: r.title || r.label, status: "error", label: `错误 · ${r.label}` });
+                                onDrillToLog({
+                                  project: r.title || r.label,
+                                  projectLabel: r.label,
+                                  status: "error",
+                                  label: `错误 · ${r.label}`,
+                                });
                               } else {
-                                onDrillToLog({ status: "error", label: `错误 · ${r.label}` });
+                                onDrillToLog({
+                                  providers: r.rawProviderIds,
+                                  providerLabel: r.label,
+                                  status: "error",
+                                  label: `错误 · ${r.label}`,
+                                });
                               }
                             }}
                             title="在请求日志中查看这些错误请求"
@@ -1437,7 +1471,14 @@ export function ProviderTable({
                           className={cn(TR_CHILD, "bg-accent/15", onDrillToLog && "cursor-pointer")}
                           onClick={
                             onDrillToLog
-                              ? () => onDrillToLog({ model: c.label, label: `模型：${c.label}` })
+                              ? () =>
+                                  onDrillToLog({
+                                    models: c.rawModelIds && c.rawModelIds.length > 0 ? c.rawModelIds : [c.label],
+                                    modelLabel: c.label,
+                                    providers: r.rawProviderIds,
+                                    providerLabel: r.label,
+                                    label: `${r.label} · ${c.label}`,
+                                  })
                               : undefined
                           }
                         >

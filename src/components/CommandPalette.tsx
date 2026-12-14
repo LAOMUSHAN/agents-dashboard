@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowRight, Search, X } from "lucide-react";
 import type { ModelStat, ProjectStat, SourceFilter } from "../../shared/types";
+import type { RequestLogDrillFilter } from "./RequestLog";
 import { SOURCE_ORDER, sourceLabel } from "@/lib/sourceRegistry";
 import { cn } from "@/lib/utils";
 
@@ -32,7 +33,7 @@ export function CommandPalette({
   unpricedCount: number;
   onSwitchTab: (tab: "overview" | "breakdown" | "health" | "log" | "settings") => void;
   onSwitchSource: (s: SourceFilter) => void;
-  onDrillToLog: (f: { status?: "running"; model?: string; project?: string; label: string }) => void;
+  onDrillToLog: (f: RequestLogDrillFilter) => void;
   onOpenUnpriced: (modelId?: string) => void;
 }) {
   const [query, setQuery] = useState("");
@@ -101,7 +102,7 @@ export function CommandPalette({
         group: "模型下钻",
         label: m.modelId,
         hint: "在请求日志中筛选",
-        run: () => onDrillToLog({ model: m.modelId, label: `模型：${m.modelId}` }),
+        run: () => onDrillToLog({ models: [m.modelId], modelLabel: m.modelId, label: `模型：${m.modelId}` }),
       });
       if (seenModels.size >= 30) break;
     }
@@ -114,7 +115,12 @@ export function CommandPalette({
         group: "项目下钻",
         label: name,
         hint: p.directory !== name ? p.directory : "在请求日志中筛选",
-        run: () => onDrillToLog({ project: p.directory || name, label: `项目：${name}` }),
+        run: () =>
+          onDrillToLog({
+            project: p.directory || name,
+            projectLabel: name,
+            label: `项目：${name}`,
+          }),
       });
     }
     return list;

@@ -186,6 +186,17 @@ struct InFlightRow {
     raw_session_idx: u32,
     root_session_idx: u32,
     model_idx: u16,
+    provider_idx: u16,
+    is_subagent: bool,
+}
+
+/// 尚未结束的运行中工具调用（仅存 status='running'/'pending' 的极少数行，供请求日志运行态使用，绝不进入 token_rate）
+#[derive(Clone, Copy)]
+struct ActiveToolRow {
+    started_at: i64,
+    raw_session_idx: u32,
+    root_session_idx: u32,
+    tool_name_idx: u16,
     is_subagent: bool,
 }
 
@@ -207,11 +218,15 @@ struct PartitionData {
     errors: Vec<ErrorInfo>,
     /// raw_session_idx -> 带前缀会话 id（如 "ag:xxx"），供实时运行态按子/主会话匹配
     raw_session_ids: Vec<String>,
+    /// raw_session_idx -> 该会话最近非空 agent 名（如 "analyst-7"），供实时运行态展示
+    raw_session_agents: Vec<Option<String>>,
     /// root_session_idx -> 带前缀根会话 id，供实时运行态汇总子智能体吞吐到主对话
     root_session_ids: Vec<String>,
     rows: Vec<CompactModelRow>,
-    /// 尚未落库的进行中请求（独立存放，绝不污染 summary / trend / cost / errors / latency / activity）
+    /// 尚未落库的进行中请求（独立存放，专供 token_rate 在途估算与吐字吞吐，绝不污染历史统计）
     in_flight: Vec<InFlightRow>,
+    /// 正在执行中的工具调用（独立存放，专供请求日志运行态感知，绝不污染 token_rate）
+    active_tools: Vec<ActiveToolRow>,
     tools: Vec<CompactToolRow>,
 }
 
@@ -227,9 +242,11 @@ impl PartitionData {
             tool_names: Vec::new(),
             errors: Vec::new(),
             raw_session_ids: Vec::new(),
+            raw_session_agents: Vec::new(),
             root_session_ids: Vec::new(),
             rows: Vec::new(),
             in_flight: Vec::new(),
+            active_tools: Vec::new(),
             tools: Vec::new(),
         }
     }
@@ -552,6 +569,8 @@ pub struct AnalyticsEngine {
     zcode_history_sess_hash: u64,
     time_cache: LocalTimeCache,
     last_dashboard: Option<CachedDashboard>,
+    /// Antigravity 权威运行态轻量内存快照（由 conversation_summaries.db 0.5ms 直读，不触发分区重载）
+    ag_live: crate::antigravity::AgLiveSnapshot,
 }
 
 impl AnalyticsEngine {
@@ -571,7 +590,13 @@ impl AnalyticsEngine {
             zcode_history_sess_hash: 0,
             time_cache: LocalTimeCache::new(),
             last_dashboard: None,
+            ag_live: crate::antigravity::AgLiveSnapshot::default(),
         }
+    }
+
+    /// 注入最新的 Antigravity 权威运行态快照（纯内存覆盖，零磁盘写、零分区重载）。
+    pub fn set_ag_live(&mut self, snap: crate::antigravity::AgLiveSnapshot) {
+        self.ag_live = snap;
     }
 
     /// 仅重载版本号发生变化的分区；未变化的源零 SQLite 读取。
@@ -2079,14 +2104,114 @@ impl AnalyticsEngine {
         })
     }
 
-    /// 全局实时运行态快照（纯内存，< 0.5 ms）：
-    /// - 严格在途请求（status='running' + Claude 未匹配 api_request，10 分钟防僵死 + 同会话后行覆盖守卫）；
-    /// - 多路并发子智能体实时吞吐汇总进主对话 `live_tps`，并单独保留 `subagent_tps` 供展开子行各自扫光；
-    /// - L2 15 秒工具间隙宽限期：非严格 running 但 15s 内刚完成调用的根会话保持温和思考扫光，消除闪烁。
+    /// 全局实时运行态快照（纯内存，< 0.5 ms），严格解耦「会话运行态」与「LLM 吐字在途」：
+    /// 1. 吐字在途（`part.in_flight`）：提供 `live_tps` / `subagent_tps` 与 `generating` 阶段（与 `query_token_rate` 口径解耦互不污染）；
+    /// 2. 工具执行态（`part.active_tools`）：全源（Antigravity/ZCode/Claude/Codex/DSH）正在跑工具的线程标为 `tool`，不再掉成停止；
+    /// 3. Antigravity 权威运行态（`self.ag_live`）：补齐未吐字/思考等待/刚启动子智能体，并以权威 IDLE 收口消除结束拖尾；
+    /// 4. 非权威源按线程独立 L2 宽限期（25s）：按主/子线程各自维系，彻底修复原根会话短路导致子智能体漏计的问题。
     pub fn query_live_sessions(&self, filter: SourceFilter, now: i64) -> LiveSessionsSummary {
         const MAX_INFLIGHT_MS: i64 = 10 * 60 * 1000;
-        const GRACE_MS: i64 = 15 * 1000;
+        const MAX_ACTIVE_TOOL_MS: i64 = 15 * 60 * 1000;
+        const GRACE_MS: i64 = 25 * 1000;
+        const AG_AUTH_IDLE_RACE_MS: i64 = 5 * 1000;
 
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        enum ThreadPhase {
+            Grace = 1,
+            Thinking = 2,
+            Tool = 3,
+            Generating = 4,
+        }
+        impl ThreadPhase {
+            fn as_str(self) -> &'static str {
+                match self {
+                    ThreadPhase::Generating => "generating",
+                    ThreadPhase::Tool => "tool",
+                    ThreadPhase::Thinking => "thinking",
+                    ThreadPhase::Grace => "grace",
+                }
+            }
+        }
+
+        struct ThreadAcc {
+            agent: Option<String>,
+            phase: ThreadPhase,
+            tool_name: Option<String>,
+            live_tps: f64,
+            elapsed_ms: i64,
+            strict: bool,
+        }
+
+        struct RootAcc {
+            source: String,
+            main: Option<ThreadAcc>,
+            subagents: HashMap<String, ThreadAcc>,
+        }
+
+        fn upsert_thread(
+            by_root: &mut HashMap<String, RootAcc>,
+            source: &str,
+            root_sid: String,
+            raw_sid: String,
+            is_subagent: bool,
+            agent: Option<String>,
+            phase: ThreadPhase,
+            tool_name: Option<String>,
+            live_tps: f64,
+            elapsed_ms: i64,
+            strict: bool,
+        ) {
+            let root = by_root.entry(root_sid).or_insert_with(|| RootAcc {
+                source: source.to_string(),
+                main: None,
+                subagents: HashMap::new(),
+            });
+            let slot = if is_subagent {
+                root.subagents.entry(raw_sid).or_insert(ThreadAcc {
+                    agent: None,
+                    phase,
+                    tool_name: None,
+                    live_tps: 0.0,
+                    elapsed_ms: 0,
+                    strict: false,
+                })
+            } else {
+                root.main.get_or_insert(ThreadAcc {
+                    agent: None,
+                    phase,
+                    tool_name: None,
+                    live_tps: 0.0,
+                    elapsed_ms: 0,
+                    strict: false,
+                })
+            };
+            if phase > slot.phase {
+                slot.phase = phase;
+            }
+            if slot.agent.is_none() && agent.is_some() {
+                slot.agent = agent;
+            }
+            if tool_name.is_some() && (slot.tool_name.is_none() || phase >= ThreadPhase::Tool) {
+                slot.tool_name = tool_name;
+            }
+            slot.live_tps += live_tps;
+            slot.elapsed_ms = slot.elapsed_ms.max(elapsed_ms);
+            slot.strict |= strict;
+        }
+
+        let ag_auth_available =
+            filter.includes(SourceId::Antigravity) && self.ag_live.available;
+        let ag_auth_ids: HashSet<String> = if ag_auth_available {
+            self.ag_live
+                .active
+                .iter()
+                .map(|s| format!("ag:{}", s.session_id))
+                .collect()
+        } else {
+            HashSet::new()
+        };
+
+        // Step A: 收集有效吐字在途（in_flight）
         let mut live_in_flight: Vec<(usize, InFlightRow)> = Vec::new();
         for (pidx, part) in self.partitions.iter().enumerate() {
             if !filter.includes(part.part_id.source()) || part.in_flight.is_empty() {
@@ -2108,6 +2233,15 @@ impl AnalyticsEngine {
                 if superseded {
                     continue;
                 }
+                if part.part_id == PartId::Antigravity && ag_auth_available {
+                    if let Some(raw_sid) = part.raw_session_ids.get(inf.raw_session_idx as usize) {
+                        if !ag_auth_ids.contains(raw_sid)
+                            && now - inf.started_at > AG_AUTH_IDLE_RACE_MS
+                        {
+                            continue;
+                        }
+                    }
+                }
                 live_in_flight.push((pidx, inf));
             }
         }
@@ -2120,17 +2254,7 @@ impl AnalyticsEngine {
                 .or_insert_with(|| build_causal_model_rates(&self.partitions[pidx], now));
         }
 
-        struct LiveAcc {
-            source: String,
-            main_running: bool,
-            active_subagents: i64,
-            active_subagent_ids: BTreeSet<String>,
-            live_tps: f64,
-            subagent_tps: BTreeMap<String, f64>,
-            oldest_ms: i64,
-            is_grace: bool,
-        }
-        let mut by_root: HashMap<String, LiveAcc> = HashMap::new();
+        let mut by_root: HashMap<String, RootAcc> = HashMap::new();
 
         for (pidx, inf) in live_in_flight {
             let part = &self.partitions[pidx];
@@ -2142,6 +2266,11 @@ impl AnalyticsEngine {
                 .get(inf.raw_session_idx as usize)
                 .cloned()
                 .unwrap_or_else(|| root_sid.clone());
+            let agent = part
+                .raw_session_agents
+                .get(inf.raw_session_idx as usize)
+                .cloned()
+                .flatten();
             let elapsed = (now - inf.started_at).max(0);
             let (per_model, fallback_rate) = &rate_tables[&pidx];
             let (rate_tps, med_ttft_ms) = per_model
@@ -2154,33 +2283,117 @@ impl AnalyticsEngine {
             } else {
                 0.0
             };
+            upsert_thread(
+                &mut by_root,
+                part.part_id.source().as_str(),
+                root_sid.clone(),
+                raw_sid,
+                inf.is_subagent,
+                agent,
+                ThreadPhase::Generating,
+                None,
+                thread_tps,
+                elapsed,
+                true,
+            );
+        }
 
-            let acc = by_root.entry(root_sid.clone()).or_insert_with(|| LiveAcc {
-                source: part.part_id.source().as_str().to_string(),
-                main_running: false,
-                active_subagents: 0,
-                active_subagent_ids: BTreeSet::new(),
-                live_tps: 0.0,
-                subagent_tps: BTreeMap::new(),
-                oldest_ms: 0,
-                is_grace: false,
-            });
-            acc.oldest_ms = acc.oldest_ms.max(elapsed);
-            acc.live_tps += thread_tps;
-            if inf.is_subagent {
-                acc.active_subagents += 1;
-                acc.active_subagent_ids.insert(raw_sid.clone());
-                *acc.subagent_tps.entry(raw_sid).or_insert(0.0) += thread_tps;
-            } else {
-                acc.main_running = true;
+        // Step B: 全源工具执行态（active_tools），覆盖跑工具超过宽限期的所有对话/子智能体
+        for part in &self.partitions {
+            if !filter.includes(part.part_id.source()) || part.active_tools.is_empty() {
+                continue;
+            }
+            let hi_now = part.rows.partition_point(|r| r.started_at <= now);
+            for &tool in &part.active_tools {
+                if tool.started_at <= 0
+                    || tool.started_at > now
+                    || now - tool.started_at > MAX_ACTIVE_TOOL_MS
+                {
+                    continue;
+                }
+                let Some(root_sid) = part.root_session_ids.get(tool.root_session_idx as usize)
+                else {
+                    continue;
+                };
+                let raw_sid = part
+                    .raw_session_ids
+                    .get(tool.raw_session_idx as usize)
+                    .cloned()
+                    .unwrap_or_else(|| root_sid.clone());
+                if part.part_id == PartId::Antigravity
+                    && ag_auth_available
+                    && !ag_auth_ids.contains(&raw_sid)
+                {
+                    continue;
+                }
+                // 防僵死守卫：若同会话已有更晚落库的模型调用（容忍 1.5s 抖动），说明工具早已结束
+                let lo_after = part.rows[..hi_now]
+                    .partition_point(|r| r.started_at <= tool.started_at.saturating_add(1_500));
+                let superseded = part.rows[lo_after..hi_now]
+                    .iter()
+                    .any(|r| r.raw_session_idx == tool.raw_session_idx);
+                if superseded {
+                    continue;
+                }
+                let tool_name = part.tool_names.get(tool.tool_name_idx as usize).cloned();
+                let agent = part
+                    .raw_session_agents
+                    .get(tool.raw_session_idx as usize)
+                    .cloned()
+                    .flatten();
+                let is_sub = tool.is_subagent || raw_sid != *root_sid;
+                upsert_thread(
+                    &mut by_root,
+                    part.part_id.source().as_str(),
+                    root_sid.clone(),
+                    raw_sid,
+                    is_sub,
+                    agent,
+                    ThreadPhase::Tool,
+                    tool_name,
+                    0.0,
+                    (now - tool.started_at).max(0),
+                    true,
+                );
             }
         }
 
-        // L2 工具执行间隙 15s 宽限期：最近 15s 刚落库完成的根会话保持静默呼吸与慢扫光
+        // Step C: Antigravity 权威运行态（覆盖未吐字/思考等首字/刚启动子智能体，10/10 零漏算）
+        if ag_auth_available {
+            for s in &self.ag_live.active {
+                let raw_sid = format!("ag:{}", s.session_id);
+                let root_sid = format!("ag:{}", s.root_session_id);
+                let elapsed = if s.last_activity_ms > 0 {
+                    (now - s.last_activity_ms).max(0)
+                } else {
+                    0
+                };
+                upsert_thread(
+                    &mut by_root,
+                    SourceId::Antigravity.as_str(),
+                    root_sid,
+                    raw_sid,
+                    s.is_subagent,
+                    s.agent.clone(),
+                    ThreadPhase::Thinking,
+                    None,
+                    0.0,
+                    elapsed,
+                    true,
+                );
+            }
+        }
+
+        // Step D: 非权威源按线程独立 L2 宽限期（25s）：
+        // 已有权威状态表的 Antigravity 不再走猜测宽限期，彻底消除结束后的拖尾闪烁；
+        // 其他源按 raw_sid 独立判断，同根会话下其余处于间隙的子智能体不再被跳过。
         let grace_floor = now - GRACE_MS;
         let scan_floor = now - MAX_INFLIGHT_MS;
         for part in &self.partitions {
             if !filter.includes(part.part_id.source()) || part.rows.is_empty() {
+                continue;
+            }
+            if part.part_id == PartId::Antigravity && ag_auth_available {
                 continue;
             }
             let lo = part.rows.partition_point(|r| r.started_at < scan_floor);
@@ -2196,39 +2409,119 @@ impl AnalyticsEngine {
                 let Some(root_sid) = part.root_session_ids.get(r.root_session_idx as usize) else {
                     continue;
                 };
-                if by_root.contains_key(root_sid) {
-                    continue;
+                let raw_sid = part
+                    .raw_session_ids
+                    .get(r.raw_session_idx as usize)
+                    .cloned()
+                    .unwrap_or_else(|| root_sid.clone());
+                let is_sub = raw_sid != *root_sid;
+                if let Some(root) = by_root.get(root_sid) {
+                    let already_present = if is_sub {
+                        root.subagents.contains_key(&raw_sid)
+                    } else {
+                        root.main.is_some()
+                    };
+                    if already_present {
+                        continue;
+                    }
                 }
-                by_root.insert(
+                let agent = part
+                    .raw_session_agents
+                    .get(r.raw_session_idx as usize)
+                    .cloned()
+                    .flatten();
+                upsert_thread(
+                    &mut by_root,
+                    part.part_id.source().as_str(),
                     root_sid.clone(),
-                    LiveAcc {
-                        source: part.part_id.source().as_str().to_string(),
-                        main_running: true,
-                        active_subagents: 0,
-                        active_subagent_ids: BTreeSet::new(),
-                        live_tps: 0.0,
-                        subagent_tps: BTreeMap::new(),
-                        oldest_ms: (now - end).max(0),
-                        is_grace: true,
-                    },
+                    raw_sid,
+                    is_sub,
+                    agent,
+                    ThreadPhase::Grace,
+                    None,
+                    0.0,
+                    (now - end).max(0),
+                    false,
                 );
             }
         }
 
         let mut sessions: Vec<LiveSessionStatus> = by_root
             .into_iter()
-            .map(|(root_session_id, a)| LiveSessionStatus {
-                root_session_id,
-                source: a.source,
-                main_running: a.main_running,
-                active_subagents: a.active_subagents,
-                active_subagent_ids: a.active_subagent_ids.into_iter().collect(),
-                live_tps: a.live_tps,
-                subagent_tps: a.subagent_tps,
-                oldest_ms: a.oldest_ms,
-                is_grace: a.is_grace,
+            .map(|(root_session_id, root)| {
+                let main_running = root.main.is_some();
+                let mut live_tps = root.main.as_ref().map(|m| m.live_tps).unwrap_or(0.0);
+                let mut oldest_ms = root.main.as_ref().map(|m| m.elapsed_ms).unwrap_or(0);
+                let mut has_strict = root.main.as_ref().map(|m| m.strict).unwrap_or(false);
+                let mut subagent_tps: BTreeMap<String, f64> = BTreeMap::new();
+                let mut generating_subagents = 0i64;
+                let mut subagents: Vec<LiveSubagentStatus> = Vec::with_capacity(root.subagents.len());
+
+                for (sid, t) in root.subagents {
+                    live_tps += t.live_tps;
+                    oldest_ms = oldest_ms.max(t.elapsed_ms);
+                    has_strict |= t.strict;
+                    if t.phase == ThreadPhase::Generating {
+                        generating_subagents += 1;
+                    }
+                    if t.live_tps > 0.0 || t.phase == ThreadPhase::Generating {
+                        subagent_tps.insert(sid.clone(), t.live_tps);
+                    }
+                    subagents.push(LiveSubagentStatus {
+                        session_id: sid,
+                        agent: t.agent,
+                        phase: t.phase.as_str().to_string(),
+                        tool_name: t.tool_name,
+                        live_tps: t.live_tps,
+                        elapsed_ms: t.elapsed_ms,
+                    });
+                }
+                subagents.sort_by(|a, b| {
+                    let rank = |p: &str| match p {
+                        "generating" => 4,
+                        "tool" => 3,
+                        "thinking" => 2,
+                        _ => 1,
+                    };
+                    rank(&b.phase)
+                        .cmp(&rank(&a.phase))
+                        .then_with(|| {
+                            b.live_tps
+                                .partial_cmp(&a.live_tps)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                        .then_with(|| a.agent.cmp(&b.agent))
+                        .then_with(|| a.session_id.cmp(&b.session_id))
+                });
+
+                let active_subagents = subagents.len() as i64;
+                let active_subagent_ids: Vec<String> =
+                    subagents.iter().map(|s| s.session_id.clone()).collect();
+                let main_phase = match &root.main {
+                    Some(m) => m.phase.as_str().to_string(),
+                    None if active_subagents > 0 => "waiting_subagents".to_string(),
+                    None => "idle".to_string(),
+                };
+                let main_tool_name = root.main.as_ref().and_then(|m| m.tool_name.clone());
+
+                LiveSessionStatus {
+                    root_session_id,
+                    source: root.source,
+                    main_running,
+                    active_subagents,
+                    generating_subagents,
+                    active_subagent_ids,
+                    main_phase,
+                    main_tool_name,
+                    subagents,
+                    live_tps,
+                    subagent_tps,
+                    oldest_ms,
+                    is_grace: !has_strict,
+                }
             })
             .collect();
+
         sessions.sort_by(|a, b| {
             a.is_grace
                 .cmp(&b.is_grace)
@@ -2237,6 +2530,7 @@ impl AnalyticsEngine {
                         .partial_cmp(&a.live_tps)
                         .unwrap_or(std::cmp::Ordering::Equal)
                 })
+                .then_with(|| b.active_subagents.cmp(&a.active_subagents))
                 .then_with(|| b.oldest_ms.cmp(&a.oldest_ms))
         });
 
@@ -2289,11 +2583,39 @@ impl AnalyticsEngine {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty() && *s != "all");
-        let model_pat = filters
-            .model
-            .as_deref()
-            .map(|s| s.trim().to_lowercase())
-            .filter(|s| !s.is_empty());
+        let exact_models: Option<HashSet<String>> = filters.models.as_ref().and_then(|list| {
+            let set: HashSet<String> = list
+                .iter()
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if set.is_empty() {
+                None
+            } else {
+                Some(set)
+            }
+        });
+        let model_pat = if exact_models.is_some() {
+            None
+        } else {
+            filters
+                .model
+                .as_deref()
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| !s.is_empty())
+        };
+        let exact_providers: Option<HashSet<String>> = filters.providers.as_ref().and_then(|list| {
+            let set: HashSet<String> = list
+                .iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if set.is_empty() {
+                None
+            } else {
+                Some(set)
+            }
+        });
         let proj_pat = filters
             .project
             .as_deref()
@@ -2317,13 +2639,26 @@ impl AnalyticsEngine {
             if n_roots == 0 {
                 continue;
             }
-            let model_ok: Vec<bool> = match &model_pat {
-                Some(pat) => part
-                    .models
+            let model_ok: Vec<bool> = if let Some(set) = &exact_models {
+                part.models
+                    .iter()
+                    .map(|m| set.contains(&m.to_lowercase()))
+                    .collect()
+            } else if let Some(pat) = &model_pat {
+                part.models
                     .iter()
                     .map(|m| m.to_lowercase().contains(pat))
+                    .collect()
+            } else {
+                vec![true; part.models.len()]
+            };
+            let prov_ok: Vec<bool> = match &exact_providers {
+                Some(set) => part
+                    .providers
+                    .iter()
+                    .map(|p| set.contains(p.as_str()))
                     .collect(),
-                None => vec![true; part.models.len()],
+                None => vec![true; part.providers.len()],
             };
             let proj_ok: Vec<bool> = match &proj_pat {
                 Some(pat) => part
@@ -2355,8 +2690,18 @@ impl AnalyticsEngine {
                     if !status_ok {
                         continue;
                     }
-                    if !model_ok.get(r.model_idx as usize).copied().unwrap_or(false)
-                        || !proj_ok.get(r.project_idx as usize).copied().unwrap_or(false)
+                    if !model_ok
+                        .get(r.model_idx as usize)
+                        .copied()
+                        .unwrap_or(exact_models.is_none() && model_pat.is_none())
+                        || !prov_ok
+                            .get(r.provider_idx as usize)
+                            .copied()
+                            .unwrap_or(exact_providers.is_none())
+                        || !proj_ok
+                            .get(r.project_idx as usize)
+                            .copied()
+                            .unwrap_or(proj_pat.is_none())
                     {
                         continue;
                     }
@@ -2384,7 +2729,15 @@ impl AnalyticsEngine {
                             continue;
                         }
                     }
-                    if !model_ok.get(inf.model_idx as usize).copied().unwrap_or(false) {
+                    if !model_ok
+                        .get(inf.model_idx as usize)
+                        .copied()
+                        .unwrap_or(exact_models.is_none() && model_pat.is_none())
+                        || !prov_ok
+                            .get(inf.provider_idx as usize)
+                            .copied()
+                            .unwrap_or(exact_providers.is_none())
+                    {
                         continue;
                     }
                     // 防僵死二次守卫
@@ -2406,8 +2759,14 @@ impl AnalyticsEngine {
                 }
             }
 
-            // L2 宽限期活跃根会话：在 running 筛选下也命中（保证与运行中角标计数一致）
-            if status_filter == Some("running") && model_pat.is_none() && proj_pat.is_none() {
+            // 权威运行态 / 运行中工具 / L2 宽限期活跃根会话：
+            // 在 running 筛选（及无额外条件的全量置顶）下即使此刻无 in_flight 模型行也要命中，保证与运行中角标计数一致
+            let range_includes_now = range.to.map_or(true, |t| now <= t);
+            let no_extra_filters = exact_models.is_none()
+                && model_pat.is_none()
+                && exact_providers.is_none()
+                && proj_pat.is_none();
+            if status_filter == Some("running") && no_extra_filters {
                 for r in part.model_slice(range) {
                     if !r.has_session() || r.status != STATUS_COMPLETED {
                         continue;
@@ -2420,6 +2779,28 @@ impl AnalyticsEngine {
                             if r.started_at > local_last[ri] {
                                 local_last[ri] = r.started_at;
                             }
+                        }
+                    }
+                }
+                // 刚唤醒或尚无 completed 行的权威运行中根会话（只要范围包含当前时刻且已在索引会话表中登记）
+                if range_includes_now && !live_roots.is_empty() {
+                    for ri in 0..n_roots {
+                        let rid = &part.root_session_ids[ri];
+                        if !rid.is_empty() && live_roots.contains(rid.as_str()) {
+                            local_live[ri] = true;
+                            if local_last[ri] == i64::MIN {
+                                local_last[ri] = now;
+                            }
+                        }
+                    }
+                }
+            } else if status_filter.is_none() && no_extra_filters && range_includes_now && !live_roots.is_empty() {
+                for ri in 0..n_roots {
+                    let rid = &part.root_session_ids[ri];
+                    if !rid.is_empty() && live_roots.contains(rid.as_str()) {
+                        local_live[ri] = true;
+                        if local_last[ri] == i64::MIN {
+                            local_last[ri] = now;
                         }
                     }
                 }
@@ -3787,6 +4168,7 @@ fn load_partition(
     let mut proj_intern: HashMap<String, u32> = HashMap::new();
     let mut extra_roots: HashMap<String, u32> = HashMap::new();
     let mut extra_raws: HashMap<String, u32> = HashMap::new();
+    let mut raw_agent_map: HashMap<u32, String> = HashMap::new();
 
     // 预插入空字符串作为 project 0（供孤儿行占位）
     proj_intern.insert(String::new(), 0);
@@ -3836,6 +4218,12 @@ fn load_partition(
             if status_str == "running" {
                 let (_, raw_session_idx, root_session_idx, _) =
                     sessions.resolve(prefix, &sid, &mut extra_roots, &mut extra_raws);
+                if let Some(ref a) = agent {
+                    let trimmed = a.trim();
+                    if !trimmed.is_empty() && trimmed != "main" {
+                        raw_agent_map.insert(raw_session_idx, trimmed.to_string());
+                    }
+                }
                 let is_subagent = sessions
                     .by_id
                     .get(&sid)
@@ -3849,11 +4237,21 @@ fn load_partition(
                     model_intern.insert(part.models[idx as usize].clone(), idx);
                     idx
                 };
+                let prov_prefixed = format!("{prefix}{raw_prov}");
+                let provider_idx = if let Some(&idx) = prov_intern.get(&prov_prefixed) {
+                    idx
+                } else {
+                    let idx = part.providers.len() as u16;
+                    part.providers.push(prov_prefixed.clone());
+                    prov_intern.insert(prov_prefixed, idx);
+                    idx
+                };
                 part.in_flight.push(InFlightRow {
                     started_at,
                     raw_session_idx,
                     root_session_idx,
                     model_idx,
+                    provider_idx,
                     is_subagent,
                 });
                 continue;
@@ -3883,6 +4281,12 @@ fn load_partition(
 
             let (has_sess, raw_session_idx, root_session_idx, proj_dir_opt) =
                 sessions.resolve(prefix, &sid, &mut extra_roots, &mut extra_raws);
+            if let Some(ref a) = agent {
+                let trimmed = a.trim();
+                if !trimmed.is_empty() && trimmed != "main" {
+                    raw_agent_map.insert(raw_session_idx, trimmed.to_string());
+                }
+            }
             let project_idx = match proj_dir_opt {
                 Some(d) => {
                     if let Some(&idx) = proj_intern.get(d) {
@@ -4032,20 +4436,35 @@ fn load_partition(
                     model_intern.insert(part.models[idx as usize].clone(), idx);
                     idx
                 };
+                let prov_prefixed = "cc:anthropic".to_string();
+                let provider_idx = if let Some(&idx) = prov_intern.get(&prov_prefixed) {
+                    idx
+                } else {
+                    let idx = part.providers.len() as u16;
+                    part.providers.push(prov_prefixed.clone());
+                    prov_intern.insert(prov_prefixed, idx);
+                    idx
+                };
                 part.in_flight.push(InFlightRow {
                     started_at,
                     raw_session_idx,
                     root_session_idx,
                     model_idx,
+                    provider_idx,
                     is_subagent,
                 });
             }
         }
     }
 
-    // 加载 tool_usage
+    // 加载 tool_usage（顺手将极少数 status='running'/'pending' 行提取到 active_tools，CompactToolRow 体积零增长）
     let mut tool_intern: HashMap<String, u16> = HashMap::new();
-    let tu_sql = format!("SELECT tool_name, status, started_at, duration_ms FROM {tu_table}");
+    let has_tool_session = !matches!(part_id, PartId::ZcodeHistory | PartId::Hermes);
+    let tu_sql = if has_tool_session {
+        format!("SELECT tool_name, status, started_at, duration_ms, COALESCE(session_id, '') FROM {tu_table}")
+    } else {
+        format!("SELECT tool_name, status, started_at, duration_ms FROM {tu_table}")
+    };
     if let Ok(mut st) = conn.prepare(&tu_sql) {
         let mut q = st.query([])?;
         while let Some(r) = q.next()? {
@@ -4061,6 +4480,26 @@ fn load_partition(
                 tool_intern.insert(tool_name, idx);
                 idx
             };
+            if has_tool_session && (status_str == "running" || status_str == "pending") {
+                if let Ok(sid) = r.get::<_, String>(4) {
+                    if !sid.is_empty() {
+                        let (_, raw_session_idx, root_session_idx, _) =
+                            sessions.resolve(prefix, &sid, &mut extra_roots, &mut extra_raws);
+                        let is_subagent = sessions
+                            .by_id
+                            .get(&sid)
+                            .and_then(|x| x.0.as_ref())
+                            .is_some();
+                        part.active_tools.push(ActiveToolRow {
+                            started_at,
+                            raw_session_idx,
+                            root_session_idx,
+                            tool_name_idx,
+                            is_subagent,
+                        });
+                    }
+                }
+            }
             let status = match status_str.as_str() {
                 "error" => TOOL_STATUS_ERROR,
                 "cancelled" => TOOL_STATUS_CANCELLED,
@@ -4078,10 +4517,17 @@ fn load_partition(
     part.tools.sort_unstable_by_key(|r| r.started_at);
 
     // 反向索引 raw/root session idx -> 带前缀字符串（约数千项，供实时运行态秒级查表）
-    part.raw_session_ids = vec![String::new(); sessions.raw_ids.len() + extra_raws.len()];
+    let total_raws = sessions.raw_ids.len() + extra_raws.len();
+    part.raw_session_ids = vec![String::new(); total_raws];
     for (k, &idx) in sessions.raw_ids.iter().chain(extra_raws.iter()) {
         if let Some(slot) = part.raw_session_ids.get_mut(idx as usize) {
             *slot = k.clone();
+        }
+    }
+    part.raw_session_agents = vec![None; total_raws];
+    for (idx, a) in raw_agent_map {
+        if let Some(slot) = part.raw_session_agents.get_mut(idx as usize) {
+            *slot = Some(a);
         }
     }
     part.root_session_ids = vec![String::new(); sessions.root_ids.len() + extra_roots.len()];
@@ -4750,6 +5196,7 @@ mod tests {
             raw_session_idx: 10,
             root_session_idx: 10,
             model_idx: 0,
+            provider_idx: 0,
             is_subagent: false,
         });
         // 2) 陈旧僵死（已超 10min）-> 应过滤
@@ -4758,6 +5205,7 @@ mod tests {
             raw_session_idx: 11,
             root_session_idx: 11,
             model_idx: 0,
+            provider_idx: 0,
             is_subagent: false,
         });
         // 3) 已被同会话 99 更新请求推进覆盖 -> 应过滤
@@ -4766,6 +5214,7 @@ mod tests {
             raw_session_idx: 99,
             root_session_idx: 99,
             model_idx: 0,
+            provider_idx: 0,
             is_subagent: false,
         });
 
@@ -4819,6 +5268,7 @@ mod tests {
                 raw_session_idx: raw_idx,
                 root_session_idx: 0,
                 model_idx: 0,
+                provider_idx: 0,
                 is_subagent: true,
             });
         }
@@ -4841,6 +5291,100 @@ mod tests {
     }
 
     #[test]
+    fn request_log_page_ids_filters_exact_models_and_providers_in_hour_window() {
+        let mut engine = AnalyticsEngine::new();
+        let now = 20_000_000i64;
+        let part = &mut engine.partitions[PartId::ZcodeLive as usize];
+        part.models = vec![
+            "glm-5.3-flash".into(),
+            "ox-alpha".into(),
+            "glm-5.3-flash-thinking".into(),
+        ];
+        part.providers = vec!["zc:prov-a".into(), "zc:prov-b".into()];
+        part.projects = vec![String::new()];
+        part.root_session_ids = vec![
+            "zc:root-1".into(),
+            "zc:root-2".into(),
+            "zc:root-3".into(),
+        ];
+        part.raw_session_ids = part.root_session_ids.clone();
+
+        // 同一小时窗口 [10_000_000, 13_599_999] 内：
+        // root-1: ox-alpha @ prov-a (10_500_000)
+        // root-2: glm-5.3-flash-thinking @ prov-a (10_600_000) -> 精确模型不应被 glm-5.3-flash 串型匹配
+        // root-3: glm-5.3-flash @ prov-b (10_700_000)
+        // root-1 在下一小时也有一条 (14_000_000)
+        let mut r1 = make_row(10_500_000, 1000, Some(200), 100, 1, 0);
+        r1.root_session_idx = 0;
+        r1.provider_idx = 0;
+        let mut r2 = make_row(10_600_000, 1000, Some(200), 100, 2, 1);
+        r2.root_session_idx = 1;
+        r2.provider_idx = 0;
+        let mut r3 = make_row(10_700_000, 1000, Some(200), 100, 0, 2);
+        r3.root_session_idx = 2;
+        r3.provider_idx = 1;
+        let mut r4 = make_row(14_000_000, 1000, Some(200), 100, 0, 0);
+        r4.root_session_idx = 0;
+        r4.provider_idx = 0;
+        part.rows = vec![r1, r2, r3, r4];
+
+        let hour_range = Range {
+            from: Some(10_000_000),
+            to: Some(13_599_999),
+        };
+        let live = LiveSessionsSummary {
+            sampled_at: now,
+            total_active_threads: 0,
+            active_conversations: 0,
+            main_active_count: 0,
+            subagent_active_count: 0,
+            sessions: vec![],
+        };
+
+        // 1) 聚合别名精确集合 ["glm-5.3-flash", "ox-alpha"]：应命中 root-3 与 root-1，排除 root-2 (thinking)
+        let f_models = RequestLogFilters {
+            models: Some(vec!["GLM-5.3-FLASH".into(), "ox-alpha".into()]),
+            ..Default::default()
+        };
+        let (tot, ids) = engine
+            .query_request_log_page_ids(&hour_range, SourceFilter::All, &f_models, &live, 1, 15, now)
+            .unwrap();
+        assert_eq!(tot, 2);
+        assert_eq!(ids, vec!["zc:root-3", "zc:root-1"]);
+
+        // 2) 精确供应商 ["zc:prov-a"] + 精确模型 ["glm-5.3-flash", "ox-alpha"]：只命中 root-1
+        let f_both = RequestLogFilters {
+            models: Some(vec!["glm-5.3-flash".into(), "ox-alpha".into()]),
+            providers: Some(vec!["zc:prov-a".into()]),
+            ..Default::default()
+        };
+        let (tot2, ids2) = engine
+            .query_request_log_page_ids(&hour_range, SourceFilter::All, &f_both, &live, 1, 15, now)
+            .unwrap();
+        assert_eq!(tot2, 1);
+        assert_eq!(ids2, vec!["zc:root-1"]);
+
+        // 3) 下一小时窗口 [13_600_000, 17_199_999] 只命中 root-1
+        let next_hour = Range {
+            from: Some(13_600_000),
+            to: Some(17_199_999),
+        };
+        let (tot3, ids3) = engine
+            .query_request_log_page_ids(
+                &next_hour,
+                SourceFilter::All,
+                &RequestLogFilters::default(),
+                &live,
+                1,
+                15,
+                now,
+            )
+            .unwrap();
+        assert_eq!(tot3, 1);
+        assert_eq!(ids3, vec!["zc:root-1"]);
+    }
+
+    #[test]
     #[ignore = "benchmarks live Request Log fast path on real dsh-index.sqlite"]
     fn benchmark_live_request_log_fast_path() {
         let appdata = std::env::var("APPDATA").unwrap();
@@ -4855,9 +5399,20 @@ mod tests {
         let range = Range::default(); // ALL TIME (441k rows!)
         let filters = RequestLogFilters::default();
 
+        // 实测 Antigravity 权威运行态首次读取 & 缓存命中耗时（纯只读、零写盘、零分区重载）
+        let mut ag_indexer =
+            crate::antigravity::AntigravityIndexer::new(crate::antigravity::default_roots(), index_path.clone());
+        let ta0 = std::time::Instant::now();
+        let ag_live = ag_indexer.poll_live_states();
+        let ta1 = std::time::Instant::now();
+        let _ag_live_cached = ag_indexer.poll_live_states();
+        let ta2 = std::time::Instant::now();
+        engine.set_ag_live(ag_live.clone());
+
         let t0 = std::time::Instant::now();
         let live = engine.query_live_sessions(SourceFilter::All, now);
         let t1 = std::time::Instant::now();
+        let rate = engine.compute_token_rate(SourceFilter::All, 30, now);
         let pre = engine.query_request_log_page_ids(
             &range,
             SourceFilter::All,
@@ -4890,7 +5445,14 @@ mod tests {
             .filter(|r| !r.tools.is_empty())
             .count();
         eprintln!(
-            "ALL-TIME fast path: live={:?} page_ids={:?} open_idx={:?} fetch_15={:?} TOTAL={:?} | total_roots={} groups={} tools_steps={} active_threads={} (main={}, sub={})",
+            "AG live poll: cold={:?} cached={:?} available={} raw_active={}",
+            ta1 - ta0,
+            ta2 - ta1,
+            ag_live.available,
+            ag_live.active.len(),
+        );
+        eprintln!(
+            "ALL-TIME fast path: live={:?} page_ids={:?} open_idx={:?} fetch_15={:?} TOTAL={:?} | total_roots={} groups={} tools_steps={} active_threads={} (main={}, sub={}) | rate={:.1} tok/s (in_flight={})",
             t1 - t0,
             t2 - t1,
             t3 - t2,
@@ -4902,8 +5464,202 @@ mod tests {
             live.total_active_threads,
             live.main_active_count,
             live.subagent_active_count,
+            rate.active_tokens_per_sec,
+            rate.in_flight_requests,
         );
+        for s in &live.sessions {
+            eprintln!(
+                "  LIVE root={} src={} main_run={} phase={} tool={:?} subs={} (gen={}) tps={:.1} grace={}",
+                s.root_session_id,
+                s.source,
+                s.main_running,
+                s.main_phase,
+                s.main_tool_name,
+                s.active_subagents,
+                s.generating_subagents,
+                s.live_tps,
+                s.is_grace,
+            );
+        }
         assert!(resp.total > 0);
         assert_eq!(resp.groups.len(), 15);
+    }
+
+    #[test]
+    fn live_sessions_decouples_runtime_state_from_token_rate() {
+        let mut engine = AnalyticsEngine::new();
+        let now = 10_000_000i64;
+        let ag_part = &mut engine.partitions[PartId::Antigravity as usize];
+        ag_part.models.push("gemini-4-neon".into());
+        ag_part.tool_names.push("run_command".into());
+        // root 0 = swarm 父会话（自身 IDLE，旗下 10 个子智能体）
+        // root 1 = 正在跑 90s 长工具的主对话
+        // root 2 = 3 秒前刚结束的对话（权威库已标 IDLE，应立即收口不拖尾）
+        ag_part.root_session_ids = vec![
+            "ag:swarm-root".into(),
+            "ag:long-tool-main".into(),
+            "ag:just-finished".into(),
+        ];
+        ag_part.raw_session_ids = vec![
+            "ag:swarm-root".into(),      // 0
+            "ag:long-tool-main".into(),  // 1
+            "ag:just-finished".into(),   // 2
+            "ag:sub-1".into(),           // 3 (generating)
+            "ag:sub-2".into(),           // 4 (generating)
+            "ag:sub-3".into(),           // 5 (generating)
+            "ag:sub-4".into(),           // 6 (generating)
+            "ag:sub-5".into(),           // 7 (tool)
+            "ag:sub-6".into(),           // 8 (tool)
+            "ag:sub-7".into(),           // 9 (tool)
+            // sub-8, sub-9, sub-10 尚未入索引库，只存在于权威摘要中（thinking / 刚启动）
+        ];
+        ag_part.raw_session_agents = vec![
+            None,
+            None,
+            None,
+            Some("analyst-1".into()),
+            Some("analyst-2".into()),
+            Some("analyst-3".into()),
+            Some("analyst-4".into()),
+            Some("analyst-5".into()),
+            Some("analyst-6".into()),
+            Some("analyst-7".into()),
+        ];
+
+        // 历史已完成样本：100 tok/s，TTFT 4s
+        ag_part.rows.push(make_row(now - 300_000, 14_000, Some(4_000), 1_000, 0, 0));
+        // just-finished 3 秒前刚完成（权威库已标 IDLE，不应进 L2）
+        let mut fin_row = make_row(now - 13_000, 10_000, Some(4_000), 500, 0, 2);
+        fin_row.root_session_idx = 2;
+        ag_part.rows.push(fin_row);
+        ag_part.rows.sort_unstable_by_key(|r| r.started_at);
+
+        // 仅 4 个子智能体正在吐字（in_flight）
+        for raw_idx in [3u32, 4, 5, 6] {
+            ag_part.in_flight.push(InFlightRow {
+                started_at: now - 30_000,
+                raw_session_idx: raw_idx,
+                root_session_idx: 0,
+                model_idx: 0,
+                provider_idx: 0,
+                is_subagent: true,
+            });
+        }
+        // 3 个子智能体 + 1 个主对话正在执行长工具（90s > 15s）
+        for raw_idx in [7u32, 8, 9] {
+            ag_part.active_tools.push(ActiveToolRow {
+                started_at: now - 45_000,
+                raw_session_idx: raw_idx,
+                root_session_idx: 0,
+                tool_name_idx: 0,
+                is_subagent: true,
+            });
+        }
+        ag_part.active_tools.push(ActiveToolRow {
+            started_at: now - 90_000,
+            raw_session_idx: 1,
+            root_session_idx: 1,
+            tool_name_idx: 0,
+            is_subagent: false,
+        });
+
+        // 注入 Antigravity 权威快照：10 个子智能体 + 1 个主对话全 RUNNING，just-finished 已 IDLE
+        let mut ag_active = Vec::new();
+        for i in 1..=10 {
+            ag_active.push(crate::antigravity::AgLiveSession {
+                session_id: format!("sub-{i}"),
+                root_session_id: "swarm-root".into(),
+                is_subagent: true,
+                agent: Some(format!("analyst-{i}")),
+                last_activity_ms: now - 2_000,
+            });
+        }
+        ag_active.push(crate::antigravity::AgLiveSession {
+            session_id: "long-tool-main".into(),
+            root_session_id: "long-tool-main".into(),
+            is_subagent: false,
+            agent: None,
+            last_activity_ms: now - 5_000,
+        });
+        engine.set_ag_live(crate::antigravity::AgLiveSnapshot {
+            available: true,
+            active: ag_active,
+            summaries_mtime_ms: now - 1_000,
+        });
+
+        // 1) 请求日志运行态：全部 10 子 + 1 主，just-finished 立刻收口
+        let live = engine.query_live_sessions(SourceFilter::Antigravity, now);
+        assert_eq!(live.active_conversations, 2);
+        assert_eq!(live.main_active_count, 1);
+        assert_eq!(live.subagent_active_count, 10);
+        assert_eq!(live.total_active_threads, 11);
+        assert!(live.sessions.iter().all(|s| s.root_session_id != "ag:just-finished"));
+
+        let swarm = live
+            .sessions
+            .iter()
+            .find(|s| s.root_session_id == "ag:swarm-root")
+            .unwrap();
+        assert!(!swarm.main_running);
+        assert_eq!(swarm.main_phase, "waiting_subagents");
+        assert_eq!(swarm.active_subagents, 10);
+        assert_eq!(swarm.generating_subagents, 4);
+        assert_eq!(swarm.subagents.len(), 10);
+        assert_eq!(swarm.subagents.iter().filter(|s| s.phase == "tool").count(), 3);
+        assert_eq!(swarm.subagents.iter().filter(|s| s.phase == "thinking").count(), 3);
+        // 吞吐只汇总真正在吐字的 4 路（约 4 × 100 = 400），不被 6 路非吐字虚拉
+        assert!(swarm.live_tps > 350.0 && swarm.live_tps < 450.0, "got {}", swarm.live_tps);
+
+        let tool_main = live
+            .sessions
+            .iter()
+            .find(|s| s.root_session_id == "ag:long-tool-main")
+            .unwrap();
+        assert!(tool_main.main_running);
+        assert_eq!(tool_main.main_phase, "tool");
+        assert_eq!(tool_main.main_tool_name.as_deref(), Some("run_command"));
+        assert!(!tool_main.is_grace);
+
+        // 2) 顶栏 Token 流速完全不受 active_tools / ag_live 污染：in_flight 严格只有 4 条
+        let rate = engine.compute_token_rate(SourceFilter::Antigravity, 30, now);
+        assert_eq!(rate.in_flight_requests, 4);
+    }
+
+    #[test]
+    fn live_sessions_l2_grace_tracks_subagents_independently() {
+        let mut engine = AnalyticsEngine::new();
+        let now = 9_000_000i64;
+        let dsh_part = &mut engine.partitions[PartId::Dsh as usize];
+        dsh_part.models.push("deepseek-v4".into());
+        dsh_part.root_session_ids = vec!["dsh:root-1".into()];
+        dsh_part.raw_session_ids = vec![
+            "dsh:root-1".into(),
+            "dsh:sub-gen".into(),
+            "dsh:sub-gap-1".into(),
+            "dsh:sub-gap-2".into(),
+        ];
+
+        // sub-gen 正在吐字；sub-gap-1 / sub-gap-2 分别在 10s、20s 前完成一步（都在 25s L2 宽限内）
+        let mut g1 = make_row(now - 20_000, 10_000, Some(2_000), 800, 0, 2);
+        g1.root_session_idx = 0;
+        let mut g2 = make_row(now - 30_000, 10_000, Some(2_000), 800, 0, 3);
+        g2.root_session_idx = 0;
+        dsh_part.rows = vec![g2, g1];
+        dsh_part.in_flight.push(InFlightRow {
+            started_at: now - 15_000,
+            raw_session_idx: 1,
+            root_session_idx: 0,
+            model_idx: 0,
+            provider_idx: 0,
+            is_subagent: true,
+        });
+
+        let live = engine.query_live_sessions(SourceFilter::Dsh, now);
+        assert_eq!(live.active_conversations, 1);
+        let root = &live.sessions[0];
+        assert!(!root.is_grace);
+        assert_eq!(root.active_subagents, 3);
+        assert_eq!(root.generating_subagents, 1);
+        assert_eq!(root.subagents.iter().filter(|s| s.phase == "grace").count(), 2);
     }
 }

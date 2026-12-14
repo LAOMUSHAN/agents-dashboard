@@ -6,7 +6,7 @@ import {
   type FocusEvent as ReactFocusEvent,
   type MouseEvent as ReactMouseEvent,
 } from "react";
-import { CalendarDays, ChevronDown, Loader2, X } from "lucide-react";
+import { ArrowUpRight, CalendarDays, ChevronDown, Loader2, X } from "lucide-react";
 import type { HeatCell } from "../../shared/types";
 import type { Committed } from "../data/committed";
 import type { ViewRequest } from "../data/requests";
@@ -14,9 +14,16 @@ import { fmtTokens } from "../format";
 import { useTodayStart } from "../hooks/useTodayStart";
 import { DAY_MS, addDays, startOfDay, startOfMonth, startOfWeek } from "../lib/day";
 import { buildOklabCssGradient } from "../lib/fluidBarRenderer";
-import { SOURCE_ORDER, sourceColorVar, sourceLabel } from "../lib/sourceRegistry";
-import { describeAxisBucket } from "../lib/trendGranularity";
+import { SOURCE_ORDER, isSourceId, sourceColorVar, sourceLabel } from "../lib/sourceRegistry";
+import {
+  dayHourToTimeRange,
+  dayToTimeRange,
+  describeAxisBucket,
+  resolveSnapshotBounds,
+  type DrillTimeRange,
+} from "../lib/trendGranularity";
 import { useResolvedTheme, type ResolvedTheme } from "../theme";
+import type { RequestLogDrillFilter } from "./RequestLog";
 import { ChartMetric, ChartMetricsStrip } from "./ui/chart-metrics";
 import { barScale } from "./ui/data-viz";
 import { FluidBarChart, type FluidBarItem } from "./ui/fluid-bar-chart";
@@ -36,6 +43,8 @@ type TipBase = {
   share: number;
   shareRange: number;
   shareLabel: string;
+  /** 可下钻的精确时间区间；合计行不设此字段（仅看数不跳转），0 Token 格设为 null */
+  drillRange?: DrillTimeRange | null;
 };
 type CellTip = TipBase & {
   left: number;
@@ -210,14 +219,18 @@ function HeatTip({
   tip,
   expanded,
   onClose,
+  onDrill,
 }: {
   tip: CellTip;
   expanded?: boolean;
   onClose?: () => void;
+  onDrill?: (sourceId?: string) => void;
 }) {
   const breakdown = sortedSourceBreakdown(tip.bySource);
+  const canDrill = Boolean(expanded && onDrill && tip.drillRange && tip.tokens > 0);
+  const isEmptyDrillable = Boolean(expanded && tip.drillRange === null && tip.tokens <= 0);
   return (
-    <HintCard className={cn("relative", expanded ? "w-[232px]" : "w-[214px]")}>
+    <HintCard className={cn("relative", expanded ? "w-[238px]" : "w-[214px]")}>
       {expanded && (
         <button
           type="button"
@@ -237,9 +250,9 @@ function HeatTip({
       </div>
       <div className="mt-1 text-[10.5px] tabular-nums text-muted-foreground">{tip.time}</div>
 
-      {/* 按来源占比拆解：清楚印证柱体/格子的融合色 */}
+      {/* 按来源占比拆解：清楚印证柱体/格子的融合色；固定态下若支持下钻可直接点来源行查看对应日志 */}
       {breakdown.length > 0 && (
-        <div className="mt-2 space-y-1 border-t border-border/50 pt-2">
+        <div className="mt-2 space-y-0.5 border-t border-border/50 pt-2">
           {breakdown.length > 1 && (
             <div className="mb-1.5 flex h-1.5 w-full overflow-hidden rounded-full bg-accent/60">
               {breakdown.map((b) => (
@@ -253,16 +266,37 @@ function HeatTip({
               ))}
             </div>
           )}
-          {breakdown.map((b) => (
-            <div key={b.id} className="flex items-center gap-1.5 text-[10.5px]">
-              <span className="size-1.5 shrink-0 rounded-full" style={{ background: b.color }} />
-              <span className="text-muted-foreground">{b.label}</span>
-              <span className="ml-auto font-mono tabular-nums text-foreground">{fmtTokens(b.value)}</span>
-              <span className="w-[34px] text-right font-mono text-[10px] tabular-nums text-muted-foreground">
-                {fmtPct(b.share)}
-              </span>
-            </div>
-          ))}
+          {breakdown.map((b) =>
+            canDrill && breakdown.length > 1 ? (
+              <button
+                key={b.id}
+                type="button"
+                onClick={() => onDrill?.(b.id)}
+                title={`查看 ${b.label} 在 ${tip.drillRange?.label} 的请求日志`}
+                className="group/row flex w-full items-center gap-1.5 rounded-md px-1 py-0.5 text-left text-[10.5px] transition-colors hover:bg-accent/70"
+              >
+                <span className="size-1.5 shrink-0 rounded-full" style={{ background: b.color }} />
+                <span className="text-muted-foreground group-hover/row:text-foreground">{b.label}</span>
+                <span className="ml-auto font-mono tabular-nums text-foreground">{fmtTokens(b.value)}</span>
+                <span className="w-[34px] text-right font-mono text-[10px] tabular-nums text-muted-foreground">
+                  {fmtPct(b.share)}
+                </span>
+                <ArrowUpRight
+                  size={11}
+                  className="shrink-0 text-muted-foreground opacity-0 transition-opacity group-hover/row:opacity-100"
+                />
+              </button>
+            ) : (
+              <div key={b.id} className="flex items-center gap-1.5 py-0.5 text-[10.5px]">
+                <span className="size-1.5 shrink-0 rounded-full" style={{ background: b.color }} />
+                <span className="text-muted-foreground">{b.label}</span>
+                <span className="ml-auto font-mono tabular-nums text-foreground">{fmtTokens(b.value)}</span>
+                <span className="w-[34px] text-right font-mono text-[10px] tabular-nums text-muted-foreground">
+                  {fmtPct(b.share)}
+                </span>
+              </div>
+            ),
+          )}
         </div>
       )}
 
@@ -279,6 +313,23 @@ function HeatTip({
           <span className="tabular-nums text-foreground">{fmtPct(tip.share)}</span>
         </div>
       )}
+
+      {canDrill && (
+        <button
+          type="button"
+          data-drill-action=""
+          onClick={() => onDrill?.()}
+          className="mt-2 flex w-full items-center justify-between gap-1.5 rounded-md border border-border/60 bg-accent/55 px-2 py-1 text-[10.5px] font-medium text-foreground transition-colors hover:border-clay/40 hover:bg-clay/12 hover:text-clay"
+        >
+          <span className="truncate">再点一次或点此查看日志</span>
+          <ArrowUpRight size={12} className="shrink-0 opacity-80" />
+        </button>
+      )}
+      {isEmptyDrillable && (
+        <div className="mt-2 border-t border-border/40 pt-1.5 text-[10px] text-muted-foreground/80">
+          该时段无请求记录
+        </div>
+      )}
     </HintCard>
   );
 }
@@ -287,10 +338,12 @@ function TipLayer({
   tip,
   expanded,
   onClose,
+  onDrill,
 }: {
   tip: CellTip;
   expanded?: boolean;
   onClose?: () => void;
+  onDrill?: (sourceId?: string) => void;
 }) {
   const origin = `${tip.placement === "top" ? "bottom" : "top"} ${
     tip.align === "left" ? "left" : tip.align === "right" ? "right" : "center"
@@ -315,7 +368,7 @@ function TipLayer({
         key={expanded ? tip.cellKey : "hover"}
         style={{ transformOrigin: origin }}
       >
-        <HeatTip tip={tip} expanded={expanded} onClose={onClose} />
+        <HeatTip tip={tip} expanded={expanded} onClose={onClose} onDrill={onDrill} />
       </div>
     </div>
   );
@@ -550,14 +603,22 @@ function Empty({ label }: { label: string }) {
 export function ActivityHeatmap({
   snapshot,
   pending = false,
+  dataUpdatedAt = 0,
+  onDrillToLog,
 }: {
   snapshot: Committed<ViewRequest, HeatCell[]>;
   /** 新范围的请求已发出、数据未到：面板继续显示旧快照，只给一个轻提示 */
   pending?: boolean;
+  dataUpdatedAt?: number;
+  onDrillToLog?: (filter: RequestLogDrillFilter) => void;
 }) {
   const theme = useResolvedTheme();
   const { request, data: cells } = snapshot;
   const { preset, range, customFrom, customTo } = request;
+  const snapshotBounds = useMemo(
+    () => resolveSnapshotBounds(range, dataUpdatedAt),
+    [range, dataUpdatedAt],
+  );
   // 「今天」锚点跟随快照，而不是墙钟：跨零点时新的一天先到、数据后到，
   // 若直接用当前时间，旧快照会被套进新一天的窗口（出现整行空数据）。
   // 只有范围本身不带日期锚点的「全部/自定义」才用共享日界时钟。
@@ -870,11 +931,33 @@ export function ActivityHeatmap({
     if (tip) setHover(tip);
   };
 
+  const executeDrill = (rangeObj: DrillTimeRange, sourceId?: string) => {
+    if (!onDrillToLog) return;
+    setPinned(null);
+    setHover(null);
+    const src = sourceId && isSourceId(sourceId) ? sourceId : undefined;
+    onDrillToLog({
+      timeRange: rangeObj,
+      sourceOverride: src,
+      label: src ? `${sourceLabel(src)} · ${rangeObj.label}` : rangeObj.label,
+    });
+  };
+
   const onPin: PinFn = (e, base, anchor) => {
+    if (pinned && pinned.cellKey === base.cellKey) {
+      // 合计行（drillRange === undefined）与 0 Token 格维持“再点取消固定”；
+      // 有效日期/小时格第二次点击直接跳转请求日志
+      if (base.drillRange && base.tokens > 0 && onDrillToLog) {
+        executeDrill(base.drillRange);
+        return;
+      }
+      setPinned(null);
+      return;
+    }
     const tip = makeTip(base, e, anchor);
     if (!tip) return;
     setHover(null);
-    setPinned((prev) => (prev?.cellKey === tip.cellKey ? null : tip));
+    setPinned(tip);
   };
 
   useEffect(() => {
@@ -907,6 +990,7 @@ export function ActivityHeatmap({
       share: dayTotal > 0 ? tokens / dayTotal : 0,
       shareRange: agg.total > 0 ? tokens / agg.total : 0,
       shareLabel: "占当日",
+      drillRange: tokens > 0 ? dayHourToTimeRange(key, hour, snapshotBounds) : null,
     };
   };
 
@@ -919,8 +1003,10 @@ export function ActivityHeatmap({
     share: agg.total > 0 ? tokens / agg.total : 0,
     shareRange: agg.total > 0 ? tokens / agg.total : 0,
     shareLabel: "占区间",
+    drillRange: tokens > 0 ? dayToTimeRange(key, snapshotBounds) : null,
   });
 
+  // 底部「合计」行是跨多天同小时汇总：仅固定小卡片看数，不设 drillRange、不触发跳转
   const totalTip = (hour: number, tokens: number): TipBase => ({
     cellKey: `total|${hour}`,
     label: "区间合计",
@@ -1230,7 +1316,18 @@ export function ActivityHeatmap({
         )}
 
         {hover && <TipLayer tip={hover} />}
-        {pinned && <TipLayer tip={pinned} expanded onClose={() => setPinned(null)} />}
+        {pinned && (
+          <TipLayer
+            tip={pinned}
+            expanded
+            onClose={() => setPinned(null)}
+            onDrill={
+              pinned.drillRange && onDrillToLog
+                ? (src) => executeDrill(pinned.drillRange!, src)
+                : undefined
+            }
+          />
+        )}
       </div>
     </Panel>
   );

@@ -540,6 +540,8 @@ mod tests {
         let done = &all.groups[1];
         assert_eq!(done.session_id, "zc:s-done");
         assert_eq!(done.requests.len(), 2);
+        assert_eq!(done.requests[0].seq, 1);
+        assert_eq!(done.requests[1].seq, 2);
         assert_eq!(done.requests[0].reasoning_tokens, 80);
         assert_eq!(done.requests[0].tools.len(), 2);
         assert_eq!(done.requests[0].tools[0].name, "run_command"); // 含错误的工具排在最前
@@ -567,6 +569,8 @@ mod tests {
         assert_eq!(errs.total, 1);
         assert_eq!(errs.groups[0].requests.len(), 1);
         assert_eq!(errs.groups[0].requests[0].status, "error");
+        // 按状态筛选只命中第 2 步，真实步骤序号仍保留为 #02 而非重排为 #01
+        assert_eq!(errs.groups[0].requests[0].seq, 2);
 
         // 按 search 筛选匹配 error_message
         let searched = crate::queries::get_request_log_filtered(
@@ -585,6 +589,83 @@ mod tests {
         .unwrap();
         assert_eq!(searched.total, 1);
         assert_eq!(searched.groups[0].session_id, "zc:s-done");
+
+        // 精确多模型匹配（含大小写不敏感）：不串型、且能命中 Claude 在途行
+        let by_models = crate::queries::get_request_log_filtered(
+            &conn,
+            &range,
+            1,
+            15,
+            &pricing,
+            &crate::types::RequestLogFilters {
+                models: Some(vec!["MODEL-A".into(), "claude-opus-5-5".into()]),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(by_models.total, 2);
+
+        // 精确供应商匹配：zc:p1 只命中 zcode 会话，过滤掉 Claude 在途
+        let by_provider = crate::queries::get_request_log_filtered(
+            &conn,
+            &range,
+            1,
+            15,
+            &pricing,
+            &crate::types::RequestLogFilters {
+                providers: Some(vec!["zc:p1".into()]),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(by_provider.total, 1);
+        assert_eq!(by_provider.groups[0].session_id, "zc:s-done");
+        assert_eq!(by_provider.groups[0].requests.len(), 2);
+
+        // 窄时间窗只命中 u1，排除 u2 与 Claude 在途
+        let narrow = crate::types::Range {
+            from: Some(now - 130_000),
+            to: Some(now - 90_000),
+        };
+        let by_window = crate::queries::get_request_log_filtered(
+            &conn,
+            &narrow,
+            1,
+            15,
+            &pricing,
+            &crate::types::RequestLogFilters::default(),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(by_window.total, 1);
+        assert_eq!(by_window.groups[0].requests.len(), 1);
+        assert_eq!(by_window.groups[0].requests[0].id, "zc:u1");
+
+        // 窄时间窗只命中第 2 步 u2，验证时间窗下钻后仍保留真实序号 #02
+        let narrow_u2 = crate::types::Range {
+            from: Some(now - 80_000),
+            to: Some(now - 40_000),
+        };
+        let by_window_u2 = crate::queries::get_request_log_filtered(
+            &conn,
+            &narrow_u2,
+            1,
+            15,
+            &pricing,
+            &crate::types::RequestLogFilters::default(),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(by_window_u2.total, 1);
+        assert_eq!(by_window_u2.groups[0].requests.len(), 1);
+        assert_eq!(by_window_u2.groups[0].requests[0].id, "zc:u2");
+        assert_eq!(by_window_u2.groups[0].requests[0].seq, 2);
 
         let _ = fs::remove_dir_all(&dir);
     }

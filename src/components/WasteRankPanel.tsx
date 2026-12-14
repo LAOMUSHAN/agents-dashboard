@@ -3,6 +3,7 @@ import type { ModelStat, ProjectStat, ProviderStat } from "../../shared/types";
 import { cn } from "@/lib/utils";
 import { fmtPercent, fmtTokens } from "../format";
 import { Panel } from "./ui/panel";
+import type { RequestLogDrillFilter } from "./RequestLog";
 import { Segmented } from "./ui/segmented";
 import {
   EmptyDash,
@@ -82,7 +83,7 @@ export function WasteRankPanel({
   projects: ProjectStat[];
   models: ModelStat[];
   providers: ProviderStat[];
-  onDrillToLog?: (filter: { project?: string; model?: string; label: string }) => void;
+  onDrillToLog?: (filter: RequestLogDrillFilter) => void;
 }) {
   const [dim, setDim] = useState<Dim>("project");
 
@@ -171,9 +172,17 @@ export function WasteRankPanel({
                   onClick={() => {
                     if (!canDrill || !onDrillToLog) return;
                     if (dim === "project") {
-                      onDrillToLog({ project: r.filterValue, label: `项目：${r.name}` });
+                      onDrillToLog({
+                        project: r.filterValue,
+                        projectLabel: r.name,
+                        label: `项目：${r.name}`,
+                      });
                     } else if (dim === "model") {
-                      onDrillToLog({ model: r.filterValue, label: `模型：${r.name}` });
+                      onDrillToLog({
+                        models: [r.filterValue],
+                        modelLabel: r.name,
+                        label: `模型：${r.name}`,
+                      });
                     }
                   }}
                 >

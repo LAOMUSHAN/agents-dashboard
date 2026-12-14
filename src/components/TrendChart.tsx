@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
-import { Loader2, X } from "lucide-react";
+import { ArrowUpRight, Loader2, X } from "lucide-react";
 import {
   CartesianGrid,
   ComposedChart,
@@ -16,17 +16,26 @@ import { dashboardKeys, dashboardViewKey } from "../data/dashboard";
 import type { DashboardRequest } from "../data/requests";
 import { fmtCostRaw, fmtShare, fmtSpeed, fmtTokens } from "../format";
 import { useChartPalette } from "../hooks/useChartPalette";
-import { SOURCE_ORDER, sourceColorHex, sourceColorVar, sourceLabel } from "../lib/sourceRegistry";
+import {
+  SOURCE_ORDER,
+  isSourceId,
+  sourceColorHex,
+  sourceColorVar,
+  sourceLabel,
+} from "../lib/sourceRegistry";
 import {
   GRANULARITY_SUB_LABEL,
+  bucketToTimeRange,
   describeAxisBucket,
   fmtAxisTickCompact,
   fmtBucketTooltip,
   inferGranularity,
   resolveGranularityConfig,
+  resolveSnapshotBounds,
   rollupTrendPoints,
 } from "../lib/trendGranularity";
 import { useResolvedTheme } from "../theme";
+import type { RequestLogDrillFilter } from "./RequestLog";
 import { ChartMetric, ChartMetricsStrip } from "./ui/chart-metrics";
 import { ChartTip } from "./ui/chart-tip";
 import { FluidBarChart, type FluidBarItem } from "./ui/fluid-bar-chart";
@@ -75,25 +84,73 @@ export function TrendChart({
   monthly,
   request,
   dataUpdatedAt = 0,
+  onDrillToLog,
 }: {
   points: TrendPoint[];
   monthly?: MonthPoint[];
   request?: DashboardRequest;
   dataUpdatedAt?: number;
+  onDrillToLog?: (filter: RequestLogDrillFilter) => void;
 }) {
   const theme = useResolvedTheme();
   const palette = useChartPalette();
   const [view, setView] = useState<View>("tokens");
   const [grainOverride, setGrainOverride] = useState<TrendGranularity | null>(null);
   const [hoveredSource, setHoveredSource] = useState<string | null>(null);
+  const lineWrapRef = useRef<HTMLDivElement>(null);
+  const [pinnedLine, setPinnedLine] = useState<{
+    bucket: string;
+    tipLabel: string;
+    x: number;
+    y: number;
+    entries: Array<{ id: string; label: string; color: string; value: number }>;
+  } | null>(null);
 
   const isBar = view === "tokens" || view === "cost";
+  const snapshotBounds = useMemo(
+    () => resolveSnapshotBounds(request?.range, dataUpdatedAt),
+    [request?.range, dataUpdatedAt],
+  );
+
+  const drillBucket = (bucket: string, sourceId?: string) => {
+    if (!onDrillToLog) return;
+    const timeRange = bucketToTimeRange(bucket, snapshotBounds);
+    if (!timeRange) return;
+    const src =
+      sourceId && isSourceId(sourceId) && request?.source === "all" ? sourceId : undefined;
+    setPinnedLine(null);
+    onDrillToLog({
+      timeRange,
+      sourceOverride: src,
+      label: src ? `${sourceLabel(src)} · ${timeRange.label}` : timeRange.label,
+    });
+  };
 
   const rangeKey = request ? dashboardViewKey(request) : "";
   useEffect(() => {
     setGrainOverride(null);
     setHoveredSource(null);
+    setPinnedLine(null);
   }, [rangeKey]);
+
+  // 折线钉选卡片：点图外或按 Esc 关闭
+  useEffect(() => {
+    if (!pinnedLine) return;
+    const onDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (target && lineWrapRef.current?.contains(target)) return;
+      setPinnedLine(null);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setPinnedLine(null);
+    };
+    document.addEventListener("pointerdown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("pointerdown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [pinnedLine]);
 
   const defaultBuckets = useMemo(() => points.map((p) => p.bucket), [points]);
   const granCfg = useMemo(
@@ -363,6 +420,7 @@ export function TrendChart({
               onChange={(next) => {
                 setGrainOverride(next === granCfg.defaultGranularity ? null : next);
                 setHoveredSource(null);
+                setPinnedLine(null);
               }}
             />
           )}
@@ -372,6 +430,7 @@ export function TrendChart({
             onChange={(next) => {
               setView(next);
               setHoveredSource(null);
+              setPinnedLine(null);
             }}
           />
         </div>
@@ -400,60 +459,200 @@ export function TrendChart({
                 value={`${speedActiveBuckets} / ${data.length}`}
               />
             </ChartMetricsStrip>
-            <ResponsiveContainer width="100%" height={286} className="px-1">
-              <ComposedChart data={speedRows} margin={{ top: 14, right: 48, bottom: 8, left: 0 }}>
-                <CartesianGrid stroke={palette.grid} strokeDasharray="2 6" strokeOpacity={0.65} vertical={false} />
-                <XAxis
-                  dataKey="tickLabel"
-                  tick={{ fill: palette.tick, fontSize: 11 }}
-                  tickLine={false}
-                  axisLine={{ stroke: palette.grid }}
-                  minTickGap={24}
-                />
-                <YAxis
-                  tickFormatter={(v) => fmtSpeed(v)}
-                  tick={{ fill: palette.tick, fontSize: 11 }}
-                  tickLine={false}
-                  axisLine={false}
-                  width={56}
-                />
-                <Tooltip
-                  cursor={{ stroke: palette.tick, strokeDasharray: "4 4", strokeOpacity: 0.6 }}
-                  content={({ active, payload }) => {
-                    const row = payload?.[0]?.payload as { tipLabel?: string } | undefined;
-                    const rows = (payload ?? [])
-                      .filter((p: any) => p.value != null)
-                      .sort((a: any, b: any) => b.value - a.value)
-                      .map((p: any) => ({
-                        key: p.name,
-                        color: p.stroke ?? p.color ?? p.fill,
-                        name: p.name,
-                        value: `${fmtSpeed(p.value)} tok/s`,
-                      }));
-                    return <ChartTip active={active} label={row?.tipLabel} rows={rows} />;
+            <div ref={lineWrapRef} className="relative px-1">
+              <ResponsiveContainer width="100%" height={286}>
+                <ComposedChart
+                  data={speedRows}
+                  margin={{ top: 14, right: 48, bottom: 8, left: 0 }}
+                  className={onDrillToLog ? "cursor-pointer" : undefined}
+                  onClick={(state: any) => {
+                    const idx = state?.activeTooltipIndex;
+                    if (typeof idx !== "number" || idx < 0 || idx >= speedRows.length) {
+                      setPinnedLine(null);
+                      return;
+                    }
+                    const row = speedRows[idx];
+                    const bucket = String(row.bucket ?? "");
+                    if (!bucket) return;
+                    const entries = speedSources
+                      .map((id) => ({
+                        id,
+                        label: sourceLabel(id),
+                        color: sourceColorVar(id),
+                        value: typeof row[id] === "number" ? (row[id] as number) : null,
+                      }))
+                      .filter(
+                        (e): e is { id: string; label: string; color: string; value: number } =>
+                          e.value != null && e.value > 0,
+                      )
+                      .sort((a, b) => b.value - a.value);
+
+                    if (pinnedLine && pinnedLine.bucket === bucket) {
+                      if (entries.length > 0 && onDrillToLog) {
+                        drillBucket(bucket);
+                      } else {
+                        setPinnedLine(null);
+                      }
+                      return;
+                    }
+                    const coord = state?.activeCoordinate as { x?: number; y?: number } | undefined;
+                    setPinnedLine({
+                      bucket,
+                      tipLabel: String(row.tipLabel ?? bucket),
+                      x: typeof coord?.x === "number" ? coord.x : 120,
+                      y: typeof coord?.y === "number" ? coord.y : 48,
+                      entries,
+                    });
                   }}
-                />
-                {speedSources.map((id) => {
-                  const color = sourceColorHex(id, theme);
-                  const dimmed = hoveredSource != null && hoveredSource !== id;
-                  const opacity = dimmed ? 0.2 : 0.95;
-                  return (
-                    <Line
-                      key={id}
-                      type="monotone"
-                      dataKey={(row: any) => row[id]}
-                      name={sourceLabel(id)}
-                      stroke={color}
-                      strokeWidth={hoveredSource === id ? 2.4 : 1.75}
-                      strokeOpacity={opacity}
-                      dot={isolatedDotOf(color, id, opacity, hoveredSource === id ? 3.5 : 3)}
-                      activeDot={{ r: 3.5, fill: color, stroke: "var(--cds-bg-surface)", strokeWidth: 1.5 }}
-                      isAnimationActive={false}
+                >
+                  <CartesianGrid stroke={palette.grid} strokeDasharray="2 6" strokeOpacity={0.65} vertical={false} />
+                  <XAxis
+                    dataKey="tickLabel"
+                    tick={{ fill: palette.tick, fontSize: 11 }}
+                    tickLine={false}
+                    axisLine={{ stroke: palette.grid }}
+                    minTickGap={24}
+                  />
+                  <YAxis
+                    tickFormatter={(v) => fmtSpeed(v)}
+                    tick={{ fill: palette.tick, fontSize: 11 }}
+                    tickLine={false}
+                    axisLine={false}
+                    width={56}
+                  />
+                  <Tooltip
+                    cursor={{ stroke: palette.tick, strokeDasharray: "4 4", strokeOpacity: 0.6 }}
+                    content={({ active, payload }) => {
+                      if (pinnedLine) return null;
+                      const row = payload?.[0]?.payload as { tipLabel?: string } | undefined;
+                      const rows = (payload ?? [])
+                        .filter((p: any) => p.value != null)
+                        .sort((a: any, b: any) => b.value - a.value)
+                        .map((p: any) => ({
+                          key: p.name,
+                          color: p.stroke ?? p.color ?? p.fill,
+                          name: p.name,
+                          value: `${fmtSpeed(p.value)} tok/s`,
+                        }));
+                      return <ChartTip active={active} label={row?.tipLabel} rows={rows} />;
+                    }}
+                  />
+                  {speedSources.map((id) => {
+                    const color = sourceColorHex(id, theme);
+                    const dimmed = hoveredSource != null && hoveredSource !== id;
+                    const opacity = dimmed ? 0.2 : 0.95;
+                    return (
+                      <Line
+                        key={id}
+                        type="monotone"
+                        dataKey={(row: any) => row[id]}
+                        name={sourceLabel(id)}
+                        stroke={color}
+                        strokeWidth={hoveredSource === id ? 2.4 : 1.75}
+                        strokeOpacity={opacity}
+                        dot={isolatedDotOf(color, id, opacity, hoveredSource === id ? 3.5 : 3)}
+                        activeDot={{ r: 3.5, fill: color, stroke: "var(--cds-bg-surface)", strokeWidth: 1.5 }}
+                        isAnimationActive={false}
+                      />
+                    );
+                  })}
+                </ComposedChart>
+              </ResponsiveContainer>
+              {pinnedLine && (() => {
+                const wrapW = lineWrapRef.current?.clientWidth ?? 640;
+                const cardW = 240;
+                const left = Math.max(
+                  8,
+                  Math.min(
+                    wrapW - cardW - 8,
+                    pinnedLine.x + 14 + cardW <= wrapW - 8 ? pinnedLine.x + 14 : pinnedLine.x - cardW - 14,
+                  ),
+                );
+                const top = Math.max(8, Math.min(110, pinnedLine.y - 12));
+                const canDrill = Boolean(onDrillToLog && pinnedLine.entries.length > 0);
+                const canDrillSingleSource = Boolean(canDrill && request?.source === "all" && pinnedLine.entries.length > 1);
+                return (
+                  <>
+                    <div
+                      aria-hidden
+                      className="pointer-events-none absolute bottom-9 top-3.5 w-px border-l border-dashed border-clay/65"
+                      style={{ left: pinnedLine.x + 4 }}
                     />
-                  );
-                })}
-              </ComposedChart>
-            </ResponsiveContainer>
+                    <div
+                      data-line-tip=""
+                      className="pointer-events-auto absolute z-30"
+                      style={{ left, top }}
+                    >
+                      <div className="heat-tip-in">
+                        <HintCard className="relative w-[240px]">
+                          <button
+                            type="button"
+                            onClick={() => setPinnedLine(null)}
+                            aria-label="关闭详情"
+                            className="absolute right-1.5 top-1.5 inline-flex size-5 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                          >
+                            <X size={12} />
+                          </button>
+                          <div className="pr-5 text-[10.5px] font-medium text-muted-foreground">
+                            {pinnedLine.tipLabel} · {speedName}
+                          </div>
+                          {pinnedLine.entries.length > 0 ? (
+                            <div className="mt-2 space-y-0.5 border-t border-border/50 pt-1.5">
+                              {pinnedLine.entries.map((entry) =>
+                                canDrillSingleSource ? (
+                                  <button
+                                    key={entry.id}
+                                    type="button"
+                                    onClick={() => drillBucket(pinnedLine.bucket, entry.id)}
+                                    title={`查看 ${entry.label} 在 ${pinnedLine.tipLabel} 的请求日志`}
+                                    className="group/row flex w-full items-center gap-1.5 rounded-md px-1 py-0.5 text-left text-[11px] transition-colors hover:bg-accent/70"
+                                  >
+                                    <span className="size-2 shrink-0 rounded-full" style={{ background: entry.color }} />
+                                    <span className="min-w-0 truncate text-muted-foreground group-hover/row:text-foreground">
+                                      {entry.label}
+                                    </span>
+                                    <span className="ml-auto shrink-0 font-mono tabular-nums text-foreground">
+                                      {fmtSpeed(entry.value)} tok/s
+                                    </span>
+                                    <ArrowUpRight
+                                      size={11}
+                                      className="shrink-0 text-muted-foreground opacity-0 transition-opacity group-hover/row:opacity-100"
+                                    />
+                                  </button>
+                                ) : (
+                                  <div key={entry.id} className="flex items-center gap-1.5 py-0.5 text-[11px]">
+                                    <span className="size-2 shrink-0 rounded-full" style={{ background: entry.color }} />
+                                    <span className="min-w-0 truncate text-muted-foreground">{entry.label}</span>
+                                    <span className="ml-auto shrink-0 font-mono tabular-nums text-foreground">
+                                      {fmtSpeed(entry.value)} tok/s
+                                    </span>
+                                  </div>
+                                ),
+                              )}
+                            </div>
+                          ) : (
+                            <div className="mt-2 border-t border-border/50 pt-2 text-[11px] text-muted-foreground">
+                              该时段无速度数据
+                            </div>
+                          )}
+                          {canDrill && (
+                            <button
+                              type="button"
+                              data-drill-action=""
+                              onClick={() => drillBucket(pinnedLine.bucket)}
+                              className="mt-2 flex w-full items-center justify-between gap-1.5 rounded-md border border-border/60 bg-accent/55 px-2 py-1 text-[10.5px] font-medium text-foreground transition-colors hover:border-clay/40 hover:bg-clay/12 hover:text-clay"
+                            >
+                              <span className="truncate">再点一次或点此查看日志</span>
+                              <ArrowUpRight size={12} className="shrink-0 opacity-80" />
+                            </button>
+                          )}
+                        </HintCard>
+                      </div>
+                    </div>
+                  </>
+                );
+              })()}
+            </div>
             <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 px-2 text-[11.5px] text-muted-foreground">
               {speedSources.map((id) => {
                 const active = hoveredSource === id;
@@ -537,6 +736,13 @@ export function TrendChart({
               tooltipWidth={244}
               highlightSeriesId={hoveredSource}
               prefix={`trend-${view}-${activeGrain}`}
+              onPinnedRepeatClick={(hit) => {
+                const row = rowByKey.get(hit.item.key);
+                if (!row) return;
+                if (row.inputTokens + row.outputTokens > 0) {
+                  drillBucket(row.bucket);
+                }
+              }}
               renderTooltip={(hit, ctx) => {
                 const row = rowByKey.get(hit.item.key);
                 if (!row) return null;
@@ -544,6 +750,10 @@ export function TrendChart({
                 const sortedShares = hit.shares
                   .filter((s) => s.id !== "accent")
                   .sort((a, b) => b.value - a.value);
+                const canDrill = Boolean(ctx.pinned && onDrillToLog && bucketTokens > 0);
+                const canDrillSingleSource = Boolean(
+                  canDrill && request?.source === "all" && sortedShares.length > 1,
+                );
                 return (
                   <HintCard className="relative w-[244px]">
                     {ctx.pinned && (
@@ -579,7 +789,7 @@ export function TrendChart({
                     </div>
 
                     {sortedShares.length > 0 ? (
-                      <div className="mt-2 space-y-1 border-t border-border/50 pt-2">
+                      <div className="mt-2 space-y-0.5 border-t border-border/50 pt-2">
                         {sortedShares.length > 1 && (
                           <div className="mb-1.5 flex h-1.5 w-full overflow-hidden rounded-full bg-accent/60">
                             {sortedShares.map((s) => (
@@ -593,21 +803,52 @@ export function TrendChart({
                             ))}
                           </div>
                         )}
-                        {sortedShares.map((s) => (
-                          <div key={s.id} className="flex items-center gap-1.5 text-[11px]">
-                            <span
-                              className="size-2 shrink-0 rounded-full"
-                              style={{ background: sourceColorVar(s.id) }}
-                            />
-                            <span className="text-muted-foreground">{sourceLabel(s.id)}</span>
-                            <span className="ml-auto font-mono tabular-nums text-foreground">
-                              {fmtBar(s.value)}
-                            </span>
-                            <span className="w-[34px] text-right font-mono text-[10px] tabular-nums text-muted-foreground">
-                              {Math.round(s.share * 100)}%
-                            </span>
-                          </div>
-                        ))}
+                        {sortedShares.map((s) =>
+                          canDrillSingleSource ? (
+                            <button
+                              key={s.id}
+                              type="button"
+                              onClick={() => {
+                                ctx.onClose();
+                                drillBucket(row.bucket, s.id);
+                              }}
+                              title={`查看 ${sourceLabel(s.id)} 在 ${row.tipLabel} 的请求日志`}
+                              className="group/row flex w-full items-center gap-1.5 rounded-md px-1 py-0.5 text-left text-[11px] transition-colors hover:bg-accent/70"
+                            >
+                              <span
+                                className="size-2 shrink-0 rounded-full"
+                                style={{ background: sourceColorVar(s.id) }}
+                              />
+                              <span className="text-muted-foreground group-hover/row:text-foreground">
+                                {sourceLabel(s.id)}
+                              </span>
+                              <span className="ml-auto font-mono tabular-nums text-foreground">
+                                {fmtBar(s.value)}
+                              </span>
+                              <span className="w-[34px] text-right font-mono text-[10px] tabular-nums text-muted-foreground">
+                                {Math.round(s.share * 100)}%
+                              </span>
+                              <ArrowUpRight
+                                size={11}
+                                className="shrink-0 text-muted-foreground opacity-0 transition-opacity group-hover/row:opacity-100"
+                              />
+                            </button>
+                          ) : (
+                            <div key={s.id} className="flex items-center gap-1.5 py-0.5 text-[11px]">
+                              <span
+                                className="size-2 shrink-0 rounded-full"
+                                style={{ background: sourceColorVar(s.id) }}
+                              />
+                              <span className="text-muted-foreground">{sourceLabel(s.id)}</span>
+                              <span className="ml-auto font-mono tabular-nums text-foreground">
+                                {fmtBar(s.value)}
+                              </span>
+                              <span className="w-[34px] text-right font-mono text-[10px] tabular-nums text-muted-foreground">
+                                {Math.round(s.share * 100)}%
+                              </span>
+                            </div>
+                          ),
+                        )}
                       </div>
                     ) : view === "cost" ? (
                       <div className="mt-2 border-t border-border/50 pt-2 text-[11px] text-muted-foreground">
@@ -629,6 +870,26 @@ export function TrendChart({
                           <div className="text-muted-foreground">缓存写</div>
                           <div className="font-medium text-foreground">{fmtTokens(row.cacheCreateTokens)}</div>
                         </div>
+                      </div>
+                    )}
+
+                    {canDrill && (
+                      <button
+                        type="button"
+                        data-drill-action=""
+                        onClick={() => {
+                          ctx.onClose();
+                          drillBucket(row.bucket);
+                        }}
+                        className="mt-2 flex w-full items-center justify-between gap-1.5 rounded-md border border-border/60 bg-accent/55 px-2 py-1 text-[10.5px] font-medium text-foreground transition-colors hover:border-clay/40 hover:bg-clay/12 hover:text-clay"
+                      >
+                        <span className="truncate">再点一次或点此查看日志</span>
+                        <ArrowUpRight size={12} className="shrink-0 opacity-80" />
+                      </button>
+                    )}
+                    {ctx.pinned && bucketTokens <= 0 && (
+                      <div className="mt-2 border-t border-border/40 pt-1.5 text-[10px] text-muted-foreground/80">
+                        该时段无请求记录
                       </div>
                     )}
                   </HintCard>

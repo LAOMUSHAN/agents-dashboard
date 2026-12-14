@@ -78,6 +78,7 @@ export function FluidBarChart({
   onBarHover,
   onBarPin,
   onBarLeave,
+  onPinnedRepeatClick,
   renderTooltip,
 }: {
   items: FluidBarItem[];
@@ -114,6 +115,8 @@ export function FluidBarChart({
   ) => void;
   onBarPin?: (hit: FluidBarHit, e: ReactMouseEvent<HTMLElement>, anchor: Element | null) => void;
   onBarLeave?: () => void;
+  /** 已钉选同一柱（及同一分段）时再次点击触发，用于二次点击下钻跳转 */
+  onPinnedRepeatClick?: (hit: FluidBarHit, activeSegmentId: string | null) => void;
   renderTooltip?: (hit: FluidBarHit, ctx: FluidTooltipContext) => ReactNode;
 }) {
   const theme = useResolvedTheme();
@@ -145,11 +148,19 @@ export function FluidBarChart({
     return () => ro.disconnect();
   }, []);
 
-  // 数据变化时清除失效悬停下标与不再存在的钉选
+  // 数据或分组模式变化时清除失效悬停下标与不再存在的钉选（含已消失的分段 id）
   useEffect(() => {
     setHoverIdx(null);
     setHoverSegId(null);
-    setInternalPinned((prev) => (prev && items.some((it) => it.key === prev.key) ? prev : null));
+    setInternalPinned((prev) => {
+      if (!prev) return null;
+      const matched = items.find((it) => it.key === prev.key);
+      if (!matched) return null;
+      if (prev.segId && !matched.segments?.some((s) => s.id === prev.segId)) {
+        return null;
+      }
+      return prev;
+    });
   }, [items]);
 
   // 内置钉选：点图外或按 Esc 关闭
@@ -301,11 +312,19 @@ export function FluidBarChart({
     }
     const hit = layout.hits[found.index];
     if (!hit) return;
-    setInternalPinned((prev) =>
-      prev?.key === hit.item.key && prev.segId === found.segId
-        ? null
-        : { key: hit.item.key, segId: found.segId },
-    );
+    if (
+      internalPinned &&
+      internalPinned.key === hit.item.key &&
+      internalPinned.segId === found.segId
+    ) {
+      if (onPinnedRepeatClick) {
+        onPinnedRepeatClick(hit, found.segId);
+      } else {
+        setInternalPinned(null);
+      }
+      return;
+    }
+    setInternalPinned({ key: hit.item.key, segId: found.segId });
   };
 
   // 内置浮卡智能定位（左右自动翻转防裁切）

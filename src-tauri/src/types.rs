@@ -448,6 +448,8 @@ pub struct RequestRow {
     pub source: String,
     /// model_usage.id 在 zcode 库里是 TEXT(如 usage_model_xxx),不是整数
     pub id: String,
+    /// 该请求在所属根会话（完整无筛选历史，按 started_at ASC, id ASC）中的真实 1-based 步骤序号
+    pub seq: i64,
     /// 该请求实际所属的会话 id（含命名空间前缀，子智能体行与组头 session_id 不同）
     pub session_id: String,
     pub started_at: i64,
@@ -488,6 +490,19 @@ pub struct RequestRow {
     pub tools: Vec<StepToolSummary>,
 }
 
+/// 单个运行中子智能体的实时阶段详情
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveSubagentStatus {
+    pub session_id: String,
+    pub agent: Option<String>,
+    /// "generating" | "tool" | "thinking" | "grace"
+    pub phase: String,
+    pub tool_name: Option<String>,
+    pub live_tps: f64,
+    pub elapsed_ms: i64,
+}
+
 /// 单个正在运行的根对话及其并发子智能体实时吞吐汇总
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -495,15 +510,24 @@ pub struct LiveSessionStatus {
     pub root_session_id: String,
     pub source: String,
     pub main_running: bool,
+    /// 当前运行中的子智能体总数（含正在吐字、执行工具、思考等待与宽限期，按会话去重）
     pub active_subagents: i64,
+    /// 其中此刻正在 LLM 流式生成（吐字在途）的子智能体数
+    pub generating_subagents: i64,
     pub active_subagent_ids: Vec<String>,
+    /// 主对话当前阶段："generating" | "tool" | "thinking" | "waiting_subagents" | "grace" | "idle"
+    pub main_phase: String,
+    /// 主对话当前正在执行的工具名（若有）
+    pub main_tool_name: Option<String>,
+    /// 各运行中子智能体的实时阶段与吞吐明细
+    pub subagents: Vec<LiveSubagentStatus>,
     /// 主对话实时吞吐（tok/s，已汇总所有并发子智能体）
     pub live_tps: f64,
     /// 各运行中子智能体会话自身的实时吞吐（key = child session_id）
     pub subagent_tps: BTreeMap<String, f64>,
     /// 最早一条运行中请求已持续的毫秒数
     pub oldest_ms: i64,
-    /// true 表示处于 L2 工具执行间隙 15s 宽限期（非严格 running，避免频繁闪烁）
+    /// true 表示仅靠 L2 工具执行间隙宽限期维系（无权威运行态/严格在途/运行中工具）
     pub is_grace: bool,
 }
 
@@ -528,6 +552,12 @@ pub struct RequestLogFilters {
     pub search: Option<String>,
     pub status: Option<String>,
     pub model: Option<String>,
+    /// 精确多模型匹配（忽略大小写；非空时优先于 `model`，支持单模型精确查与同名聚合变体集合）
+    #[serde(default)]
+    pub models: Option<Vec<String>>,
+    /// 精确多供应商匹配（带来源前缀的 `provider_id`，如 `"zc:anthropic"`）
+    #[serde(default)]
+    pub providers: Option<Vec<String>>,
     pub project: Option<String>,
     pub session_id: Option<String>,
 }

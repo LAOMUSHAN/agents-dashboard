@@ -33,6 +33,7 @@ const STEP_PLANNER_RESPONSE: u64 = 15;
 const STEP_ERROR_MESSAGE: u64 = 17;
 const STEP_CHECKPOINT: u64 = 23;
 
+const STATUS_PENDING: i64 = 1;
 const STATUS_RUNNING: i64 = 2;
 const STATUS_DONE: i64 = 3;
 /// CHECKPOINT 上下文压缩清理后的已完成态（metadata.#9 用量与 #4 工具信息完整保留）
@@ -41,6 +42,13 @@ const STATUS_CANCELED: i64 = 6;
 const STATUS_ERROR: i64 = 7;
 const STATUS_GENERATING: i64 = 8;
 const STATUS_INTERRUPTED: i64 = 12;
+
+/// 权威 RUNNING 状态对应的单会话 `.db`/WAL 静默防僵死上限（30 分钟，覆盖长命令/编译/渲染同时防崩溃残留）
+const MAX_LIVE_FILE_IDLE_MS: i64 = 30 * 60 * 1000;
+/// 刚派生尚未落盘 `.db` 的新会话，依据 `conversation_summaries.db` 自身新鲜度的允许窗口（5 分钟）
+const MAX_LIVE_NEW_SESSION_MS: i64 = 5 * 60 * 1000;
+/// 工具步骤 running 态新鲜度上限（15 分钟）
+const MAX_RUNNING_TOOL_MS: i64 = 15 * 60 * 1000;
 
 /// 发现本机 Antigravity 根目录列表（桌面端 / CLI / IDE / backup）。
 /// 支持通过 `ANTIGRAVITY_HOME` 或 `GEMINI_HOME` 覆盖，用于测试与自定义目录。
@@ -190,6 +198,32 @@ struct SessionRow {
     time_updated: i64,
 }
 
+/// Antigravity 权威会话运行态（直读 `conversation_summaries.db` 非 IDLE 行，典型耗时 < 0.6ms，零索引写盘、零分区重载）。
+#[derive(Debug, Clone)]
+pub struct AgLiveSession {
+    /// 原始会话 UUID（不含 `ag:` 前缀）
+    pub session_id: String,
+    /// 顶层根会话 UUID（多层嵌套沿 parent 链追溯到根；顶层会话等于自身）
+    pub root_session_id: String,
+    /// 是否子智能体（parent_id 非空或 nesting_depth > 0）
+    pub is_subagent: bool,
+    /// 子智能体名称（如 `analyst-7`）
+    pub agent: Option<String>,
+    /// 最近可观测到的文件/摘要活跃时间戳（epoch ms）
+    pub last_activity_ms: i64,
+}
+
+/// Antigravity 权威运行态快照。
+#[derive(Debug, Clone, Default)]
+pub struct AgLiveSnapshot {
+    /// 是否成功读取到至少一个 `conversation_summaries.db`（true 时才用于权威空闲收口）
+    pub available: bool,
+    /// 通过防僵死校验的活跃会话（含运行中的主/子智能体；不含 killed 或超期僵死项）
+    pub active: Vec<AgLiveSession>,
+    /// `conversation_summaries.db`（含 WAL）自身最近修改时间戳（epoch ms）
+    pub summaries_mtime_ms: i64,
+}
+
 pub struct AntigravityIndexer {
     roots: Vec<PathBuf>,
     db_path: PathBuf,
@@ -200,6 +234,9 @@ pub struct AntigravityIndexer {
     schema_ready: bool,
     last_stats: Option<IndexStats>,
     data_version: u64,
+    live_stamp: String,
+    live_cache: AgLiveSnapshot,
+    live_last_checked: Option<Instant>,
 }
 
 impl AntigravityIndexer {
@@ -214,11 +251,315 @@ impl AntigravityIndexer {
             schema_ready: false,
             last_stats: None,
             data_version: 1,
+            live_stamp: String::new(),
+            live_cache: AgLiveSnapshot::default(),
+            live_last_checked: None,
         }
     }
 
     pub fn data_version(&self) -> u64 {
         self.data_version
+    }
+
+    /// 极轻量读取 Antigravity 权威实时运行态（< 0.6ms）：
+    /// - 仅在 `conversation_summaries.db`（含 WAL）指纹变化时开只读 SQLite 查非 IDLE 行；
+    /// - 指纹未变且无活跃会话时零 SQLite 打开、零 I/O；有活跃会话时仅做轻量 `stat()` 复核防僵死；
+    /// - 绝不写 `dsh-index.sqlite`，绝不递增 `data_version`，不触发内存分析分区重载。
+    pub fn poll_live_states(&mut self) -> AgLiveSnapshot {
+        self.poll_live_states_at(now_ms())
+    }
+
+    pub(crate) fn poll_live_states_at(&mut self, now: i64) -> AgLiveSnapshot {
+        if let Some(t) = self.live_last_checked {
+            if t.elapsed() < Duration::from_millis(800) && self.live_cache.available {
+                return self.live_cache.clone();
+            }
+        }
+        let (stamp, summaries_mtime_ms) = self.compute_summaries_stamp_and_mtime();
+        if stamp.is_empty() {
+            self.live_stamp.clear();
+            self.live_cache = AgLiveSnapshot::default();
+            self.live_last_checked = Some(Instant::now());
+            return self.live_cache.clone();
+        }
+        if stamp == self.live_stamp && self.live_cache.available {
+            self.live_last_checked = Some(Instant::now());
+            if self.live_cache.active.is_empty() {
+                return self.live_cache.clone();
+            }
+            // 指纹未变但存在缓存活跃会话：仅对极少数活跃项做一次 `stat()` 复核新鲜度，防止强退僵死
+            let mut still_fresh = Vec::with_capacity(self.live_cache.active.len());
+            for item in &self.live_cache.active {
+                let file_ts = self.session_file_activity_ms(&item.session_id);
+                let eff_ts = item.last_activity_ms.max(file_ts);
+                let fresh = if file_ts > 0 {
+                    now.saturating_sub(eff_ts) <= MAX_LIVE_FILE_IDLE_MS
+                } else {
+                    summaries_mtime_ms > 0
+                        && now.saturating_sub(summaries_mtime_ms) <= MAX_LIVE_NEW_SESSION_MS
+                };
+                if fresh {
+                    let mut cloned = item.clone();
+                    cloned.last_activity_ms = eff_ts;
+                    still_fresh.push(cloned);
+                }
+            }
+            self.live_cache.active = still_fresh;
+            self.live_cache.summaries_mtime_ms = summaries_mtime_ms;
+            return self.live_cache.clone();
+        }
+
+        let snap = self.read_live_states_from_summaries(now, summaries_mtime_ms);
+        self.live_stamp = stamp;
+        self.live_cache = snap.clone();
+        self.live_last_checked = Some(Instant::now());
+        snap
+    }
+
+    fn compute_summaries_stamp_and_mtime(&self) -> (String, i64) {
+        let mut stamps = Vec::new();
+        let mut max_mtime = 0i64;
+        for root in &self.roots {
+            let db_path = root.join("conversation_summaries.db");
+            let Ok(meta) = fs::metadata(&db_path) else {
+                continue;
+            };
+            let mt = mtime_ms(&meta);
+            let (ws, wm) = wal_stamp(&db_path);
+            max_mtime = max_mtime.max(mt).max(wm);
+            stamps.push(format!(
+                "{}:{}:{}:{}:{}",
+                db_path.display(),
+                meta.len(),
+                mt,
+                ws,
+                wm
+            ));
+        }
+        (stamps.join("|"), max_mtime)
+    }
+
+    fn session_file_activity_ms(&self, session_id: &str) -> i64 {
+        let mut best = 0i64;
+        for root in &self.roots {
+            let db_path = root.join("conversations").join(format!("{session_id}.db"));
+            if let Ok(meta) = fs::metadata(&db_path) {
+                let (_, wm) = wal_stamp(&db_path);
+                best = best
+                    .max(mtime_ms(&meta))
+                    .max(created_ms_of(&meta))
+                    .max(wm);
+            }
+        }
+        best
+    }
+
+    fn read_live_states_from_summaries(&self, now: i64, summaries_mtime_ms: i64) -> AgLiveSnapshot {
+        struct RawLiveRow {
+            root_idx: usize,
+            session_id: String,
+            parent_id: Option<String>,
+            agent: Option<String>,
+            nesting_depth: i64,
+            self_running: bool,
+            not_fully_idle: bool,
+            killed: bool,
+            summary_lmt_ms: i64,
+        }
+
+        let mut available = false;
+        let mut by_id: HashMap<String, RawLiveRow> = HashMap::new();
+        let mut parent_lookup: HashMap<String, Option<String>> = HashMap::new();
+
+        for (root_idx, root) in self.roots.iter().enumerate() {
+            let db_path = root.join("conversation_summaries.db");
+            if !db_path.exists() {
+                continue;
+            }
+            let Ok(src) = open_source_ro(&db_path) else {
+                continue;
+            };
+            available = true;
+            let Ok(mut stmt) = src.prepare(
+                "SELECT conversation_id, parent_conversation_id, agent_name, nesting_depth,
+                        status, not_fully_idle, killed, last_modified_time
+                 FROM conversation_summaries
+                 WHERE status != 'CASCADE_RUN_STATUS_IDLE' OR not_fully_idle != 0",
+            ) else {
+                continue;
+            };
+            let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                    r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                    r.get::<_, Option<i64>>(3)?.unwrap_or(0),
+                    r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                    r.get::<_, Option<i64>>(5)?.unwrap_or(0),
+                    r.get::<_, Option<i64>>(6)?.unwrap_or(0),
+                    r.get::<_, Option<String>>(7)?.unwrap_or_default(),
+                ))
+            }) else {
+                continue;
+            };
+            for row in rows.flatten() {
+                let (id, parent, agent_name, depth, status, nfi, killed, lmt) = row;
+                if id.is_empty() {
+                    continue;
+                }
+                let parent_id = {
+                    let p = parent.trim();
+                    if p.is_empty() || p == id {
+                        None
+                    } else {
+                        Some(p.to_string())
+                    }
+                };
+                let agent = {
+                    let a = agent_name.trim();
+                    if a.is_empty() {
+                        None
+                    } else {
+                        Some(a.to_string())
+                    }
+                };
+                // Go 零值时间 `0001-01-01` 解析后为大负数，只接受 2001 年后的有效时间戳
+                let summary_lmt_ms = parse_datetime_ms(&lmt)
+                    .filter(|&ts| ts > 1_000_000_000_000)
+                    .unwrap_or(0);
+                let self_running = status != "CASCADE_RUN_STATUS_IDLE";
+                let cand = RawLiveRow {
+                    root_idx,
+                    session_id: id.clone(),
+                    parent_id: parent_id.clone(),
+                    agent,
+                    nesting_depth: depth,
+                    self_running,
+                    not_fully_idle: nfi != 0,
+                    killed: killed != 0,
+                    summary_lmt_ms,
+                };
+                parent_lookup.insert(id.clone(), parent_id);
+                let replace = match by_id.get(&id) {
+                    None => true,
+                    Some(cur) => {
+                        (cand.self_running && !cur.self_running)
+                            || (cand.self_running == cur.self_running
+                                && cand.summary_lmt_ms >= cur.summary_lmt_ms)
+                    }
+                };
+                if replace {
+                    by_id.insert(id, cand);
+                }
+            }
+        }
+
+        if !available {
+            return AgLiveSnapshot::default();
+        }
+
+        // 若存在多层嵌套子智能体且中间父节点不在非 IDLE 集合中，做一次极小集合点查补齐 parent 链
+        let missing_parents: Vec<String> = by_id
+            .values()
+            .filter_map(|r| r.parent_id.as_ref())
+            .filter(|pid| !parent_lookup.contains_key(*pid))
+            .cloned()
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        if !missing_parents.is_empty() {
+            for root in &self.roots {
+                let db_path = root.join("conversation_summaries.db");
+                let Ok(src) = open_source_ro(&db_path) else {
+                    continue;
+                };
+                let Ok(mut st) = src.prepare(
+                    "SELECT parent_conversation_id FROM conversation_summaries WHERE conversation_id = ?1 LIMIT 1",
+                ) else {
+                    continue;
+                };
+                let mut queue: Vec<String> = missing_parents.clone();
+                let mut hops = 0;
+                while !queue.is_empty() && hops < 6 {
+                    hops += 1;
+                    let mut next = Vec::new();
+                    for pid in queue {
+                        if parent_lookup.contains_key(&pid) {
+                            continue;
+                        }
+                        if let Ok(Some(gp)) = st
+                            .query_row([&pid], |r| r.get::<_, Option<String>>(0))
+                            .optional()
+                        {
+                            let gp_clean = gp
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty() && *s != pid)
+                                .map(str::to_string);
+                            if let Some(ref g) = gp_clean {
+                                if !parent_lookup.contains_key(g) {
+                                    next.push(g.clone());
+                                }
+                            }
+                            parent_lookup.insert(pid, gp_clean);
+                        }
+                    }
+                    queue = next;
+                }
+            }
+        }
+
+        let resolve_root = |sid: &str| -> String {
+            let mut cur = sid.to_string();
+            for _ in 0..8 {
+                match parent_lookup.get(&cur).and_then(|p| p.as_ref()) {
+                    Some(p) if p != &cur => cur = p.clone(),
+                    _ => break,
+                }
+            }
+            cur
+        };
+
+        // 仅保留通过防僵死校验的 `self_running` 会话；
+        // 父对话本身处于 IDLE + not_fully_idle=1 时，由旗下活跃子会话自然向上点亮（防父对话遗留脏标记）。
+        let mut active: Vec<AgLiveSession> = Vec::new();
+        for row in by_id.values() {
+            if row.killed || !row.self_running {
+                let _ = row.not_fully_idle;
+                let _ = row.root_idx;
+                continue;
+            }
+            let file_ts = self.session_file_activity_ms(&row.session_id);
+            let last_activity_ms = if file_ts > 0 {
+                file_ts.max(row.summary_lmt_ms)
+            } else {
+                row.summary_lmt_ms.max(summaries_mtime_ms)
+            };
+            let fresh = if file_ts > 0 {
+                now.saturating_sub(last_activity_ms) <= MAX_LIVE_FILE_IDLE_MS
+            } else {
+                summaries_mtime_ms > 0
+                    && now.saturating_sub(summaries_mtime_ms) <= MAX_LIVE_NEW_SESSION_MS
+            };
+            if !fresh {
+                continue;
+            }
+            let is_subagent = row.parent_id.is_some() || row.nesting_depth > 0;
+            let root_session_id = resolve_root(&row.session_id);
+            active.push(AgLiveSession {
+                session_id: row.session_id.clone(),
+                root_session_id,
+                is_subagent,
+                agent: row.agent.clone(),
+                last_activity_ms,
+            });
+        }
+
+        AgLiveSnapshot {
+            available: true,
+            active,
+            summaries_mtime_ms,
+        }
     }
 
     /// 供主进程测试或按需查看：是否存在任一可用根目录。
@@ -353,18 +694,23 @@ impl AntigravityIndexer {
             conn.execute("DELETE FROM antigravity_files WHERE path=?1", params![path])?;
         }
 
-        // conversation_summaries.db 变化时，为未重扫的旧会话刷新标题/目录/父会话关联
-        if summaries_changed && !summaries.is_empty() {
-            refresh_sessions_from_summaries(&mut conn, &summaries)?;
-        }
+        // conversation_summaries.db 变化时，仅为字段确实有变化的旧会话刷新标题/目录/父会话关联；
+        // 仅因 status / step_count / last_modified_time 变动导致 0 行实际变更时，不递增 data_version、不触发内存分区全量重载
+        let summaries_updated = if summaries_changed && !summaries.is_empty() {
+            refresh_sessions_from_summaries(&mut conn, &summaries)?
+        } else {
+            0
+        };
 
-        let mutated = parsed_files > 0 || had_gone || summaries_changed || effective_full;
-        if mutated {
+        let mutated_data = parsed_files > 0 || had_gone || summaries_updated > 0 || effective_full;
+        if summaries_changed || mutated_data {
             conn.execute(
                 "INSERT INTO antigravity_meta(key,value) VALUES('summaries_stamp',?1)
                  ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 params![summaries_stamp],
             )?;
+        }
+        if mutated_data {
             conn.execute(
                 "INSERT INTO antigravity_meta(key,value) VALUES('last_indexed_at',?1)
                  ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -378,7 +724,7 @@ impl AntigravityIndexer {
         } else {
             Some(errors.join("；"))
         };
-        if !mutated && errors.is_empty() {
+        if !mutated_data && errors.is_empty() {
             if let Some(cached) = &self.last_stats {
                 let mut s = cached.clone();
                 s.parsed_files = 0;
@@ -496,23 +842,7 @@ impl AntigravityIndexer {
     }
 
     fn compute_summaries_stamp(&self) -> String {
-        let mut stamps = Vec::new();
-        for root in &self.roots {
-            let db_path = root.join("conversation_summaries.db");
-            let Ok(meta) = fs::metadata(&db_path) else {
-                continue;
-            };
-            let (ws, wm) = wal_stamp(&db_path);
-            stamps.push(format!(
-                "{}:{}:{}:{}:{}",
-                db_path.display(),
-                meta.len(),
-                mtime_ms(&meta),
-                ws,
-                wm
-            ));
-        }
-        stamps.join("|")
+        self.compute_summaries_stamp_and_mtime().0
     }
 
     fn load_all_summaries(&self) -> (HashMap<String, SummaryInfo>, String) {
@@ -818,7 +1148,8 @@ fn delete_session_rows(conn: &Connection, session_id: &str) -> Result<(), AppErr
 fn refresh_sessions_from_summaries(
     conn: &mut Connection,
     summaries: &HashMap<String, SummaryInfo>,
-) -> Result<(), AppError> {
+) -> Result<usize, AppError> {
+    let mut updated_rows = 0usize;
     let tx = conn.transaction()?;
     {
         let mut stmt = tx.prepare(
@@ -827,7 +1158,13 @@ fn refresh_sessions_from_summaries(
                  directory = CASE WHEN ?3 <> '' THEN ?3 ELSE directory END,
                  title = COALESCE(?4, title),
                  task_type = CASE WHEN COALESCE(?2, parent_id) IS NOT NULL THEN 'subagent_child' ELSE task_type END
-             WHERE id = ?1",
+             WHERE id = ?1
+               AND (
+                    (?2 IS NOT NULL AND parent_id IS NOT ?2)
+                 OR (?3 <> '' AND directory <> ?3)
+                 OR (?4 IS NOT NULL AND title IS NOT ?4)
+                 OR (COALESCE(?2, parent_id) IS NOT NULL AND task_type IS NOT 'subagent_child')
+               )",
         )?;
         for (id, sum) in summaries {
             let title = if !sum.title.is_empty() {
@@ -837,7 +1174,7 @@ fn refresh_sessions_from_summaries(
             } else {
                 None
             };
-            stmt.execute(params![
+            updated_rows += stmt.execute(params![
                 id,
                 sum.parent_id.as_deref(),
                 sum.directory,
@@ -846,7 +1183,7 @@ fn refresh_sessions_from_summaries(
         }
     }
     tx.commit()?;
-    Ok(())
+    Ok(updated_rows)
 }
 
 #[derive(Clone, Default)]
@@ -1222,11 +1559,32 @@ fn index_conversation_db(
             .or_else(|| legacy_step_tool_name(s.step_type).map(str::to_string));
 
         if let Some(tname) = tool_name {
-            if let Some(status_str) = map_step_status(s.status) {
-                let start = exec_started_ms.or(created_ms).unwrap_or(file.mtime);
-                let dur = match (completed_ms, exec_started_ms.or(created_ms)) {
-                    (Some(end), Some(st)) if end >= st => Some(end - st),
-                    _ => None,
+            let start = exec_started_ms.or(created_ms).unwrap_or(file.mtime);
+            let status_opt = map_step_status(s.status).or_else(|| {
+                if s.status == STATUS_RUNNING || s.status == STATUS_PENDING {
+                    let has_later_model = raw_steps[i + 1..].iter().any(|ns| {
+                        ns.step_type == STEP_PLANNER_RESPONSE || ns.step_type == STEP_CHECKPOINT
+                    });
+                    let parse_now = now_ms();
+                    if !has_later_model
+                        && exec_started_ms.or(created_ms).is_some()
+                        && parse_now >= start
+                        && parse_now - start <= MAX_RUNNING_TOOL_MS
+                    {
+                        return Some("running");
+                    }
+                }
+                None
+            });
+            if let Some(status_str) = status_opt {
+                let is_running_tool = status_str == "running";
+                let dur = if is_running_tool {
+                    None
+                } else {
+                    match (completed_ms, exec_started_ms.or(created_ms)) {
+                        (Some(end), Some(st)) if end >= st => Some(end - st),
+                        _ => None,
+                    }
                 };
                 let call_id = tool_call
                     .as_ref()
@@ -1239,7 +1597,7 @@ fn index_conversation_db(
                     tool_name: tname,
                     status: status_str.to_string(),
                     started_at: start,
-                    completed_at: completed_ms,
+                    completed_at: if is_running_tool { None } else { completed_ms },
                     duration_ms: dur,
                 });
             }
@@ -2473,6 +2831,14 @@ fn mtime_ms(meta: &fs::Metadata) -> i64 {
         .unwrap_or(0)
 }
 
+fn created_ms_of(meta: &fs::Metadata) -> i64 {
+    meta.created()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3299,6 +3665,77 @@ mod tests {
         assert_eq!((t_name.as_str(), t_status.as_str(), t_dur), ("read_file", "completed", 3000));
 
         drop(idx);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn poll_live_states_handles_zero_lmt_nested_parent_and_filters_killed() {
+        let dir = temp_dir("live-states");
+        let conv_dir = dir.join("conversations");
+        fs::create_dir_all(&conv_dir).unwrap();
+        let sum_path = dir.join("conversation_summaries.db");
+        let index_path = dir.join("index.sqlite");
+
+        // 创建新鲜的 .db 文件用于防僵死 stat 校验
+        fs::write(conv_dir.join("sub-1.db"), b"x").unwrap();
+        fs::write(conv_dir.join("sub-nested.db"), b"x").unwrap();
+        fs::write(conv_dir.join("killed-sub.db"), b"x").unwrap();
+
+        let sc = Connection::open(&sum_path).unwrap();
+        sc.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT,
+                preview TEXT,
+                workspace_uris TEXT,
+                project_id TEXT,
+                agent_name TEXT,
+                parent_conversation_id TEXT,
+                nesting_depth INTEGER,
+                status TEXT,
+                not_fully_idle INTEGER,
+                killed INTEGER,
+                last_modified_time TEXT
+            );",
+        )
+        .unwrap();
+        // 父对话 IDLE + not_fully_idle=1
+        sc.execute(
+            "INSERT INTO conversation_summaries VALUES
+             ('root-1','Swarm','','[]','','','',0,'CASCADE_RUN_STATUS_IDLE',1,0,'2026-12-14 12:30:00+00:00'),
+             ('sub-1','','','[]','','analyst-1','root-1',1,'CASCADE_RUN_STATUS_RUNNING',1,0,'0001-01-01 00:00:00+00:00'),
+             ('sub-nested','','','[]','','helper-1','sub-1',2,'CASCADE_RUN_STATUS_RUNNING',1,0,'0001-01-01 00:00:00+00:00'),
+             ('killed-sub','','','[]','','dead','root-1',1,'CASCADE_RUN_STATUS_RUNNING',1,1,'2026-12-14 12:31:00+00:00'),
+             ('done-1','Done','','[]','','','',0,'CASCADE_RUN_STATUS_IDLE',0,0,'2026-12-14 12:31:00+00:00')",
+            [],
+        )
+        .unwrap();
+        drop(sc);
+
+        let mut indexer = AntigravityIndexer::new(vec![dir.clone()], index_path);
+        let snap = indexer.poll_live_states();
+        assert!(snap.available);
+        assert_eq!(snap.active.len(), 2);
+        let sub1 = snap.active.iter().find(|s| s.session_id == "sub-1").unwrap();
+        assert_eq!(sub1.root_session_id, "root-1");
+        assert!(sub1.is_subagent);
+        assert_eq!(sub1.agent.as_deref(), Some("analyst-1"));
+
+        let nested = snap
+            .active
+            .iter()
+            .find(|s| s.session_id == "sub-nested")
+            .unwrap();
+        // 2 级嵌套子智能体应正确追溯到顶层 root-1
+        assert_eq!(nested.root_session_id, "root-1");
+        assert!(nested.is_subagent);
+
+        // 超过 30 分钟且无文件更新时应自动判定僵死过滤
+        let future_now = now_ms() + MAX_LIVE_FILE_IDLE_MS + 60_000;
+        indexer.live_last_checked = None;
+        let stale_snap = indexer.poll_live_states_at(future_now);
+        assert!(stale_snap.active.is_empty());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

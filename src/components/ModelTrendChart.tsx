@@ -3,6 +3,7 @@ import type { ModelStat, ModelTrendPoint, TrendGranularity } from "../../shared/
 import { api } from "../api";
 import type { DashboardRequest } from "../data/requests";
 import { aggregateModelTrendPoints, normalizeModelKey } from "../lib/modelNormalize";
+import type { RequestLogDrillFilter } from "./RequestLog";
 import { TrendBarChart, type TrendDatum } from "./TrendBarChart";
 import { Segmented } from "./ui/segmented";
 
@@ -20,6 +21,7 @@ export function ModelTrendChart({
   dataUpdatedAt,
   grouping: controlledGrouping,
   onGroupingChange,
+  onDrillToLog,
 }: {
   points: ModelTrendPoint[];
   models?: ModelStat[];
@@ -27,6 +29,7 @@ export function ModelTrendChart({
   dataUpdatedAt?: number;
   grouping?: ModelGroupingMode;
   onGroupingChange?: (next: ModelGroupingMode) => void;
+  onDrillToLog?: (filter: RequestLogDrillFilter) => void;
 }) {
   const [internalGrouping, setInternalGrouping] = useState<ModelGroupingMode>("grouped");
   const grouping = controlledGrouping ?? internalGrouping;
@@ -110,6 +113,7 @@ export function ModelTrendChart({
       dataUpdatedAt={dataUpdatedAt}
       fetchByGranularity={fetchByGranularity}
       transformPoints={transformPoints}
+      onDrillToLog={onDrillToLog}
       extraActions={
         <Segmented value={grouping} options={GROUPING_OPTIONS} onChange={setGrouping} />
       }

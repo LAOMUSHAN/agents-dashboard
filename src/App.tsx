@@ -162,6 +162,7 @@ export default function App() {
   const [themeMode, setThemeModeState] = useState<ThemeMode>(getThemeMode);
   const [tab, setTab] = useState<Tab>(getInitialTab);
   const [logDrillFilter, setLogDrillFilter] = useState<RequestLogDrillFilter | null>(null);
+  const drillSeqRef = useRef(0);
   const [pricingFilter, setPricingFilter] = useState<{ onlyUnpriced?: boolean; search?: string } | null>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [navCollapsedPref, setNavCollapsedPref] = useState<boolean | undefined>(undefined);
@@ -278,7 +279,8 @@ export default function App() {
   // 跨页下钻：从总览/明细/健康页一键跳至请求日志并预填筛选条件
   const drillToLog = useCallback(
     (filter: RequestLogDrillFilter) => {
-      setLogDrillFilter(filter);
+      drillSeqRef.current += 1;
+      setLogDrillFilter({ ...filter, drillSeq: drillSeqRef.current });
       switchTab("log");
     },
     [switchTab],
@@ -682,6 +684,7 @@ export default function App() {
                             monthly={monthlyTrend}
                             request={snapshot?.request ?? request}
                             dataUpdatedAt={dashboard.dataUpdatedAt}
+                            onDrillToLog={drillToLog}
                           />
                         );
                         break;
@@ -694,6 +697,7 @@ export default function App() {
                             dataUpdatedAt={dashboard.dataUpdatedAt}
                             grouping={modelTrendGrouping}
                             onGroupingChange={setModelTrendGrouping}
+                            onDrillToLog={drillToLog}
                           />
                         );
                         break;
@@ -705,6 +709,7 @@ export default function App() {
                             providers={providers}
                             request={snapshot?.request ?? request}
                             dataUpdatedAt={dashboard.dataUpdatedAt}
+                            onDrillToLog={drillToLog}
                           />
                         );
                         break;
@@ -724,6 +729,8 @@ export default function App() {
                             key={dashboardViewKey(activityRequest)}
                             snapshot={activitySnapshot}
                             pending={dashboard.isPlaceholderData && dashboard.isFetching}
+                            dataUpdatedAt={dashboard.dataUpdatedAt}
+                            onDrillToLog={drillToLog}
                           />
                         );
                         break;
@@ -804,6 +811,7 @@ export default function App() {
                   prefsReady={prefsReady}
                   dashboardLiveSummary={liveSummary}
                   drillFilter={logDrillFilter}
+                  onUpdateDrillFilter={setLogDrillFilter}
                   onClearDrillFilter={() => setLogDrillFilter(null)}
                 />
               )}

@@ -11,10 +11,12 @@ import { keepPreviousData, useInfiniteQuery, useQuery } from "@tanstack/react-qu
 import type {
   LiveSessionStatus,
   LiveSessionsSummary,
+  LiveSubagentStatus,
   RequestGroup,
   RequestLogFilters,
   RequestRow,
   SourceFilter,
+  SourceId,
   StepToolSummary,
 } from "../../shared/types";
 import { api, type Range } from "../api";
@@ -27,8 +29,9 @@ import {
   isCnyCurrency,
   moneyRate,
 } from "../format";
-import { sourceColorVar } from "@/lib/sourceRegistry";
-import { ChevronDown, ChevronRight, GitBranch, ScrollText, X } from "lucide-react";
+import { sourceColorVar, sourceLabel } from "@/lib/sourceRegistry";
+import type { DrillTimeRange } from "@/lib/trendGranularity";
+import { CalendarClock, ChevronDown, ChevronRight, GitBranch, ScrollText, X } from "lucide-react";
 import { Panel } from "./ui/panel";
 import { Hint, HintText } from "./ui/hint";
 import { Segmented } from "./ui/segmented";
@@ -66,10 +69,53 @@ const PAGE_SIZE = 15;
 export interface RequestLogDrillFilter {
   search?: string;
   status?: "all" | "running" | "completed" | "error" | "cancelled";
+  /** 模糊子串匹配（向后兼容旧调用） */
   model?: string;
+  /** 精确多模型匹配（忽略大小写，优先于 model；支持原始单模型与聚合别名集合） */
+  models?: string[];
+  /** 模型芯片展示名（未传时回退 model 或 models[0]） */
+  modelLabel?: string;
+  /** 精确多供应商匹配（带来源前缀的 providerId） */
+  providers?: string[];
+  /** 供应商芯片展示名 */
+  providerLabel?: string;
   project?: string;
+  projectLabel?: string;
   sessionId?: string;
+  /** 局部时间段覆写（精确到毫秒，不动侧栏全局时间范围） */
+  timeRange?: DrillTimeRange;
+  /** 局部来源覆写（不动侧栏全局数据源；仅在图表卡片点单个 Agent 时传入） */
+  sourceOverride?: SourceId;
+  /** 兼容旧调用的兜底展示名 */
   label?: string;
+  /** 由 App.drillToLog 分配的递增序号：仅新跳转时复位搜索词与运行中状态，移除单个芯片时不误清 */
+  drillSeq?: number;
+}
+
+/** 清理掉值为空的字段；若已无任何有效下钻条件返回 null */
+function normalizeDrillFilter(next: RequestLogDrillFilter): RequestLogDrillFilter | null {
+  const hasModels = Boolean(next.models && next.models.length > 0);
+  const hasProviders = Boolean(next.providers && next.providers.length > 0);
+  const hasStatus = Boolean(next.status && next.status !== "all" && next.status !== "running");
+  const hasAny = Boolean(
+    next.timeRange ||
+      next.sourceOverride ||
+      hasModels ||
+      next.model ||
+      hasProviders ||
+      next.project ||
+      next.sessionId ||
+      hasStatus,
+  );
+  if (!hasAny) return null;
+  return {
+    ...next,
+    models: hasModels ? next.models : undefined,
+    modelLabel: hasModels || next.model ? next.modelLabel : undefined,
+    providers: hasProviders ? next.providers : undefined,
+    providerLabel: hasProviders ? next.providerLabel : undefined,
+    projectLabel: next.project ? next.projectLabel : undefined,
+  };
 }
 
 const isSubagentRow = (r: RequestRow) => r.taskType === "subagent_child";
@@ -255,6 +301,104 @@ type SpeedDurationCardData =
       liveInfo?: LiveSessionStatus | null;
     };
 
+function formatLivePhaseLabel(
+  phase: LiveSessionStatus["mainPhase"] | LiveSubagentStatus["phase"] | undefined,
+  toolName?: string | null,
+  activeSubagents = 0,
+): string {
+  switch (phase) {
+    case "generating":
+      return "流式生成中";
+    case "tool":
+      return toolName ? `执行 ${toolName}` : "执行工具中";
+    case "thinking":
+      return "思考等待中";
+    case "waiting_subagents":
+      return activeSubagents > 0 ? `等待 ${activeSubagents} 个子智能体` : "等待子智能体";
+    case "grace":
+      return "工具间隙宽限";
+    default:
+      return "思考等待中";
+  }
+}
+
+function subagentPhaseText(s: LiveSubagentStatus): string {
+  if (s.phase === "generating") {
+    return s.liveTps > 5 ? `~${Math.round(s.liveTps)} tok/s` : "首字等待";
+  }
+  if (s.phase === "tool") {
+    return s.toolName ? `工具 · ${s.toolName}` : "执行工具";
+  }
+  if (s.phase === "thinking") return "思考等待";
+  return "间隙";
+}
+
+function subagentDisplayName(s: LiveSubagentStatus): string {
+  const clean = shortAgentName(s.agent);
+  if (clean) return clean;
+  const colon = s.sessionId.indexOf(":");
+  const raw = colon >= 0 ? s.sessionId.slice(colon + 1) : s.sessionId;
+  return raw.length > 10 ? raw.slice(0, 8) : raw;
+}
+
+function SubagentsHintCard({ info }: { info: LiveSessionStatus }) {
+  const list = info.subagents ?? [];
+  const genCnt = info.generatingSubagents ?? list.filter((s) => s.phase === "generating").length;
+  const toolCnt = list.filter((s) => s.phase === "tool").length;
+  const thinkCnt = list.filter((s) => s.phase === "thinking").length;
+  const graceCnt = list.filter((s) => s.phase === "grace").length;
+  const parts: string[] = [];
+  if (genCnt > 0) parts.push(`${genCnt} 吐字中`);
+  if (toolCnt > 0) parts.push(`${toolCnt} 执行工具`);
+  if (thinkCnt > 0) parts.push(`${thinkCnt} 思考等待`);
+  if (graceCnt > 0) parts.push(`${graceCnt} 间隙`);
+
+  return (
+    <div>
+      <div className="flex items-baseline justify-between gap-2">
+        <span className="text-[10px] font-medium tracking-[0.04em] text-muted-foreground">
+          并发子智能体 · {info.activeSubagents} 运行中
+        </span>
+        {info.liveTps > 5 && (
+          <span className="font-mono text-[10px] font-semibold text-clay tabular-nums">
+            ~{Math.round(info.liveTps)} tok/s
+          </span>
+        )}
+      </div>
+      {parts.length > 0 && (
+        <div className="mt-1 text-[10.5px] text-muted-foreground">{parts.join(" · ")}</div>
+      )}
+      {list.length > 0 && (
+        <div className="mt-2 max-h-[220px] space-y-1 overflow-y-auto border-t border-border/50 pt-1.5 pr-0.5 text-[11px]">
+          {list.map((sub) => (
+            <div key={sub.sessionId} className="flex items-center justify-between gap-2.5">
+              <span className="flex min-w-0 items-center gap-1.5">
+                <span
+                  className={cn(
+                    "size-1.5 shrink-0 rounded-full",
+                    sub.phase === "generating"
+                      ? "bg-clay"
+                      : sub.phase === "tool"
+                        ? "bg-foreground/70"
+                        : "bg-muted-foreground/55",
+                  )}
+                  aria-hidden
+                />
+                <span className="min-w-0 truncate font-mono text-[10.5px] text-foreground/90">
+                  {subagentDisplayName(sub)}
+                </span>
+              </span>
+              <span className="shrink-0 font-mono text-[10px] text-muted-foreground tabular-nums">
+                {subagentPhaseText(sub)}
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 /** 合并后的耗时 + 首字 + 解码瀑布 + 实时吞吐详情卡（挂在「速度」与「首字」两列悬停） */
 function SpeedDurationCard({ data }: { data: SpeedDurationCardData }) {
   const session = data.kind === "session";
@@ -270,19 +414,28 @@ function SpeedDurationCard({ data }: { data: SpeedDurationCardData }) {
   const liveBanner =
     session && data.liveInfo ? (
       <div className="mt-2 flex items-center justify-between gap-2 rounded-md bg-clay/12 px-2 py-1 text-[10.5px] text-clay">
-        <span>
+        <span className="min-w-0 truncate">
           {data.liveInfo.isGrace
             ? "工具间隙宽限"
             : data.liveInfo.activeSubagents > 0
-              ? `实时吞吐（含 ${data.liveInfo.activeSubagents} 子）`
-              : "实时吞吐"}
+              ? data.liveInfo.generatingSubagents > 0 &&
+                data.liveInfo.generatingSubagents < data.liveInfo.activeSubagents
+                ? `${data.liveInfo.activeSubagents} 子运行（${data.liveInfo.generatingSubagents} 吐字）`
+                : `实时吞吐（含 ${data.liveInfo.activeSubagents} 子）`
+              : data.liveInfo.mainPhase === "tool"
+                ? formatLivePhaseLabel("tool", data.liveInfo.mainToolName)
+                : "实时吞吐"}
         </span>
-        <span className="font-mono font-semibold tabular-nums">
+        <span className="shrink-0 font-mono font-semibold tabular-nums">
           {data.liveInfo.liveTps > 5
             ? `~${Math.round(data.liveInfo.liveTps)} tok/s`
             : data.liveInfo.isGrace
               ? "等待下一步"
-              : "思考等待中"}
+              : data.liveInfo.mainPhase === "tool"
+                ? "工具运行中"
+                : data.liveInfo.mainPhase === "waiting_subagents"
+                  ? `${data.liveInfo.activeSubagents} 子活跃`
+                  : "思考等待中"}
         </span>
       </div>
     ) : !session && data.status === "running" ? (
@@ -572,6 +725,7 @@ export function RequestLog({
   prefsReady = true,
   dashboardLiveSummary = null,
   drillFilter = null,
+  onUpdateDrillFilter,
   onClearDrillFilter,
 }: {
   range: Range;
@@ -581,6 +735,7 @@ export function RequestLog({
   prefsReady?: boolean;
   dashboardLiveSummary?: LiveSessionsSummary | null;
   drillFilter?: RequestLogDrillFilter | null;
+  onUpdateDrillFilter?: (next: RequestLogDrillFilter | null) => void;
   onClearDrillFilter?: () => void;
 }) {
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
@@ -601,21 +756,70 @@ export function RequestLog({
   const [flyingDeltas, setFlyingDeltas] = useState<Record<string, FlyingDelta[]>>({});
   const queryFetchingRef = useRef(false);
 
-  // 响应来自总览/明细/命令面板的下钻筛选
+  const updateDrill = useCallback(
+    (patch: Partial<RequestLogDrillFilter>) => {
+      if (!drillFilter) return;
+      const next = normalizeDrillFilter({ ...drillFilter, ...patch });
+      if (onUpdateDrillFilter) onUpdateDrillFilter(next);
+      else if (!next) onClearDrillFilter?.();
+    },
+    [drillFilter, onUpdateDrillFilter, onClearDrillFilter],
+  );
+
+  // 响应来自总览/明细/命令面板的新下钻筛选（仅 drillSeq 变化视为新跳转；移除单个芯片保留用户搜索）
+  const prevDrillSeqRef = useRef<number | null>(null);
   useEffect(() => {
-    if (!drillFilter) return;
+    if (!drillFilter) {
+      prevDrillSeqRef.current = null;
+      return;
+    }
+    const seq = drillFilter.drillSeq ?? -1;
+    if (prevDrillSeqRef.current === seq) return;
+    prevDrillSeqRef.current = seq;
+
     if (drillFilter.status === "running") {
       setStatusTab("running");
-    } else if (drillFilter.model || drillFilter.project || drillFilter.sessionId || drillFilter.status) {
+    } else {
       setStatusTab("all");
     }
     if (drillFilter.search != null) {
       setSearchInput(drillFilter.search);
+    } else {
+      setSearchInput("");
     }
     if (drillFilter.sessionId) {
       setExpanded(new Set([drillFilter.sessionId]));
     }
   }, [drillFilter]);
+
+  // 若用户在请求日志页主动修改侧栏全局时间范围或数据源，则自动取消对应的局部覆写（避免侧栏看似失效）
+  const globalRangeSig = `${range.from ?? ""}:${range.to ?? ""}:${range.lastHours ?? ""}`;
+  const prevGlobalRangeSigRef = useRef(globalRangeSig);
+  useEffect(() => {
+    if (prevGlobalRangeSigRef.current === globalRangeSig) return;
+    prevGlobalRangeSigRef.current = globalRangeSig;
+    if (drillFilter?.timeRange) {
+      updateDrill({ timeRange: undefined });
+    }
+  }, [globalRangeSig, drillFilter?.timeRange, updateDrill]);
+
+  const prevGlobalSourceRef = useRef(source);
+  useEffect(() => {
+    if (prevGlobalSourceRef.current === source) return;
+    prevGlobalSourceRef.current = source;
+    if (drillFilter?.sourceOverride) {
+      updateDrill({ sourceOverride: undefined });
+    }
+  }, [source, drillFilter?.sourceOverride, updateDrill]);
+
+  const effectiveRange: Range = useMemo(
+    () =>
+      drillFilter?.timeRange
+        ? { from: drillFilter.timeRange.from, to: drillFilter.timeRange.to }
+        : range,
+    [drillFilter?.timeRange, range],
+  );
+  const effectiveSource: SourceFilter = drillFilter?.sourceOverride ?? source;
 
   const filters = useMemo<RequestLogFilters>(() => {
     const f: RequestLogFilters = {};
@@ -624,14 +828,30 @@ export function RequestLog({
       f.status = drillFilter.status;
     }
     if (debouncedSearch) f.search = debouncedSearch;
-    if (drillFilter?.model) f.model = drillFilter.model;
+    if (drillFilter?.models && drillFilter.models.length > 0) {
+      f.models = drillFilter.models;
+    } else if (drillFilter?.model) {
+      f.model = drillFilter.model;
+    }
+    if (drillFilter?.providers && drillFilter.providers.length > 0) {
+      f.providers = drillFilter.providers;
+    }
     if (drillFilter?.project) f.project = drillFilter.project;
     if (drillFilter?.sessionId) f.sessionId = drillFilter.sessionId;
     return f;
-  }, [statusTab, debouncedSearch, drillFilter?.status, drillFilter?.model, drillFilter?.project, drillFilter?.sessionId]);
+  }, [
+    statusTab,
+    debouncedSearch,
+    drillFilter?.status,
+    drillFilter?.models,
+    drillFilter?.model,
+    drillFilter?.providers,
+    drillFilter?.project,
+    drillFilter?.sessionId,
+  ]);
 
   const filterKey = JSON.stringify(filters);
-  const scopeKey = `${source}:${range.from ?? ""}:${range.to ?? ""}:${range.lastHours ?? ""}:${filterKey}`;
+  const scopeKey = `${effectiveSource}:${effectiveRange.from ?? ""}:${effectiveRange.to ?? ""}:${effectiveRange.lastHours ?? ""}:${filterKey}`;
 
   // 切换范围/数据源/筛选时重置展开状态与增量基线（防止切筛选触发假增量飞入）
   useEffect(() => {
@@ -639,21 +859,29 @@ export function RequestLog({
     prevTotalsRef.current = new Map();
     baselineReadyRef.current = false;
     setFlyingDeltas({});
-  }, [range.from, range.to, range.lastHours, source, filterKey, drillFilter?.sessionId]);
+  }, [
+    effectiveRange.from,
+    effectiveRange.to,
+    effectiveRange.lastHours,
+    effectiveSource,
+    filterKey,
+    drillFilter?.sessionId,
+  ]);
 
   // 1) 主列表查询：严格跟随顶栏 refreshSec 自动刷新（托盘隐藏时停止，零后台消耗）
   const query = useInfiniteQuery({
     queryKey: [
       "dashboard",
       "requests",
-      source,
-      range.from ?? null,
-      range.to ?? null,
-      range.lastHours ?? null,
+      effectiveSource,
+      effectiveRange.from ?? null,
+      effectiveRange.to ?? null,
+      effectiveRange.lastHours ?? null,
       filterKey,
     ],
     initialPageParam: 1,
-    queryFn: ({ pageParam }) => api.requests(range, pageParam, PAGE_SIZE, source, filters),
+    queryFn: ({ pageParam }) =>
+      api.requests(effectiveRange, pageParam, PAGE_SIZE, effectiveSource, filters),
     getNextPageParam: (lastPage) =>
       lastPage.page * lastPage.pageSize < lastPage.total ? lastPage.page + 1 : undefined,
     placeholderData: keepPreviousData,
@@ -664,8 +892,8 @@ export function RequestLog({
 
   // 2) 轻量实时运行态心跳（< 1 ms 内存态）：每 min(refreshSec, 5)s 同步活跃线程数与实时吞吐
   const liveQuery = useQuery({
-    queryKey: ["dashboard", "liveSessions", source],
-    queryFn: () => api.liveSessions(source),
+    queryKey: ["dashboard", "liveSessions", effectiveSource],
+    queryFn: () => api.liveSessions(effectiveSource),
     enabled: visible && prefsReady,
     refetchInterval: visible && prefsReady ? Math.min(refreshSec, 5) * 1000 : false,
     refetchIntervalInBackground: false,
@@ -853,18 +1081,104 @@ export function RequestLog({
   );
 
   const layout = useMemo(() => computeRequestColumns(containerW), [containerW]);
-  const showSourceDot = source === "all";
+  const showSourceDot = effectiveSource === "all";
   const nowMs = liveSummary?.sampledAt ?? Date.now();
   const activeThreads = liveSummary?.totalActiveThreads ?? 0;
   const activeMain = liveSummary?.mainActiveCount ?? 0;
   const activeSubs = liveSummary?.subagentActiveCount ?? 0;
 
-  const hasDrillChip = Boolean(
-    drillFilter?.model ||
-      drillFilter?.project ||
-      drillFilter?.sessionId ||
-      (drillFilter?.status && drillFilter.status !== "all" && drillFilter.status !== "running"),
-  );
+  // 多维可独立清除的下钻芯片列表（时间 / 来源 / 模型 / 供应商 / 项目 / 会话 / 状态）
+  const drillChips = useMemo(() => {
+    if (!drillFilter) return [];
+    const chips: Array<{
+      key: string;
+      text: string;
+      title?: string;
+      icon?: "time" | "source";
+      sourceId?: SourceId;
+      onRemove: () => void;
+    }> = [];
+
+    if (drillFilter.timeRange) {
+      const tr = drillFilter.timeRange;
+      chips.push({
+        key: "timeRange",
+        text: tr.label,
+        title: `局部时间段筛选（不影响侧栏全局范围）：${new Date(tr.from).toLocaleString()} ~ ${new Date(tr.to).toLocaleString()}`,
+        icon: "time",
+        onRemove: () => updateDrill({ timeRange: undefined }),
+      });
+    }
+    if (drillFilter.sourceOverride) {
+      const sid = drillFilter.sourceOverride;
+      chips.push({
+        key: "source",
+        text: sourceLabel(sid),
+        title: `局部来源筛选（不影响侧栏全局数据源）：${sourceLabel(sid)}`,
+        icon: "source",
+        sourceId: sid,
+        onRemove: () => updateDrill({ sourceOverride: undefined }),
+      });
+    }
+    if (drillFilter.models && drillFilter.models.length > 0) {
+      const count = drillFilter.models.length;
+      const display =
+        drillFilter.modelLabel ??
+        (count === 1 ? drillFilter.models[0] : `${drillFilter.models[0]} 等 ${count} 项`);
+      chips.push({
+        key: "models",
+        text: `模型：${display}`,
+        title:
+          count > 1
+            ? `包含 ${count} 个原始模型：\n${drillFilter.models.join("\n")}`
+            : `精确模型：${drillFilter.models[0]}`,
+        onRemove: () => updateDrill({ models: undefined, model: undefined, modelLabel: undefined }),
+      });
+    } else if (drillFilter.model) {
+      chips.push({
+        key: "model",
+        text: `模型：${drillFilter.modelLabel ?? drillFilter.model}`,
+        title: `模型筛选：${drillFilter.model}`,
+        onRemove: () => updateDrill({ model: undefined, modelLabel: undefined }),
+      });
+    }
+    if (drillFilter.providers && drillFilter.providers.length > 0) {
+      const count = drillFilter.providers.length;
+      const display =
+        drillFilter.providerLabel ??
+        (count === 1 ? drillFilter.providers[0] : `${count} 个供应商`);
+      chips.push({
+        key: "providers",
+        text: `供应商：${display}`,
+        title: count > 1 ? `包含 ${count} 个供应商` : `供应商：${display}`,
+        onRemove: () => updateDrill({ providers: undefined, providerLabel: undefined }),
+      });
+    }
+    if (drillFilter.project) {
+      chips.push({
+        key: "project",
+        text: `项目：${drillFilter.projectLabel ?? drillFilter.project}`,
+        title: drillFilter.project,
+        onRemove: () => updateDrill({ project: undefined, projectLabel: undefined }),
+      });
+    }
+    if (drillFilter.sessionId) {
+      chips.push({
+        key: "session",
+        text: `会话：${drillFilter.sessionId}`,
+        title: drillFilter.sessionId,
+        onRemove: () => updateDrill({ sessionId: undefined }),
+      });
+    }
+    if (drillFilter.status && drillFilter.status !== "all" && drillFilter.status !== "running") {
+      chips.push({
+        key: "status",
+        text: `状态：${statusLabel(drillFilter.status)}`,
+        onRemove: () => updateDrill({ status: undefined }),
+      });
+    }
+    return chips;
+  }, [drillFilter, updateDrill]);
 
   const emptyState = (text: string, icon = false) => (
     <tr>
@@ -923,23 +1237,40 @@ export function RequestLog({
 
   const headerActions = (
     <div className="flex flex-wrap items-center gap-2">
-      {hasDrillChip && onClearDrillFilter && (
-        <span className="inline-flex h-7 items-center gap-1 rounded-full border border-clay/30 bg-clay/10 px-2.5 text-[11px] text-clay">
-          <span className="max-w-[160px] truncate">
-            {drillFilter?.label ??
-              drillFilter?.model ??
-              drillFilter?.project ??
-              drillFilter?.sessionId}
-          </span>
-          <button
-            type="button"
-            onClick={onClearDrillFilter}
-            className="inline-flex size-4 items-center justify-center rounded-full hover:bg-clay/20"
-            aria-label="清除下钻筛选"
-          >
-            <X size={10} />
-          </button>
-        </span>
+      {drillChips.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5" data-drill-chips="">
+          {drillChips.map((chip) => (
+            <span
+              key={chip.key}
+              data-drill-chip={chip.key}
+              title={chip.title}
+              className="inline-flex h-7 items-center gap-1.5 rounded-full border border-clay/30 bg-clay/10 px-2.5 text-[11px] text-clay"
+            >
+              {chip.icon === "time" && <CalendarClock size={11} className="shrink-0 opacity-85" />}
+              {chip.icon === "source" && chip.sourceId && (
+                <SourceDot source={chip.sourceId} active showTitle={false} className="shrink-0" />
+              )}
+              <span className="max-w-[180px] truncate">{chip.text}</span>
+              <button
+                type="button"
+                onClick={chip.onRemove}
+                className="inline-flex size-4 items-center justify-center rounded-full hover:bg-clay/20"
+                aria-label={`移除${chip.text}筛选`}
+              >
+                <X size={10} />
+              </button>
+            </span>
+          ))}
+          {drillChips.length > 1 && onClearDrillFilter && (
+            <button
+              type="button"
+              onClick={onClearDrillFilter}
+              className="h-7 rounded-full px-2 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+            >
+              清空
+            </button>
+          )}
+        </div>
       )}
       <SearchInput
         value={searchInput}
@@ -1052,7 +1383,9 @@ export function RequestLog({
                             g.title
                               ? `${g.title}${g.project ? `\n项目：${g.project}` : ""}${
                                   isLive
-                                    ? `\n实时吞吐：${liveTps > 5 ? `~${Math.round(liveTps)} tok/s` : "思考等待中"}`
+                                    ? liveTps > 5
+                                      ? `\n实时吞吐：~${Math.round(liveTps)} tok/s`
+                                      : `\n状态：${formatLivePhaseLabel(liveInfo?.mainPhase, liveInfo?.mainToolName, activeSubCount)}`
                                     : ""
                                 }`
                               : g.sessionId
@@ -1060,15 +1393,11 @@ export function RequestLog({
                         >
                           {g.title ?? "(无标题会话)"}
                         </ShimmerTitle>
-                        {activeSubCount > 0 && (
+                        {activeSubCount > 0 && liveInfo && (
                           <Hint
-                            className="w-[236px]"
+                            className="w-[268px]"
                             openDelay={140}
-                            content={
-                              <HintText title="并发子智能体">
-                                {activeSubCount} 个子智能体正在并行生成，其实时吞吐已汇总到主对话扫光速度与 Tokens 增量。
-                              </HintText>
-                            }
+                            content={<SubagentsHintCard info={liveInfo} />}
                           >
                             <span
                               onClick={(e) => e.stopPropagation()}
@@ -1298,8 +1627,9 @@ export function RequestLog({
                                       ? "text-foreground/85"
                                       : "text-muted-foreground/80",
                                 )}
+                                title={`该会话第 ${r.seq && r.seq > 0 ? r.seq : i + 1} 步`}
                               >
-                                #{String(i + 1).padStart(2, "0")}
+                                #{String(r.seq && r.seq > 0 ? r.seq : i + 1).padStart(2, "0")}
                               </span>
                               {(r.callCount ?? 1) > 1 && (
                                 <span
@@ -1551,6 +1881,140 @@ export function RequestLog({
                         </tr>
                       );
                     })}
+                  {open &&
+                    liveInfo &&
+                    (() => {
+                      const runningSids = new Set(
+                        g.requests.filter((r) => r.status === "running").map((r) => r.sessionId),
+                      );
+                      const synthetic: Array<{
+                        key: string;
+                        isSub: boolean;
+                        agentName: string | null;
+                        actionText: string;
+                        badgeText: string;
+                        elapsedMs: number;
+                      }> = [];
+                      if (
+                        liveInfo.mainRunning &&
+                        !liveInfo.isGrace &&
+                        liveInfo.mainPhase !== "grace" &&
+                        !runningSids.has(g.sessionId)
+                      ) {
+                        synthetic.push({
+                          key: `live-main:${g.sessionId}`,
+                          isSub: false,
+                          agentName: null,
+                          actionText:
+                            liveInfo.mainPhase === "tool"
+                              ? liveInfo.mainToolName
+                                ? `正在执行 ${liveInfo.mainToolName}…`
+                                : "正在执行工具…"
+                              : "等待模型首字输出…",
+                          badgeText: liveInfo.mainPhase === "tool" ? "执行工具" : "思考等待",
+                          elapsedMs: liveInfo.oldestMs,
+                        });
+                      }
+                      for (const sub of liveInfo.subagents ?? []) {
+                        if (sub.phase === "grace" || runningSids.has(sub.sessionId)) continue;
+                        synthetic.push({
+                          key: `live-sub:${sub.sessionId}`,
+                          isSub: true,
+                          agentName: subagentDisplayName(sub),
+                          actionText:
+                            sub.phase === "tool"
+                              ? sub.toolName
+                                ? `正在执行 ${sub.toolName}…`
+                                : "正在执行工具…"
+                              : sub.phase === "generating"
+                                ? "子智能体流式生成中…"
+                                : "等待模型首字输出…",
+                          badgeText:
+                            sub.phase === "tool"
+                              ? "执行工具"
+                              : sub.phase === "generating"
+                                ? "在途"
+                                : "思考等待",
+                          elapsedMs: sub.elapsedMs,
+                        });
+                      }
+                      return synthetic.map((item) => (
+                        <tr key={item.key} className={cn(TR_CHILD, item.isSub && "bg-accent/15")}>
+                          <td className={cn(TD_BASE, "max-w-0")}>
+                            <div
+                              className={cn(
+                                "flex min-w-0 items-center gap-1.5",
+                                item.isSub ? "pl-5" : "pl-3",
+                              )}
+                            >
+                              {item.isSub && (
+                                <span
+                                  className="h-3.5 w-[1.5px] shrink-0 rounded-full"
+                                  style={{ background: srcColor, opacity: 0.55 }}
+                                  aria-hidden
+                                />
+                              )}
+                              <span
+                                className="dot-live size-1.5 shrink-0 rounded-full"
+                                style={
+                                  {
+                                    background: srcColor,
+                                    "--dot-dur": `${liveDotDurationSec(0)}s`,
+                                  } as CSSProperties
+                                }
+                                title={item.badgeText}
+                              />
+                              {item.isSub && item.agentName && (
+                                <>
+                                  <span className="shrink-0 max-w-[140px] truncate font-mono text-[10.5px] text-foreground/80">
+                                    {item.agentName}
+                                  </span>
+                                  <span className="shrink-0 text-muted-foreground/45">·</span>
+                                </>
+                              )}
+                              <ShimmerTitle
+                                active
+                                liveTps={0}
+                                className="text-[11.5px] font-medium"
+                                title={item.actionText}
+                              >
+                                {item.actionText}
+                              </ShimmerTitle>
+                            </div>
+                          </td>
+                          <td className={TD_BASE}>
+                            <EmptyDash />
+                          </td>
+                          <td className={TD_BASE}>
+                            <span className="font-mono text-[10px] text-clay">{item.badgeText}</span>
+                          </td>
+                          <td className={TD_NUM}>
+                            <EmptyDash />
+                          </td>
+                          <td className={cn(TD_BASE, "text-center")}>
+                            <EmptyDash className="text-[11px]" />
+                          </td>
+                          <td className={TD_NUM}>
+                            <EmptyDash />
+                          </td>
+                          <td className={TD_NUM}>
+                            <div className="flex flex-col items-end leading-tight">
+                              <span className="text-[11px] text-foreground/80 tabular-nums">
+                                {item.elapsedMs >= 1000
+                                  ? fmtElapsedCompact(item.elapsedMs)
+                                  : "进行中"}
+                              </span>
+                              <span className="text-[9.5px] text-muted-foreground">
+                                {item.badgeText}
+                              </span>
+                            </div>
+                          </td>
+                          <td className={TD_NUM}>
+                            <EmptyDash />
+                          </td>
+                        </tr>
+                      ));
+                    })()}
                 </Fragment>
               );
             })}
@@ -1569,7 +2033,7 @@ export function RequestLog({
               emptyState(
                 statusTab === "running"
                   ? "当前没有正在运行的对话"
-                  : searchInput || hasDrillChip
+                  : searchInput || drillChips.length > 0
                     ? "没有匹配当前筛选条件的会话"
                     : "该时间范围内没有数据",
                 true,

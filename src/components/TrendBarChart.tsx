@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
-import { ChevronUp, Loader2, X } from "lucide-react";
+import { ArrowUpRight, ChevronUp, Loader2, X } from "lucide-react";
 import { Popover as PopoverPrimitive } from "radix-ui";
 import {
   CartesianGrid,
@@ -20,14 +20,17 @@ import { deriveSourceShade } from "../lib/fluidBarRenderer";
 import type { MergedModelVariant } from "../lib/modelNormalize";
 import {
   GRANULARITY_SUB_LABEL,
+  bucketToTimeRange,
   describeAxisBucket,
   fmtAxisTickCompact,
   fmtBucketTooltip,
   inferGranularity,
   resolveGranularityConfig,
+  resolveSnapshotBounds,
   rollupTrendSeries,
 } from "../lib/trendGranularity";
 import { useResolvedTheme } from "../theme";
+import type { RequestLogDrillFilter } from "./RequestLog";
 import { ChartMetric, ChartMetricsStrip } from "./ui/chart-metrics";
 import { ChartTip } from "./ui/chart-tip";
 import { barScale } from "./ui/data-viz";
@@ -117,6 +120,7 @@ export function TrendBarChart({
   fetchByGranularity,
   transformPoints,
   extraActions,
+  onDrillToLog,
 }: {
   title: string;
   queryKind: "modelTrend" | "providerTrend";
@@ -131,6 +135,7 @@ export function TrendBarChart({
   transformPoints?: (rawPoints: TrendDatum[]) => TransformedTrendData;
   /** 标题栏右侧附加控件（如「原始 | 聚合」切换器） */
   extraActions?: ReactNode;
+  onDrillToLog?: (filter: RequestLogDrillFilter) => void;
 }) {
   const theme = useResolvedTheme();
   const palette = useChartPalette();
@@ -144,14 +149,51 @@ export function TrendBarChart({
   });
   const [hintPlacements, setHintPlacements] = useState<Record<string, PopupPlacement>>({});
   const otherBtnRef = useRef<HTMLButtonElement>(null);
+  const lineWrapRef = useRef<HTMLDivElement>(null);
+  const [pinnedLine, setPinnedLine] = useState<{
+    bucket: string;
+    tipLabel: string;
+    x: number;
+    y: number;
+    entries: Array<{ id: string; label: string; color: string; value: number }>;
+  } | null>(null);
   const isBar = metric === "tokens" || metric === "cost";
+  const snapshotBounds = useMemo(
+    () => resolveSnapshotBounds(request?.range, dataUpdatedAt),
+    [request?.range, dataUpdatedAt],
+  );
 
   const rangeKey = request ? dashboardViewKey(request) : "";
   useEffect(() => {
     setGrainOverride(null);
     setHoveredSeries(null);
     setOtherOpen(false);
+    setPinnedLine(null);
   }, [rangeKey]);
+
+  // 切换原始/聚合分组模式时清除折线钉选，防止展示旧分组条目
+  useEffect(() => {
+    setPinnedLine(null);
+  }, [transformPoints]);
+
+  // 折线钉选卡片：点图外或按 Esc 关闭
+  useEffect(() => {
+    if (!pinnedLine) return;
+    const onDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (target && lineWrapRef.current?.contains(target)) return;
+      setPinnedLine(null);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setPinnedLine(null);
+    };
+    document.addEventListener("pointerdown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("pointerdown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [pinnedLine]);
 
   const defaultBuckets = useMemo(() => points.map((p) => p.bucket), [points]);
   const granCfg = useMemo(
@@ -480,6 +522,70 @@ export function TrendBarChart({
   const leadLabel = queryKind === "modelTrend" ? "主力模型" : "主力供应商";
   const otherMaxVal = seriesInfo.otherItems[0]?.value ?? 1;
 
+  // 将任意系列 id（含聚合模型规范键与「其他」长尾桶）解析为精确的请求日志下钻筛选
+  const expandModelRawIds = (seriesId: string): string[] => {
+    if (seriesId === OTHER) {
+      const seen = new Set<string>();
+      for (const item of seriesInfo.otherItems) {
+        const variants = transformed.variants?.get(item.id);
+        if (variants && variants.length > 0) {
+          for (const v of variants) seen.add(v.modelId);
+        } else {
+          seen.add(item.id);
+        }
+      }
+      return [...seen];
+    }
+    const variants = transformed.variants?.get(seriesId);
+    if (variants && variants.length > 0) {
+      return [...new Set(variants.map((v) => v.modelId))];
+    }
+    return [seriesId];
+  };
+
+  const drillBucketSeries = (bucket: string, seriesId: string | null) => {
+    if (!onDrillToLog) return;
+    const timeRange = bucketToTimeRange(bucket, snapshotBounds);
+    if (!timeRange) return;
+    setPinnedLine(null);
+
+    if (!seriesId) {
+      onDrillToLog({ timeRange, label: timeRange.label });
+      return;
+    }
+
+    if (queryKind === "modelTrend") {
+      const rawModels = expandModelRawIds(seriesId);
+      const modelLabel =
+        seriesId === OTHER
+          ? `其他 (${seriesInfo.otherItems.length} 项)`
+          : resolveLabel(seriesId);
+      onDrillToLog({
+        timeRange,
+        models: rawModels.length > 0 ? rawModels : undefined,
+        modelLabel,
+        label: `${modelLabel} · ${timeRange.label}`,
+      });
+      return;
+    }
+
+    // providerTrend
+    const rawProviders =
+      seriesId === OTHER
+        ? seriesInfo.otherItems.map((item) => item.id)
+        : [seriesId];
+    const providerLabel =
+      seriesId === OTHER
+        ? `其他 (${seriesInfo.otherItems.length} 项)`
+        : resolveLabel(seriesId);
+    onDrillToLog({
+      timeRange,
+      providers: rawProviders.length > 0 ? rawProviders : undefined,
+      providerLabel,
+      label: `${providerLabel} · ${timeRange.label}`,
+    });
+  };
+
   return (
     <Panel
       title={
@@ -499,7 +605,10 @@ export function TrendBarChart({
             <Segmented
               value={effectiveGrain}
               options={granCfg.options}
-              onChange={(next) => setGrainOverride(next === granCfg.defaultGranularity ? null : next)}
+              onChange={(next) => {
+                setGrainOverride(next === granCfg.defaultGranularity ? null : next);
+                setPinnedLine(null);
+              }}
             />
           )}
           <Segmented
@@ -509,6 +618,7 @@ export function TrendBarChart({
               setMetric(next);
               setHoveredSeries(null);
               setOtherOpen(false);
+              setPinnedLine(null);
             }}
           />
         </div>
@@ -577,9 +687,18 @@ export function TrendBarChart({
                 tooltipWidth={268}
                 highlightSeriesId={hoveredSeries}
                 prefix={`${queryKind}-${metric}-${activeGrain}`}
+                onPinnedRepeatClick={(hit, activeSegmentId) => {
+                  const info = bucketRows.get(hit.item.key);
+                  if (!info || info.total <= 0) return;
+                  drillBucketSeries(hit.item.key, activeSegmentId);
+                }}
                 renderTooltip={(hit, ctx) => {
                   const info = bucketRows.get(hit.item.key);
                   if (!info) return null;
+                  const canDrill = Boolean(ctx.pinned && onDrillToLog && info.total > 0);
+                  const targetRow = ctx.activeSegmentId
+                    ? info.rows.find((r) => r.id === ctx.activeSegmentId) ?? null
+                    : null;
                   return (
                     <HintCard className="relative w-[268px]">
                       {ctx.pinned && (
@@ -605,7 +724,7 @@ export function TrendBarChart({
                       </div>
 
                       {info.rows.length > 0 ? (
-                        <div className="mt-2 space-y-1 border-t border-border/50 pt-2">
+                        <div className="mt-2 space-y-0.5 border-t border-border/50 pt-2">
                           {info.rows.length > 1 && info.total > 0 && (
                             <div className="mb-1.5 flex h-1.5 w-full overflow-hidden rounded-full bg-accent/60">
                               {info.rows.map((r) => (
@@ -621,6 +740,53 @@ export function TrendBarChart({
                           )}
                           {info.rows.map((r) => {
                             const isTarget = ctx.activeSegmentId === r.id;
+                            if (canDrill) {
+                              return (
+                                <button
+                                  key={r.id}
+                                  type="button"
+                                  onClick={() => {
+                                    ctx.onClose();
+                                    drillBucketSeries(hit.item.key, r.id);
+                                  }}
+                                  title={`查看 ${r.label} 在 ${info.tipLabel} 的请求日志`}
+                                  className={cn(
+                                    "group/row flex w-full items-center gap-1.5 rounded-md px-1.5 py-0.5 text-left text-[11px] transition-colors hover:bg-accent/80",
+                                    isTarget && "bg-accent/80 ring-1 ring-border/70",
+                                  )}
+                                >
+                                  <span
+                                    className="size-2 shrink-0 rounded-full"
+                                    style={{ background: r.hex }}
+                                  />
+                                  <span
+                                    className={cn(
+                                      "min-w-0 truncate",
+                                      isTarget
+                                        ? "font-medium text-foreground"
+                                        : "text-muted-foreground group-hover/row:text-foreground",
+                                    )}
+                                  >
+                                    {r.label}
+                                  </span>
+                                  <span className="ml-auto shrink-0 font-mono tabular-nums text-foreground">
+                                    {fmtV(r.value)}
+                                  </span>
+                                  {info.total > 0 && (
+                                    <span className="w-[34px] shrink-0 text-right font-mono text-[10px] tabular-nums text-muted-foreground">
+                                      {Math.round((r.value / info.total) * 100)}%
+                                    </span>
+                                  )}
+                                  <ArrowUpRight
+                                    size={11}
+                                    className={cn(
+                                      "shrink-0 text-muted-foreground transition-opacity",
+                                      isTarget ? "opacity-80" : "opacity-0 group-hover/row:opacity-100",
+                                    )}
+                                  />
+                                </button>
+                              );
+                            }
                             return (
                               <div
                                 key={r.id}
@@ -658,65 +824,245 @@ export function TrendBarChart({
                           该时段无用量
                         </div>
                       )}
+
+                      {canDrill && (
+                        <div className="mt-2 flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            data-drill-action=""
+                            onClick={() => {
+                              ctx.onClose();
+                              drillBucketSeries(hit.item.key, targetRow ? targetRow.id : null);
+                            }}
+                            className="flex min-w-0 flex-1 items-center justify-between gap-1.5 rounded-md border border-border/60 bg-accent/55 px-2 py-1 text-[10.5px] font-medium text-foreground transition-colors hover:border-clay/40 hover:bg-clay/12 hover:text-clay"
+                          >
+                            <span className="truncate">
+                              {targetRow
+                                ? `再点一次查看 ${targetRow.label}`
+                                : "再点一次查看该时段日志"}
+                            </span>
+                            <ArrowUpRight size={12} className="shrink-0 opacity-80" />
+                          </button>
+                          {targetRow && info.rows.length > 1 && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                ctx.onClose();
+                                drillBucketSeries(hit.item.key, null);
+                              }}
+                              title={`查看 ${info.tipLabel} 全部请求`}
+                              className="shrink-0 rounded-md border border-border/60 px-2 py-1 text-[10.5px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                            >
+                              全部
+                            </button>
+                          )}
+                        </div>
+                      )}
+                      {ctx.pinned && info.total <= 0 && (
+                        <div className="mt-2 border-t border-border/40 pt-1.5 text-[10px] text-muted-foreground/80">
+                          该时段无请求记录
+                        </div>
+                      )}
                     </HintCard>
                   );
                 }}
               />
             </div>
           ) : (
-            <ResponsiveContainer width="100%" height={286} className="px-1">
-              <ComposedChart data={lineData} margin={{ top: 14, right: 48, bottom: 8, left: 0 }}>
-                <CartesianGrid stroke={palette.grid} strokeDasharray="2 6" strokeOpacity={0.65} vertical={false} />
-                <XAxis
-                  dataKey="tickLabel"
-                  tick={{ fill: palette.tick, fontSize: 11 }}
-                  tickLine={false}
-                  axisLine={{ stroke: palette.grid }}
-                  minTickGap={24}
-                />
-                <YAxis
-                  tickFormatter={(v) => fmtV(v)}
-                  tick={{ fill: palette.tick, fontSize: 11 }}
-                  tickLine={false}
-                  axisLine={false}
-                  width={56}
-                />
-                <Tooltip
-                  cursor={{ stroke: palette.tick, strokeDasharray: "4 4", strokeOpacity: 0.6 }}
-                  content={({ active, payload }) => {
-                    const row = payload?.[0]?.payload as { tipLabel?: string } | undefined;
-                    const rows = (payload ?? [])
-                      .filter((p: any) => p.value != null)
-                      .sort((a: any, b: any) => b.value - a.value)
-                      .map((p: any) => ({
-                        key: p.name,
-                        color: p.stroke ?? p.color ?? p.fill,
-                        name: p.name,
-                        value: `${fmtV(p.value)} tok/s`,
-                      }));
-                    return <ChartTip active={active} label={row?.tipLabel} rows={rows} />;
+            <div ref={lineWrapRef} className="relative px-1">
+              <ResponsiveContainer width="100%" height={286}>
+                <ComposedChart
+                  data={lineData}
+                  margin={{ top: 14, right: 48, bottom: 8, left: 0 }}
+                  className={onDrillToLog ? "cursor-pointer" : undefined}
+                  onClick={(state: any) => {
+                    const idx = state?.activeTooltipIndex;
+                    if (typeof idx !== "number" || idx < 0 || idx >= lineData.length) {
+                      setPinnedLine(null);
+                      return;
+                    }
+                    const row = lineData[idx];
+                    const bucket = String(row.bucket ?? "");
+                    if (!bucket) return;
+                    const entries = series
+                      .filter((name) => name !== OTHER)
+                      .map((name) => ({
+                        id: name,
+                        label: resolveLabel(name),
+                        color: colorOfName(name),
+                        value: typeof row[name] === "number" ? (row[name] as number) : null,
+                      }))
+                      .filter(
+                        (e): e is { id: string; label: string; color: string; value: number } =>
+                          e.value != null && e.value > 0,
+                      )
+                      .sort((a, b) => b.value - a.value);
+
+                    if (pinnedLine && pinnedLine.bucket === bucket) {
+                      if (entries.length > 0 && onDrillToLog) {
+                        drillBucketSeries(bucket, null);
+                      } else {
+                        setPinnedLine(null);
+                      }
+                      return;
+                    }
+                    const coord = state?.activeCoordinate as { x?: number; y?: number } | undefined;
+                    setPinnedLine({
+                      bucket,
+                      tipLabel: String(row.tipLabel ?? bucket),
+                      x: typeof coord?.x === "number" ? coord.x : 120,
+                      y: typeof coord?.y === "number" ? coord.y : 48,
+                      entries,
+                    });
                   }}
-                />
-                {series.map((name) => {
-                  if (name === OTHER) return null;
-                  const color = colorOfName(name);
-                  const dimmed = hoveredSeries != null && hoveredSeries !== name;
-                  return (
-                    <Line
-                      key={name}
-                      type="monotone"
-                      dataKey={(row: any) => row[name]}
-                      name={resolveLabel(name)}
-                      stroke={color}
-                      strokeWidth={hoveredSeries === name ? 2.4 : 1.6}
-                      strokeOpacity={dimmed ? 0.2 : 0.95}
-                      dot={dotOf(color, name, singleVal(name))}
-                      isAnimationActive={false}
+                >
+                  <CartesianGrid stroke={palette.grid} strokeDasharray="2 6" strokeOpacity={0.65} vertical={false} />
+                  <XAxis
+                    dataKey="tickLabel"
+                    tick={{ fill: palette.tick, fontSize: 11 }}
+                    tickLine={false}
+                    axisLine={{ stroke: palette.grid }}
+                    minTickGap={24}
+                  />
+                  <YAxis
+                    tickFormatter={(v) => fmtV(v)}
+                    tick={{ fill: palette.tick, fontSize: 11 }}
+                    tickLine={false}
+                    axisLine={false}
+                    width={56}
+                  />
+                  <Tooltip
+                    cursor={{ stroke: palette.tick, strokeDasharray: "4 4", strokeOpacity: 0.6 }}
+                    content={({ active, payload }) => {
+                      if (pinnedLine) return null;
+                      const row = payload?.[0]?.payload as { tipLabel?: string } | undefined;
+                      const rows = (payload ?? [])
+                        .filter((p: any) => p.value != null)
+                        .sort((a: any, b: any) => b.value - a.value)
+                        .map((p: any) => ({
+                          key: p.name,
+                          color: p.stroke ?? p.color ?? p.fill,
+                          name: p.name,
+                          value: `${fmtV(p.value)} tok/s`,
+                        }));
+                      return <ChartTip active={active} label={row?.tipLabel} rows={rows} />;
+                    }}
+                  />
+                  {series.map((name) => {
+                    if (name === OTHER) return null;
+                    const color = colorOfName(name);
+                    const dimmed = hoveredSeries != null && hoveredSeries !== name;
+                    return (
+                      <Line
+                        key={name}
+                        type="monotone"
+                        dataKey={(row: any) => row[name]}
+                        name={resolveLabel(name)}
+                        stroke={color}
+                        strokeWidth={hoveredSeries === name ? 2.4 : 1.6}
+                        strokeOpacity={dimmed ? 0.2 : 0.95}
+                        dot={dotOf(color, name, singleVal(name))}
+                        isAnimationActive={false}
+                      />
+                    );
+                  })}
+                </ComposedChart>
+              </ResponsiveContainer>
+              {pinnedLine && (() => {
+                const wrapW = lineWrapRef.current?.clientWidth ?? 640;
+                const cardW = 264;
+                const left = Math.max(
+                  8,
+                  Math.min(
+                    wrapW - cardW - 8,
+                    pinnedLine.x + 14 + cardW <= wrapW - 8 ? pinnedLine.x + 14 : pinnedLine.x - cardW - 14,
+                  ),
+                );
+                const top = Math.max(8, Math.min(110, pinnedLine.y - 12));
+                const canDrill = Boolean(onDrillToLog && pinnedLine.entries.length > 0);
+                const speedTitle = metric === "decodeSpeed" ? "解码速度" : "总速度";
+                return (
+                  <>
+                    <div
+                      aria-hidden
+                      className="pointer-events-none absolute bottom-9 top-3.5 w-px border-l border-dashed border-clay/65"
+                      style={{ left: pinnedLine.x + 4 }}
                     />
-                  );
-                })}
-              </ComposedChart>
-            </ResponsiveContainer>
+                    <div
+                      data-line-tip=""
+                      className="pointer-events-auto absolute z-30"
+                      style={{ left, top }}
+                    >
+                      <div className="heat-tip-in">
+                        <HintCard className="relative w-[264px]">
+                          <button
+                            type="button"
+                            onClick={() => setPinnedLine(null)}
+                            aria-label="关闭详情"
+                            className="absolute right-1.5 top-1.5 inline-flex size-5 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                          >
+                            <X size={12} />
+                          </button>
+                          <div className="pr-5 text-[10.5px] font-medium text-muted-foreground">
+                            {pinnedLine.tipLabel} · {speedTitle}
+                          </div>
+                          {pinnedLine.entries.length > 0 ? (
+                            <div className="mt-2 max-h-[210px] space-y-0.5 overflow-y-auto border-t border-border/50 pt-1.5">
+                              {pinnedLine.entries.map((entry) =>
+                                canDrill ? (
+                                  <button
+                                    key={entry.id}
+                                    type="button"
+                                    onClick={() => drillBucketSeries(pinnedLine.bucket, entry.id)}
+                                    title={`查看 ${entry.label} 在 ${pinnedLine.tipLabel} 的请求日志`}
+                                    className="group/row flex w-full items-center gap-1.5 rounded-md px-1.5 py-0.5 text-left text-[11px] transition-colors hover:bg-accent/80"
+                                  >
+                                    <span className="size-2 shrink-0 rounded-full" style={{ background: entry.color }} />
+                                    <span className="min-w-0 truncate text-muted-foreground group-hover/row:text-foreground">
+                                      {entry.label}
+                                    </span>
+                                    <span className="ml-auto shrink-0 font-mono tabular-nums text-foreground">
+                                      {fmtV(entry.value)} tok/s
+                                    </span>
+                                    <ArrowUpRight
+                                      size={11}
+                                      className="shrink-0 text-muted-foreground opacity-0 transition-opacity group-hover/row:opacity-100"
+                                    />
+                                  </button>
+                                ) : (
+                                  <div key={entry.id} className="flex items-center gap-1.5 px-1.5 py-0.5 text-[11px]">
+                                    <span className="size-2 shrink-0 rounded-full" style={{ background: entry.color }} />
+                                    <span className="min-w-0 truncate text-muted-foreground">{entry.label}</span>
+                                    <span className="ml-auto shrink-0 font-mono tabular-nums text-foreground">
+                                      {fmtV(entry.value)} tok/s
+                                    </span>
+                                  </div>
+                                ),
+                              )}
+                            </div>
+                          ) : (
+                            <div className="mt-2 border-t border-border/50 pt-2 text-[11px] text-muted-foreground">
+                              该时段无速度数据
+                            </div>
+                          )}
+                          {canDrill && (
+                            <button
+                              type="button"
+                              data-drill-action=""
+                              onClick={() => drillBucketSeries(pinnedLine.bucket, null)}
+                              className="mt-2 flex w-full items-center justify-between gap-1.5 rounded-md border border-border/60 bg-accent/55 px-2 py-1 text-[10.5px] font-medium text-foreground transition-colors hover:border-clay/40 hover:bg-clay/12 hover:text-clay"
+                            >
+                              <span className="truncate">再点一次查看该时段全部日志</span>
+                              <ArrowUpRight size={12} className="shrink-0 opacity-80" />
+                            </button>
+                          )}
+                        </HintCard>
+                      </div>
+                    </div>
+                  </>
+                );
+              })()}
+            </div>
           )}
 
           {/* 紧凑交互式底栏图例：悬停突出对应系列，点击「其他」弹出收纳的完整明细列表 */}

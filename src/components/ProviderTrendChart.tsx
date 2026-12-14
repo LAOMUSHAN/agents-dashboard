@@ -2,6 +2,7 @@ import { useCallback, useMemo } from "react";
 import type { ProviderStat, ProviderTrendPoint, TrendGranularity } from "../../shared/types";
 import { api } from "../api";
 import type { DashboardRequest } from "../data/requests";
+import type { RequestLogDrillFilter } from "./RequestLog";
 import { TrendBarChart, type TrendDatum } from "./TrendBarChart";
 
 export function ProviderTrendChart({
@@ -10,6 +11,7 @@ export function ProviderTrendChart({
   providers,
   request,
   dataUpdatedAt,
+  onDrillToLog,
 }: {
   points: ProviderTrendPoint[];
   /** providerId -> 展示名(来自按供应商表格的数据) */
@@ -17,6 +19,7 @@ export function ProviderTrendChart({
   providers?: ProviderStat[];
   request?: DashboardRequest;
   dataUpdatedAt?: number;
+  onDrillToLog?: (filter: RequestLogDrillFilter) => void;
 }) {
   const data = useMemo<TrendDatum[]>(
     () => points.map((p) => ({ bucket: p.bucket, values: p.providers })),
@@ -49,6 +52,7 @@ export function ProviderTrendChart({
       request={request}
       dataUpdatedAt={dataUpdatedAt}
       fetchByGranularity={fetchByGranularity}
+      onDrillToLog={onDrillToLog}
     />
   );
 }

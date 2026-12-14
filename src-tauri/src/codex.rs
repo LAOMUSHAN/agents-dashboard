@@ -1587,10 +1587,11 @@ fn parse_reader<R: BufRead>(
         };
     }
 
-    // 文件末尾仍有未闭合且不在等待工具执行的 10 分钟内新鲜调用：记一条 running 供实时速度在途感知
+    // 文件末尾仍有未闭合且不在等待工具执行的 10 分钟内新鲜调用：记一条 running 供实时速度在途感知；
+    // 若正在等待工具返回，则把 15 分钟内新鲜的 pending_tools 记为 running 工具（不进 model_usage，不污染实时流速）
+    let parse_now = now_ms();
     if pending_tools.is_empty() {
         if let (Some(st), Some(model)) = (active_call_start_ms, cur_model.as_ref()) {
-            let parse_now = now_ms();
             if st > 0 && parse_now >= st && parse_now - st <= 600_000 {
                 models.push(ModelRow {
                     id: format!("{file_tag}:running"),
@@ -1617,6 +1618,19 @@ fn parse_reader<R: BufRead>(
                     cancelled_by_user: 0,
                     error_type: None,
                     error_message: None,
+                });
+            }
+        }
+    } else {
+        for (tool_name, start_ms) in pending_tools.into_values() {
+            if start_ms > 0 && parse_now >= start_ms && parse_now - start_ms <= 900_000 {
+                tools.push(ToolRow {
+                    file_path: file.canonical.clone(),
+                    session_id: sid.clone(),
+                    tool_name,
+                    status: "running".to_string(),
+                    started_at: start_ms,
+                    duration_ms: None,
                 });
             }
         }

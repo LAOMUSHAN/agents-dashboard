@@ -1194,10 +1194,20 @@ fn parse_session_file(path: &Path) -> Result<ParsedSession, AppError> {
             (Some(e), Some(done)) if e > done => None,
             (e, _) => e,
         };
+        let is_running_tool = !t.is_error
+            && !t.result_seen
+            && end.is_none()
+            && step_done.is_none()
+            && !turn_reason.contains_key(&t.turn)
+            && t.start > 0
+            && parse_now >= t.start
+            && parse_now - t.start <= 900_000;
         let status = if t.is_error {
             "error"
         } else if t.result_seen || end.is_some() {
             "completed"
+        } else if is_running_tool {
+            "running"
         } else if any_cancelled {
             "cancelled"
         } else {

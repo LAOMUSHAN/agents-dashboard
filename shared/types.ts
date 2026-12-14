@@ -276,6 +276,8 @@ export interface RequestRow {
   source: string;
   /** model_usage.id 在 zcode 库里是 TEXT(如 usage_model_xxx) */
   id: string;
+  /** 该条请求在所属根会话（完整无筛选历史，按 startedAt ASC, id ASC）中的真实 1-based 步骤序号 */
+  seq?: number;
   /** 该请求实际所属会话 id（含前缀；子智能体行与组头 sessionId 不同） */
   sessionId?: string;
   startedAt: number;
@@ -311,19 +313,38 @@ export interface RequestRow {
   tools?: StepToolSummary[];
 }
 
+/** 单个运行中子智能体的实时阶段详情 */
+export interface LiveSubagentStatus {
+  sessionId: string;
+  agent: string | null;
+  phase: "generating" | "tool" | "thinking" | "grace";
+  toolName: string | null;
+  liveTps: number;
+  elapsedMs: number;
+}
+
 /** 单个活跃根会话及其并发子智能体实时吞吐状态 */
 export interface LiveSessionStatus {
   rootSessionId: string;
   source: string;
   mainRunning: boolean;
+  /** 当前运行中的子智能体总数（含正在吐字、执行工具、思考等待与宽限期，按会话去重） */
   activeSubagents: number;
+  /** 其中此刻正在 LLM 流式生成（吐字在途）的子智能体数 */
+  generatingSubagents: number;
   activeSubagentIds: string[];
+  /** 主对话当前阶段 */
+  mainPhase: "generating" | "tool" | "thinking" | "waiting_subagents" | "grace" | "idle";
+  /** 主对话当前正在执行的工具名（若有） */
+  mainToolName: string | null;
+  /** 各运行中子智能体的实时阶段与吞吐明细 */
+  subagents: LiveSubagentStatus[];
   /** 该主对话聚合实时吞吐（tok/s，含所有并发运行中子智能体） */
   liveTps: number;
   /** 各运行中子智能体会话自身的实时吞吐（key = child sessionId） */
   subagentTps: Record<string, number>;
   oldestMs: number;
-  /** true 表示 L2 工具执行间隙 15s 宽限期 */
+  /** true 表示仅靠 L2 工具执行间隙宽限期维系 */
   isGrace: boolean;
 }
 
@@ -341,7 +362,12 @@ export interface LiveSessionsSummary {
 export interface RequestLogFilters {
   search?: string;
   status?: "all" | "running" | "completed" | "error" | "cancelled";
+  /** 模糊子串匹配（向后兼容） */
   model?: string;
+  /** 精确多模型匹配（忽略大小写，非空时优先于 model；用于原始单模型与同名聚合变体集合） */
+  models?: string[];
+  /** 精确多供应商匹配（带来源前缀的 providerId，如 "zc:anthropic"） */
+  providers?: string[];
   project?: string;
   sessionId?: string;
 }

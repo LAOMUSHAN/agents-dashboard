@@ -1816,7 +1816,23 @@ pub fn get_request_log_filtered(
             root_vals.push(SqlVal::Text(sid.to_string()));
             root_vals.push(SqlVal::Text(sid.to_string()));
         }
-        if let Some(model) = filters
+        let exact_models: Vec<String> = filters
+            .models
+            .as_ref()
+            .map(|list| {
+                list.iter()
+                    .map(|s| s.trim().to_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !exact_models.is_empty() {
+            let ph = vec!["?"; exact_models.len()].join(",");
+            root_conds.push(format!("LOWER(mu.model_id) IN ({ph})"));
+            for m in exact_models {
+                root_vals.push(SqlVal::Text(m));
+            }
+        } else if let Some(model) = filters
             .model
             .as_deref()
             .map(str::trim)
@@ -1825,6 +1841,23 @@ pub fn get_request_log_filtered(
             let pat = format!("%{}%", model.to_lowercase());
             root_conds.push("LOWER(mu.model_id) LIKE ?".into());
             root_vals.push(SqlVal::Text(pat));
+        }
+        let exact_providers: Vec<String> = filters
+            .providers
+            .as_ref()
+            .map(|list| {
+                list.iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !exact_providers.is_empty() {
+            let ph = vec!["?"; exact_providers.len()].join(",");
+            root_conds.push(format!("mu.provider_id IN ({ph})"));
+            for p in exact_providers {
+                root_vals.push(SqlVal::Text(p));
+            }
         }
         if let Some(proj) = filters
             .project
@@ -1948,7 +1981,7 @@ pub fn get_request_log_filtered(
         &root_ids,
         range,
         status_filter,
-        filters.model.as_deref(),
+        filters,
         live_floor,
     )? {
         fast
@@ -1969,7 +2002,23 @@ pub fn get_request_log_filtered(
                 detail_vals.push(SqlVal::Integer(live_floor));
             }
         }
-        if let Some(model) = filters
+        let exact_models: Vec<String> = filters
+            .models
+            .as_ref()
+            .map(|list| {
+                list.iter()
+                    .map(|s| s.trim().to_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !exact_models.is_empty() {
+            let ph = vec!["?"; exact_models.len()].join(",");
+            detail_conds.push(format!("LOWER(mu.model_id) IN ({ph})"));
+            for m in exact_models {
+                detail_vals.push(SqlVal::Text(m));
+            }
+        } else if let Some(model) = filters
             .model
             .as_deref()
             .map(str::trim)
@@ -1977,6 +2026,23 @@ pub fn get_request_log_filtered(
         {
             detail_conds.push("LOWER(mu.model_id) LIKE ?".into());
             detail_vals.push(SqlVal::Text(format!("%{}%", model.to_lowercase())));
+        }
+        let exact_providers: Vec<String> = filters
+            .providers
+            .as_ref()
+            .map(|list| {
+                list.iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !exact_providers.is_empty() {
+            let ph = vec!["?"; exact_providers.len()].join(",");
+            detail_conds.push(format!("mu.provider_id IN ({ph})"));
+            for p in exact_providers {
+                detail_vals.push(SqlVal::Text(p));
+            }
         }
 
         let scoped_where = format!("WHERE {}", detail_conds.join(" AND "));
@@ -1989,12 +2055,13 @@ pub fn get_request_log_filtered(
                     mu.retry_count, mu.cancelled_by_user, mu.context_exceeded,
                     mu.error_type, mu.error_code, mu.error_message
              {FROM_CLAUSE} {scoped_where}
-             ORDER BY mu.started_at ASC"
+             ORDER BY mu.started_at ASC, mu.id ASC"
         ))?;
         let mapped = stmt.query_map(params_from_iter(detail_vals.iter()), |r| {
             Ok(RawReqRow {
                 source: r.get(0)?,
                 id: r.get(1)?,
+                seq: 0,
                 session_id: r.get(2)?,
                 started_at: r.get(3)?,
                 model_id: r.get(4)?,
@@ -2020,7 +2087,59 @@ pub fn get_request_log_filtered(
                 error_message: r.get(24)?,
             })
         })?;
-        mapped.collect::<rusqlite::Result<Vec<_>>>()?
+        let mut rows = mapped.collect::<rusqlite::Result<Vec<_>>>()?;
+        let has_sub_filter = range.from.is_some()
+            || range.to.is_some()
+            || status_filter.is_some()
+            || filters
+                .models
+                .as_ref()
+                .is_some_and(|v| v.iter().any(|s| !s.trim().is_empty()))
+            || filters
+                .model
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || filters
+                .providers
+                .as_ref()
+                .is_some_and(|v| v.iter().any(|s| !s.trim().is_empty()));
+        if has_sub_filter && !rows.is_empty() {
+            let mut seq_vals: Vec<SqlVal> =
+                root_ids.iter().map(|id| SqlVal::Text(id.clone())).collect();
+            seq_vals.push(SqlVal::Integer(live_floor));
+            let mut seq_stmt = conn.prepare(&format!(
+                "SELECT {SESSION_KEY} AS rootId, mu.id
+                 {FROM_CLAUSE}
+                 WHERE {SESSION_KEY} IN ({root_ph})
+                   AND (mu.status IN ('completed', 'error', 'cancelled') OR (mu.status = 'running' AND mu.started_at >= ?))
+                 ORDER BY mu.started_at ASC, mu.id ASC"
+            ))?;
+            let mut counters: HashMap<String, i64> = HashMap::new();
+            let mut seq_map: HashMap<(String, String), i64> = HashMap::new();
+            let seq_rows = seq_stmt.query_map(params_from_iter(seq_vals.iter()), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for sr in seq_rows {
+                let (rid, id) = sr?;
+                let c = counters.entry(rid.clone()).or_insert(0);
+                *c += 1;
+                seq_map.insert((rid, id), *c);
+            }
+            for r in &mut rows {
+                r.seq = seq_map
+                    .get(&(r.root_id.clone(), r.id.clone()))
+                    .copied()
+                    .unwrap_or(0);
+            }
+        } else {
+            let mut counters: HashMap<String, i64> = HashMap::new();
+            for r in &mut rows {
+                let c = counters.entry(r.root_id.clone()).or_insert(0);
+                *c += 1;
+                r.seq = *c;
+            }
+        }
+        rows
     };
 
     let cfg = pricing::load(pricing_path);
@@ -2065,6 +2184,7 @@ pub fn get_request_log_filtered(
         let request_row = RequestRow {
             source: r.source,
             id: r.id,
+            seq: r.seq,
             session_id: r.session_id,
             started_at: r.started_at,
             model_id: r.model_id,
@@ -2116,6 +2236,7 @@ pub fn get_request_log_filtered(
 struct RawReqRow {
     source: String,
     id: String,
+    seq: i64,
     session_id: String,
     started_at: i64,
     model_id: String,
@@ -2148,7 +2269,7 @@ fn fetch_group_rows_indexed(
     root_ids: &[String],
     range: &Range,
     status_filter: Option<&str>,
-    model_filter: Option<&str>,
+    filters: &RequestLogFilters,
     live_floor: i64,
 ) -> rusqlite::Result<Option<Vec<RawReqRow>>> {
     use rusqlite::types::Value as SqlVal;
@@ -2217,10 +2338,36 @@ fn fetch_group_rows_indexed(
         }
     }
 
-    let model_pat = model_filter
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| format!("%{}%", s.to_lowercase()));
+    let exact_models: Vec<String> = filters
+        .models
+        .as_ref()
+        .map(|list| {
+            list.iter()
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let model_pat = if exact_models.is_empty() {
+        filters
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("%{}%", s.to_lowercase()))
+    } else {
+        None
+    };
+    let exact_providers: Vec<String> = filters
+        .providers
+        .as_ref()
+        .map(|list| {
+            list.iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
 
     let mut out: Vec<RawReqRow> = Vec::new();
 
@@ -2235,6 +2382,19 @@ fn fetch_group_rows_indexed(
         if raw_sids.is_empty() {
             return Ok(());
         }
+        // 按来源前缀剥离供应商过滤（底层源表存裸 provider_id）
+        let table_providers: Option<Vec<&str>> = if exact_providers.is_empty() {
+            None
+        } else {
+            let matched: Vec<&str> = exact_providers
+                .iter()
+                .filter_map(|p| p.strip_prefix(sid_prefix))
+                .collect();
+            if matched.is_empty() {
+                return Ok(());
+            }
+            Some(matched)
+        };
         let sph = vec!["?"; raw_sids.len()].join(",");
         let mut conds = vec![format!("session_id IN ({sph})")];
         let mut vals: Vec<SqlVal> = raw_sids.iter().map(|s| SqlVal::Text(s.clone())).collect();
@@ -2258,9 +2418,22 @@ fn fetch_group_rows_indexed(
                 vals.push(SqlVal::Integer(live_floor));
             }
         }
-        if let Some(pat) = &model_pat {
+        if !exact_models.is_empty() {
+            let mph = vec!["?"; exact_models.len()].join(",");
+            conds.push(format!("LOWER(model_id) IN ({mph})"));
+            for m in &exact_models {
+                vals.push(SqlVal::Text(m.clone()));
+            }
+        } else if let Some(pat) = &model_pat {
             conds.push("LOWER(model_id) LIKE ?".into());
             vals.push(SqlVal::Text(pat.clone()));
+        }
+        if let Some(provs) = table_providers {
+            let pph = vec!["?"; provs.len()].join(",");
+            conds.push(format!("provider_id IN ({pph})"));
+            for p in provs {
+                vals.push(SqlVal::Text(p.to_string()));
+            }
         }
         let call_expr = if has_call_count { "call_count" } else { "1" };
         let sql = format!(
@@ -2287,6 +2460,7 @@ fn fetch_group_rows_indexed(
                 } else {
                     format!("{id_prefix}{raw_id}")
                 },
+                seq: 0,
                 session_id: prefixed_sid.clone(),
                 started_at: r.get(2)?,
                 model_id: r.get(3)?,
@@ -2345,8 +2519,10 @@ fn fetch_group_rows_indexed(
     drop(query_table);
 
     // 补入本页 Claude 会话的未匹配在途请求
+    let claude_prov_ok =
+        exact_providers.is_empty() || exact_providers.iter().any(|p| p == "cc:anthropic");
     if let Some(sids) = by_prefix.get("cc:") {
-        if matches!(status_filter, None | Some("running")) {
+        if matches!(status_filter, None | Some("running")) && claude_prov_ok {
             let sph = vec!["?"; sids.len()].join(",");
             let mut conds = vec![
                 format!("r.session_id IN ({sph})"),
@@ -2364,7 +2540,13 @@ fn fetch_group_rows_indexed(
                 conds.push("r.started_at <= ?".into());
                 vals.push(SqlVal::Integer(t));
             }
-            if let Some(pat) = &model_pat {
+            if !exact_models.is_empty() {
+                let mph = vec!["?"; exact_models.len()].join(",");
+                conds.push(format!("LOWER(COALESCE(r.model, 'unknown')) IN ({mph})"));
+                for m in &exact_models {
+                    vals.push(SqlVal::Text(m.clone()));
+                }
+            } else if let Some(pat) = &model_pat {
                 conds.push("LOWER(COALESCE(r.model, 'unknown')) LIKE ?".into());
                 vals.push(SqlVal::Text(pat.clone()));
             }
@@ -2382,6 +2564,7 @@ fn fetch_group_rows_indexed(
                 Ok(RawReqRow {
                     source: "claude".into(),
                     id: format!("cc:inflight:{raw_id}"),
+                    seq: 0,
                     session_id: prefixed_sid.clone(),
                     started_at: r.get(2)?,
                     model_id: r.get(3)?,
@@ -2413,7 +2596,144 @@ fn fetch_group_rows_indexed(
         }
     }
 
-    out.sort_by_key(|r| r.started_at);
+    out.sort_by(|a, b| a.started_at.cmp(&b.started_at).then_with(|| a.id.cmp(&b.id)));
+
+    // 计算每条请求在其所属根会话完整无筛选历史中的真实 1-based 步骤序号：
+    // - 无任何范围/状态/模型/供应商子过滤时，out 本身即为完整会话，直接按组计数零额外查询；
+    // - 有子过滤时，对本页 ≤15 个根会话走 idx_*_session 轻量查 (id, session_id, started_at) 编号。
+    let has_sub_filter = range.from.is_some()
+        || range.to.is_some()
+        || status_filter.is_some()
+        || !exact_models.is_empty()
+        || model_pat.is_some()
+        || !exact_providers.is_empty();
+
+    if !has_sub_filter || out.is_empty() {
+        let mut counters: HashMap<String, i64> = HashMap::new();
+        for r in &mut out {
+            let c = counters.entry(r.root_id.clone()).or_insert(0);
+            *c += 1;
+            r.seq = *c;
+        }
+    } else {
+        let mut by_root_all: HashMap<String, Vec<(i64, String)>> = HashMap::new();
+        let mut collect_table = |table: &str,
+                                 id_prefix: &str,
+                                 sid_prefix: &str,
+                                 raw_sids: &[String]|
+         -> rusqlite::Result<()> {
+            if raw_sids.is_empty() {
+                return Ok(());
+            }
+            let sph = vec!["?"; raw_sids.len()].join(",");
+            let mut vals: Vec<SqlVal> = raw_sids.iter().map(|s| SqlVal::Text(s.clone())).collect();
+            vals.push(SqlVal::Integer(live_floor));
+            let sql = format!(
+                "SELECT id, session_id, started_at FROM {table}
+                 WHERE session_id IN ({sph})
+                   AND (status IN ('completed','error','cancelled') OR (status = 'running' AND started_at >= ?))"
+            );
+            let mut st = conn.prepare(&sql)?;
+            let rows = st.query_map(params_from_iter(vals.iter()), |r| {
+                let raw_id: String = r.get(0)?;
+                let raw_sid: String = r.get(1)?;
+                let started_at: i64 = r.get(2)?;
+                Ok((raw_id, raw_sid, started_at))
+            })?;
+            for row in rows {
+                let (raw_id, raw_sid, started_at) = row?;
+                let prefixed_sid = format!("{sid_prefix}{raw_sid}");
+                let root_id = sess_meta
+                    .get(&prefixed_sid)
+                    .map(|m| m.root_id.clone())
+                    .unwrap_or(prefixed_sid);
+                let full_id = if id_prefix.is_empty() {
+                    raw_id
+                } else {
+                    format!("{id_prefix}{raw_id}")
+                };
+                by_root_all
+                    .entry(root_id)
+                    .or_default()
+                    .push((started_at, full_id));
+            }
+            Ok(())
+        };
+
+        if let Some(sids) = by_prefix.get("zc:") {
+            collect_table("zcode_live_model_usage", "zc:", "zc:", sids)?;
+            collect_table("zcode_history_model_usage", "", "zc:", sids)?;
+        }
+        if let Some(sids) = by_prefix.get("cx:") {
+            collect_table("codex_model_usage", "cx:", "cx:", sids)?;
+        }
+        if let Some(sids) = by_prefix.get("dsh:") {
+            collect_table("dsh_model_usage", "dsh:", "dsh:", sids)?;
+        }
+        if let Some(sids) = by_prefix.get("cc:") {
+            collect_table("claude_model_usage", "cc:", "cc:", sids)?;
+        }
+        if let Some(sids) = by_prefix.get("ag:") {
+            collect_table("antigravity_model_usage", "ag:", "ag:", sids)?;
+        }
+        if let Some(sids) = by_prefix.get("hm:") {
+            collect_table("hermes_model_usage", "hm:", "hm:", sids)?;
+        }
+        if let Some(sids) = by_prefix.get("mm:") {
+            collect_table("mimo_model_usage", "mm:", "mm:", sids)?;
+        }
+        drop(collect_table);
+
+        // 同步并入本页 Claude 新鲜未匹配在途行，确保运行中步骤拿到真实顺延序号
+        if let Some(sids) = by_prefix.get("cc:") {
+            let sph = vec!["?"; sids.len()].join(",");
+            let mut vals: Vec<SqlVal> = sids.iter().map(|s| SqlVal::Text(s.clone())).collect();
+            vals.push(SqlVal::Integer(live_floor));
+            let sql = format!(
+                "SELECT r.id, r.session_id, r.started_at
+                 FROM claude_api_request r
+                 WHERE r.session_id IN ({sph})
+                   AND r.started_at >= ?
+                   AND NOT EXISTS (SELECT 1 FROM claude_model_usage m WHERE m.request_ref = r.id OR (m.session_id = r.session_id AND m.started_at >= r.started_at))
+                   AND r.started_at = (SELECT MAX(r2.started_at) FROM claude_api_request r2 WHERE r2.session_id = r.session_id)"
+            );
+            let mut st = conn.prepare(&sql)?;
+            let rows = st.query_map(params_from_iter(vals.iter()), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (raw_id, raw_sid, started_at) = row?;
+                let prefixed_sid = format!("cc:{raw_sid}");
+                let root_id = sess_meta
+                    .get(&prefixed_sid)
+                    .map(|m| m.root_id.clone())
+                    .unwrap_or(prefixed_sid);
+                by_root_all
+                    .entry(root_id)
+                    .or_default()
+                    .push((started_at, format!("cc:inflight:{raw_id}")));
+            }
+        }
+
+        let mut seq_map: HashMap<(String, String), i64> = HashMap::new();
+        for (rid, mut steps) in by_root_all {
+            steps.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            for (idx, (_, id)) in steps.into_iter().enumerate() {
+                seq_map.insert((rid.clone(), id), (idx + 1) as i64);
+            }
+        }
+        for r in &mut out {
+            r.seq = seq_map
+                .get(&(r.root_id.clone(), r.id.clone()))
+                .copied()
+                .unwrap_or(0);
+        }
+    }
+
     Ok(Some(out))
 }
 
