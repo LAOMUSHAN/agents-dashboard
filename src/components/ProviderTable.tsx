@@ -8,7 +8,6 @@ import type {
 } from "../../shared/types";
 import {
   fmtNumber,
-  fmtSeconds,
   fmtShare,
   fmtSpeed,
   fmtTokens,
@@ -29,7 +28,7 @@ import { Panel } from "./ui/panel";
 import { Segmented } from "./ui/segmented";
 import { StatBadge } from "./ui/stat-badge";
 import { SourceDot } from "./SourceBadge";
-import { barScale, HitRatePill, MiniBar, StackBar } from "./ui/data-viz";
+import { barScale, HitRatePill, MiniBar, StackBar, TtftPill } from "./ui/data-viz";
 import { Hint } from "./ui/hint";
 import {
   EmptyDash,
@@ -636,7 +635,7 @@ function computeUsageColumns(containerW: number) {
   const hitW = 74;
   const tokW = containerW < 840 ? 94 : 110;
   const spdW = 76;
-  const ttftW = 62;
+  const ttftW = 66;
   const costW = 78;
   const errW = 54;
   const fixedSum = reqW + hitW + tokW + spdW + ttftW + costW + errW;
@@ -1196,7 +1195,7 @@ export function ProviderTable({
               >
                 速度
               </SortableTh>
-              <SortableTh col="ttft" activeCol={sortCol} dir={sortDir} onSort={onSort}>
+              <SortableTh col="ttft" activeCol={sortCol} dir={sortDir} onSort={onSort} align="center">
                 首 tok
               </SortableTh>
               <SortableTh col="cost" activeCol={sortCol} dir={sortDir} onSort={onSort}>
@@ -1389,7 +1388,9 @@ export function ProviderTable({
                         <span className="text-[10px] text-muted-foreground">解 {fmtSpeed(r.decode)}</span>
                       </div>
                     </td>
-                    <td className={TD_NUM}>{fmtSeconds(r.ttft)}</td>
+                    <td className={cn(TD_BASE, "text-center")}>
+                      <TtftPill ms={r.ttft} />
+                    </td>
                     <td className={TD_NUM}>
                       <SplitCost
                         usd={r.costUsd}
@@ -1579,7 +1580,9 @@ export function ProviderTable({
                               <span className="text-[10px] text-muted-foreground">解 {fmtSpeed(c.decode)}</span>
                             </div>
                           </td>
-                          <td className={TD_NUM}>{fmtSeconds(c.ttft)}</td>
+                          <td className={cn(TD_BASE, "text-center")}>
+                            <TtftPill ms={c.ttft} />
+                          </td>
                           <td className={TD_NUM}>
                             <SplitCost
                               usd={c.costUsd}

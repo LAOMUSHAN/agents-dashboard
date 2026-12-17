@@ -14,7 +14,7 @@ import type { MonthPoint, TrendGranularity, TrendPoint } from "../../shared/type
 import { api } from "../api";
 import { dashboardKeys, dashboardViewKey } from "../data/dashboard";
 import type { DashboardRequest } from "../data/requests";
-import { fmtCostRaw, fmtShare, fmtSpeed, fmtTokens } from "../format";
+import { fmtCostRaw, fmtSeconds, fmtShare, fmtSpeed, fmtTokens } from "../format";
 import { useChartPalette } from "../hooks/useChartPalette";
 import {
   SOURCE_ORDER,
@@ -44,13 +44,14 @@ import { Panel } from "./ui/panel";
 import { Segmented } from "./ui/segmented";
 import { cn } from "@/lib/utils";
 
-type View = "tokens" | "cost" | "speed" | "decodeSpeed";
+type View = "tokens" | "cost" | "speed" | "decodeSpeed" | "ttft";
 
 const SEG = [
   { value: "tokens", label: "Token" },
   { value: "cost", label: "费用" },
   { value: "speed", label: "总速度" },
   { value: "decodeSpeed", label: "解码速度" },
+  { value: "ttft", label: "首字" },
 ] as const;
 
 type TrendRow = (TrendPoint | MonthPoint) & {
@@ -311,10 +312,11 @@ export function TrendChart({
     };
   }, [data, activeGrain, view]);
 
-  const speedKey = view === "speed" ? "tokensPerSec" : "decodeTokensPerSec";
-  const speedName = view === "speed" ? "总速度" : "解码速度";
+  const isTtft = view === "ttft";
+  const lineName = view === "speed" ? "总速度" : view === "decodeSpeed" ? "解码速度" : "首字";
+  const fmtLineValue = (v: number) => (isTtft ? fmtSeconds(v) : `${fmtSpeed(v)} tok/s`);
 
-  // 按 Agent 拆分的折线数据与顶部摘要（总速度 / 解码速度）
+  // 按 Agent 拆分的折线数据与顶部摘要（总速度 / 解码速度 / 首字）
   const { speedSources, speedRows, speedPeak, speedActiveBuckets } = useMemo(() => {
     if (isBar) {
       return {
@@ -325,12 +327,17 @@ export function TrendChart({
       };
     }
 
+    const lineKey =
+      view === "speed" ? "tokensPerSec" : view === "decodeSpeed" ? "decodeTokensPerSec" : "avgTtftMs";
+    const valid = (v: number | null | undefined): v is number =>
+      v != null && Number.isFinite(v) && (view === "ttft" ? v >= 0 : v > 0);
+
     const activeSet = new Set<string>();
     for (const d of data) {
       if (!d.sources) continue;
       for (const [id, stat] of Object.entries(d.sources)) {
-        const v = stat[speedKey];
-        if (v != null && Number.isFinite(v) && v > 0) {
+        const v = stat[lineKey];
+        if (valid(v)) {
           activeSet.add(id);
         }
       }
@@ -350,8 +357,8 @@ export function TrendChart({
       };
       let bucketHasSpeed = false;
       for (const id of sources) {
-        const raw = d.sources?.[id]?.[speedKey];
-        const v = raw != null && Number.isFinite(raw) && raw > 0 ? raw : null;
+        const raw = d.sources?.[id]?.[lineKey];
+        const v = valid(raw) ? raw : null;
         row[id] = v;
         if (v != null) {
           bucketHasSpeed = true;
@@ -372,7 +379,7 @@ export function TrendChart({
       speedPeak: bestVal > 0 ? { value: bestVal, source: bestSource, label: bestLabel } : null,
       speedActiveBuckets: activeCount,
     };
-  }, [isBar, data, speedKey]);
+  }, [isBar, data, view]);
 
   // 孤立点可见性：左右相邻桶均为空时绘制圆点，避免低频 Agent 断续使用时数据点隐身
   const isolatedDotOf = (color: string, sourceId: string, opacity: number, radius: number): ((p: any) => any) =>
@@ -412,7 +419,7 @@ export function TrendChart({
         </span>
       }
       actions={
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {granCfg.options.length > 1 && (
             <Segmented
               value={effectiveGrain}
@@ -441,7 +448,9 @@ export function TrendChart({
           <div className="px-2 py-12 text-center text-[13px] text-muted-foreground">
             {view === "decodeSpeed"
               ? "该时间范围内暂无解码速度数据"
-              : "该时间范围内没有速度数据"}
+              : view === "ttft"
+                ? "该时间范围内暂无首字数据"
+                : "该时间范围内没有速度数据"}
           </div>
         ) : (
           <>
@@ -450,7 +459,7 @@ export function TrendChart({
               {speedPeak && (
                 <ChartMetric
                   label="单桶峰值"
-                  value={`${fmtSpeed(speedPeak.value)} tok/s`}
+                  value={fmtLineValue(speedPeak.value)}
                   hint={`${sourceLabel(speedPeak.source)} · ${speedPeak.label}`}
                 />
               )}
@@ -483,7 +492,7 @@ export function TrendChart({
                       }))
                       .filter(
                         (e): e is { id: string; label: string; color: string; value: number } =>
-                          e.value != null && e.value > 0,
+                          e.value != null && (isTtft ? e.value >= 0 : e.value > 0),
                       )
                       .sort((a, b) => b.value - a.value);
 
@@ -514,7 +523,7 @@ export function TrendChart({
                     minTickGap={24}
                   />
                   <YAxis
-                    tickFormatter={(v) => fmtSpeed(v)}
+                    tickFormatter={(v) => (isTtft ? fmtSeconds(v) : fmtSpeed(v))}
                     tick={{ fill: palette.tick, fontSize: 11 }}
                     tickLine={false}
                     axisLine={false}
@@ -532,7 +541,7 @@ export function TrendChart({
                           key: p.name,
                           color: p.stroke ?? p.color ?? p.fill,
                           name: p.name,
-                          value: `${fmtSpeed(p.value)} tok/s`,
+                          value: fmtLineValue(p.value),
                         }));
                       return <ChartTip active={active} label={row?.tipLabel} rows={rows} />;
                     }}
@@ -594,7 +603,7 @@ export function TrendChart({
                             <X size={12} />
                           </button>
                           <div className="pr-5 text-[10.5px] font-medium text-muted-foreground">
-                            {pinnedLine.tipLabel} · {speedName}
+                            {pinnedLine.tipLabel} · {lineName}
                           </div>
                           {pinnedLine.entries.length > 0 ? (
                             <div className="mt-2 space-y-0.5 border-t border-border/50 pt-1.5">
@@ -612,7 +621,7 @@ export function TrendChart({
                                       {entry.label}
                                     </span>
                                     <span className="ml-auto shrink-0 font-mono tabular-nums text-foreground">
-                                      {fmtSpeed(entry.value)} tok/s
+                                      {fmtLineValue(entry.value)}
                                     </span>
                                     <ArrowUpRight
                                       size={11}
@@ -624,7 +633,7 @@ export function TrendChart({
                                     <span className="size-2 shrink-0 rounded-full" style={{ background: entry.color }} />
                                     <span className="min-w-0 truncate text-muted-foreground">{entry.label}</span>
                                     <span className="ml-auto shrink-0 font-mono tabular-nums text-foreground">
-                                      {fmtSpeed(entry.value)} tok/s
+                                      {fmtLineValue(entry.value)}
                                     </span>
                                   </div>
                                 ),
@@ -632,7 +641,7 @@ export function TrendChart({
                             </div>
                           ) : (
                             <div className="mt-2 border-t border-border/50 pt-2 text-[11px] text-muted-foreground">
-                              该时段无速度数据
+                              该时段无{isTtft ? "首字" : "速度"}数据
                             </div>
                           )}
                           {canDrill && (
@@ -674,7 +683,7 @@ export function TrendChart({
                   </button>
                 );
               })}
-              {view === "decodeSpeed" && speedSources.includes("antigravity") && (
+              {(view === "decodeSpeed" || view === "ttft") && speedSources.includes("antigravity") && (
                 <span className="ml-auto text-[11px] text-muted-foreground/75">
                   Antigravity 首 token 含思考段
                 </span>

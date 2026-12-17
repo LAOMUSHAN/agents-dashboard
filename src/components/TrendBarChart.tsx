@@ -14,7 +14,7 @@ import {
 import type { TrendGranularity, TrendSeriesValue } from "../../shared/types";
 import { dashboardKeys, dashboardViewKey } from "../data/dashboard";
 import type { DashboardRequest } from "../data/requests";
-import { fmtCostRaw, fmtShare, fmtSpeed, fmtTokens } from "../format";
+import { fmtCostRaw, fmtSeconds, fmtShare, fmtSpeed, fmtTokens } from "../format";
 import { useChartPalette } from "../hooks/useChartPalette";
 import { deriveSourceShade } from "../lib/fluidBarRenderer";
 import type { MergedModelVariant } from "../lib/modelNormalize";
@@ -40,7 +40,7 @@ import { Panel } from "./ui/panel";
 import { Segmented } from "./ui/segmented";
 import { cn } from "@/lib/utils";
 
-type Metric = "tokens" | "cost" | "speed" | "decodeSpeed";
+type Metric = "tokens" | "cost" | "speed" | "decodeSpeed" | "ttft";
 export type TrendValue = TrendSeriesValue;
 export type TrendDatum = { bucket: string; values: Record<string, TrendValue> };
 
@@ -55,11 +55,16 @@ const OTHER_SHARE_THRESHOLD = 0.005;
 const FALLBACK_TOP_N = 8;
 const OTHER = "其他";
 
-const METRICS: { value: Metric; label: string }[] = [
+const BASE_METRICS: { value: Metric; label: string }[] = [
   { value: "tokens", label: "Token" },
   { value: "cost", label: "费用" },
   { value: "speed", label: "总速度" },
   { value: "decodeSpeed", label: "解码速度" },
+];
+
+const METRICS_WITH_TTFT: { value: Metric; label: string }[] = [
+  ...BASE_METRICS,
+  { value: "ttft", label: "首字" },
 ];
 
 function fmtTinyShare(part: number, total: number): string {
@@ -120,6 +125,7 @@ export function TrendBarChart({
   fetchByGranularity,
   transformPoints,
   extraActions,
+  showTtft = false,
   onDrillToLog,
 }: {
   title: string;
@@ -135,8 +141,11 @@ export function TrendBarChart({
   transformPoints?: (rawPoints: TrendDatum[]) => TransformedTrendData;
   /** 标题栏右侧附加控件（如「原始 | 聚合」切换器） */
   extraActions?: ReactNode;
+  /** 是否在指标切换器中提供「首字」折线视图 */
+  showTtft?: boolean;
   onDrillToLog?: (filter: RequestLogDrillFilter) => void;
 }) {
+  const metrics = showTtft ? METRICS_WITH_TTFT : BASE_METRICS;
   const theme = useResolvedTheme();
   const palette = useChartPalette();
   const [metric, setMetric] = useState<Metric>("tokens");
@@ -388,7 +397,15 @@ export function TrendBarChart({
     return { stackOrder: order, metricTotals: totals, metricGrand: grand };
   }, [series, activePoints, metric, isBar, topSet]);
 
-  const fmtV = metric === "cost" ? fmtCostRaw : metric === "tokens" ? fmtTokens : fmtSpeed;
+  const fmtV =
+    metric === "cost"
+      ? fmtCostRaw
+      : metric === "tokens"
+        ? fmtTokens
+        : metric === "ttft"
+          ? fmtSeconds
+          : fmtSpeed;
+  const lineUnit = metric === "ttft" ? "" : " tok/s";
 
   // 统一静态 Canvas 玻璃分段堆叠柱数据
   const { fluidItems, peakBucket, bucketRows } = useMemo(() => {
@@ -475,7 +492,12 @@ export function TrendBarChart({
       for (const [name, v] of Object.entries(p.values)) {
         const key = keyOf(name);
         if (key == null || key === OTHER) continue;
-        row[key] = metric === "speed" ? v.tokensPerSec : v.decodeTokensPerSec;
+        if (metric === "ttft") {
+          const tv = v.avgTtftMs;
+          row[key] = tv != null && Number.isFinite(tv) && tv >= 0 ? tv : null;
+        } else {
+          row[key] = metric === "speed" ? v.tokensPerSec : v.decodeTokensPerSec;
+        }
       }
       return row;
     });
@@ -613,7 +635,7 @@ export function TrendBarChart({
           )}
           <Segmented
             value={metric}
-            options={METRICS}
+            options={metrics}
             onChange={(next) => {
               setMetric(next);
               setHoveredSeries(null);
@@ -659,7 +681,7 @@ export function TrendBarChart({
                 {speedPeak && (
                   <ChartMetric
                     label="单桶峰值"
-                    value={`${fmtSpeed(speedPeak.value)} tok/s`}
+                    value={`${fmtV(speedPeak.value)}${lineUnit}`}
                     hint={`${speedPeak.series} · ${speedPeak.bucket}`}
                   />
                 )}
@@ -894,7 +916,7 @@ export function TrendBarChart({
                       }))
                       .filter(
                         (e): e is { id: string; label: string; color: string; value: number } =>
-                          e.value != null && e.value > 0,
+                          e.value != null && (metric === "ttft" ? e.value >= 0 : e.value > 0),
                       )
                       .sort((a, b) => b.value - a.value);
 
@@ -943,7 +965,7 @@ export function TrendBarChart({
                           key: p.name,
                           color: p.stroke ?? p.color ?? p.fill,
                           name: p.name,
-                          value: `${fmtV(p.value)} tok/s`,
+                          value: `${fmtV(p.value)}${lineUnit}`,
                         }));
                       return <ChartTip active={active} label={row?.tipLabel} rows={rows} />;
                     }}
@@ -980,7 +1002,8 @@ export function TrendBarChart({
                 );
                 const top = Math.max(8, Math.min(110, pinnedLine.y - 12));
                 const canDrill = Boolean(onDrillToLog && pinnedLine.entries.length > 0);
-                const speedTitle = metric === "decodeSpeed" ? "解码速度" : "总速度";
+                const speedTitle =
+                  metric === "decodeSpeed" ? "解码速度" : metric === "ttft" ? "首字" : "总速度";
                 return (
                   <>
                     <div
@@ -1022,7 +1045,8 @@ export function TrendBarChart({
                                       {entry.label}
                                     </span>
                                     <span className="ml-auto shrink-0 font-mono tabular-nums text-foreground">
-                                      {fmtV(entry.value)} tok/s
+                                      {fmtV(entry.value)}
+                                      {lineUnit}
                                     </span>
                                     <ArrowUpRight
                                       size={11}
@@ -1034,7 +1058,8 @@ export function TrendBarChart({
                                     <span className="size-2 shrink-0 rounded-full" style={{ background: entry.color }} />
                                     <span className="min-w-0 truncate text-muted-foreground">{entry.label}</span>
                                     <span className="ml-auto shrink-0 font-mono tabular-nums text-foreground">
-                                      {fmtV(entry.value)} tok/s
+                                      {fmtV(entry.value)}
+                                      {lineUnit}
                                     </span>
                                   </div>
                                 ),
@@ -1042,7 +1067,7 @@ export function TrendBarChart({
                             </div>
                           ) : (
                             <div className="mt-2 border-t border-border/50 pt-2 text-[11px] text-muted-foreground">
-                              该时段无速度数据
+                              该时段无{metric === "ttft" ? "首字" : "速度"}数据
                             </div>
                           )}
                           {canDrill && (

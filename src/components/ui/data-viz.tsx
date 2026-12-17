@@ -1,3 +1,4 @@
+import { fmtSeconds } from "@/format";
 import { cn } from "@/lib/utils";
 
 /* ==========================================================================
@@ -209,13 +210,15 @@ export function HitRatePill({
   const total = input + Math.max(write, 0);
   if (total <= 0) return <span className="text-[11px] text-muted-foreground">—</span>;
   const rate = read / total;
-  const tone =
-    rate >= 0.8 ? "text-success bg-success/10" : rate >= 0.5 ? "text-warn bg-warn/10" : "text-danger bg-danger/10";
   // 接近 100% 时保留两位并向下取整，避免 99.99% 被四舍五入成 100.0% 而看不出未命中部分
   const pct =
     rate >= 0.9999
       ? (Math.floor(rate * 10000) / 100).toFixed(2)
       : (rate * 100).toFixed(1);
+  // 色阶按展示值判定，避免 89.96% 显示成 90.0% 却仍标黄
+  const shown = Number(pct);
+  const tone =
+    shown >= 90 ? "text-success bg-success/10" : shown >= 80 ? "text-warn bg-warn/10" : "text-danger bg-danger/10";
   return (
     <span
       className={cn(
@@ -229,4 +232,37 @@ export function HitRatePill({
   );
 }
 
-
+/**
+ * 首字延迟药丸：≤5s 绿、5–10s 黄、>10s 红，样式与命中率药丸一致。
+ * 传入 label 可保留调用方原有格式（如延迟面板的 ms 级 fmtDuration）。
+ */
+export function TtftPill({
+  ms,
+  label,
+}: {
+  ms: number | null | undefined;
+  label?: string;
+}) {
+  if (ms == null || !Number.isFinite(ms)) {
+    return <span className="text-[11px] text-muted-foreground">—</span>;
+  }
+  // 按展示的 0.1s 精度判定色阶，避免 5001ms 显示 5.0s 却标黄
+  const shownSec = Math.round((ms / 1000) * 10) / 10;
+  const tone =
+    shownSec <= 5
+      ? "text-success bg-success/10"
+      : shownSec <= 10
+        ? "text-warn bg-warn/10"
+        : "text-danger bg-danger/10";
+  return (
+    <span
+      className={cn(
+        "inline-flex items-center gap-1 rounded-full px-1.5 py-px text-[11px] font-medium tabular-nums",
+        tone,
+      )}
+    >
+      <span className="size-1 rounded-full bg-current opacity-70" />
+      {label ?? fmtSeconds(ms)}
+    </span>
+  );
+}

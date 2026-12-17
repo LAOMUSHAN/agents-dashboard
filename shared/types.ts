@@ -94,11 +94,16 @@ export interface TrendSeriesValue {
   cost: number;
   tokensPerSec: number | null;
   decodeTokensPerSec: number | null;
+  /** 该桶内平均首字延迟(ms)；无 TTFT 数据时为 null */
+  avgTtftMs: number | null;
   /** 原始加权速度累计量，供前端日→周/月即时归并（零后端请求） */
   speedOutputTokens?: number;
   speedDurationMs?: number;
   decodeOutputTokens?: number;
   decodeDurationMs?: number;
+  /** 原始首字累计量，供前端日→周/月即时归并后重新加权平均 */
+  ttftSumMs?: number;
+  ttftCount?: number;
 }
 
 export interface TrendPoint {

@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import type { LatencyStat } from "../../shared/types";
 import { fmtDuration, fmtNumber, fmtSpeed } from "../format";
 import { Panel } from "./ui/panel";
+import { TtftPill } from "./ui/data-viz";
 import { Hint, HintText } from "./ui/hint";
 import { SearchInput } from "./ui/search-input";
 import { SourceDot } from "./SourceBadge";
@@ -150,10 +151,12 @@ export function LatencyPanel({
                               <HintText title="首字 P95">首字 P95：{fmtDuration(m.ttftP95Ms)}</HintText>
                             }
                           >
-                            <span className="block w-full text-right">{fmtDuration(m.ttftP50Ms)}</span>
+                            <span className="flex w-full justify-end">
+                              <TtftPill ms={m.ttftP50Ms} label={fmtDuration(m.ttftP50Ms)} />
+                            </span>
                           </Hint>
                         ) : (
-                          fmtDuration(m.ttftP50Ms)
+                          <TtftPill ms={m.ttftP50Ms} label={fmtDuration(m.ttftP50Ms)} />
                         )
                       ) : (
                         <EmptyDash />

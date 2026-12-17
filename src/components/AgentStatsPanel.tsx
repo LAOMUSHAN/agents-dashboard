@@ -1,5 +1,6 @@
 import type { AgentStat } from "../../shared/types";
-import { fmtNumber, fmtSeconds, fmtSpeed, fmtTokens } from "../format";
+import { fmtNumber, fmtSpeed, fmtTokens } from "../format";
+import { TtftPill } from "./ui/data-viz";
 import { Panel } from "./ui/panel";
 import { StatBadge } from "./ui/stat-badge";
 import { SourceBadge } from "./SourceBadge";
@@ -76,7 +77,9 @@ export function AgentStatsPanel({ stats }: { stats: AgentStat[] }) {
                 <td className={cn(TD_NUM, "text-muted-foreground")}>{fmtTokens(a.cacheReadTokens)}</td>
                 <td className={TD_NUM}>{fmtSpeed(a.tokensPerSec)}</td>
                 <td className={TD_NUM}>{fmtSpeed(a.decodeTokensPerSec)}</td>
-                <td className={TD_NUM}>{fmtSeconds(a.avgTtftMs)}</td>
+                <td className={TD_NUM}>
+                  <TtftPill ms={a.avgTtftMs} />
+                </td>
                 <td className={TD_NUM}>
                   {a.errors ? <StatBadge tone="err">{fmtNumber(a.errors)}</StatBadge> : <EmptyDash />}
                 </td>

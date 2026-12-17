@@ -651,6 +651,9 @@ struct BucketModelRow {
     /// 配对剔除后的 Σ(总耗时−TTFT) 与 Σ输出;TTFT 缺失或差值 ≤0 的行不参与
     decode_duration_ms: i64,
     decode_output_tokens: i64,
+    /// 首字累计量与有效条数
+    ttft_sum_ms: i64,
+    ttft_count: i64,
 }
 
 /// SQL 片段:配对剔除后累计总速度耗时与输出，避免无耗时行（如 Hermes 批量归档）的输出拉偏总速度。
@@ -673,6 +676,11 @@ const DECODE_SUMS: &str = "
                              AND mu.duration_ms - mu.time_to_first_token_ms >= mu.output_tokens
                         THEN mu.output_tokens ELSE 0 END) AS decodeOutputTokens";
 
+/// SQL 片段:首字延迟累计量与有效条数（仅非 NULL 计入，供桶内加权平均）
+const TTFT_SUMS: &str = "
+                    COALESCE(SUM(mu.time_to_first_token_ms), 0) AS ttftSumMs,
+                    COUNT(mu.time_to_first_token_ms) AS ttftCount";
+
 fn bucket_model_rows(
     conn: &Connection,
     range: &Range,
@@ -690,7 +698,8 @@ fn bucket_model_rows(
                     SUM(mu.input_tokens) AS inputTokens,
                     SUM(mu.output_tokens) AS outputTokens,
                     {SPEED_SUMS},
-                    {DECODE_SUMS}
+                    {DECODE_SUMS},
+                    {TTFT_SUMS}
              {FROM_CLAUSE} {where_sql}
              GROUP BY bucket, {extra_group}mu.model_id"
         ),
@@ -705,6 +714,8 @@ fn bucket_model_rows(
                 speed_output_tokens: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
                 decode_duration_ms: r.get::<_, i64>(6)?,
                 decode_output_tokens: r.get::<_, i64>(7)?,
+                ttft_sum_ms: r.get::<_, Option<i64>>(8)?.unwrap_or(0),
+                ttft_count: r.get::<_, Option<i64>>(9)?.unwrap_or(0),
             })
         },
     )?;
@@ -723,6 +734,8 @@ struct BucketSourceRow {
     speed_output_tokens: i64,
     decode_duration_ms: i64,
     decode_output_tokens: i64,
+    ttft_sum_ms: i64,
+    ttft_count: i64,
 }
 
 /// 按「时间桶 × 来源」汇总 token、请求数与速度原始累加量，供 get_trend 与 get_monthly_trend 共用
@@ -743,7 +756,8 @@ fn bucket_source_rows(
                     SUM(mu.cache_read_input_tokens) AS cacheReadTokens,
                     SUM(mu.cache_creation_input_tokens) AS cacheCreateTokens,
                     {SPEED_SUMS},
-                    {DECODE_SUMS}
+                    {DECODE_SUMS},
+                    {TTFT_SUMS}
              {FROM_CLAUSE} {where_sql}
              GROUP BY bucket, mu.source"
         ),
@@ -761,6 +775,8 @@ fn bucket_source_rows(
                 speed_output_tokens: r.get::<_, Option<i64>>(8)?.unwrap_or(0),
                 decode_duration_ms: r.get::<_, i64>(9)?,
                 decode_output_tokens: r.get::<_, i64>(10)?,
+                ttft_sum_ms: r.get::<_, Option<i64>>(11)?.unwrap_or(0),
+                ttft_count: r.get::<_, Option<i64>>(12)?.unwrap_or(0),
             })
         },
     )
@@ -828,10 +844,17 @@ pub fn get_trend(
                     r.decode_output_tokens,
                     Some(r.decode_duration_ms),
                 ),
+                avg_ttft_ms: if r.ttft_count > 0 {
+                    Some((r.ttft_sum_ms as f64 / r.ttft_count as f64).round() as i64)
+                } else {
+                    None
+                },
                 speed_output_tokens: r.speed_output_tokens,
                 speed_duration_ms: r.speed_duration_ms,
                 decode_output_tokens: r.decode_output_tokens,
                 decode_duration_ms: r.decode_duration_ms,
+                ttft_sum_ms: r.ttft_sum_ms,
+                ttft_count: r.ttft_count,
             },
         );
         let s = speed.entry(r.bucket.clone()).or_insert((0, 0, 0, 0));
@@ -926,10 +949,17 @@ pub fn get_trend_by_model(
                     r.decode_output_tokens,
                     Some(r.decode_duration_ms),
                 ),
+                avg_ttft_ms: if r.ttft_count > 0 {
+                    Some((r.ttft_sum_ms as f64 / r.ttft_count as f64).round() as i64)
+                } else {
+                    None
+                },
                 speed_output_tokens: r.speed_output_tokens,
                 speed_duration_ms: r.speed_duration_ms,
                 decode_output_tokens: r.decode_output_tokens,
                 decode_duration_ms: r.decode_duration_ms,
+                ttft_sum_ms: r.ttft_sum_ms,
+                ttft_count: r.ttft_count,
             },
         );
     }
@@ -974,6 +1004,8 @@ pub fn get_trend_by_provider(
         speed_output_tokens: i64,
         decode_duration_ms: i64,
         decode_output_tokens: i64,
+        ttft_sum_ms: i64,
+        ttft_count: i64,
     }
     let rows = query_rows(
         conn,
@@ -986,10 +1018,11 @@ pub fn get_trend_by_provider(
                     SUM(mu.cache_read_input_tokens) AS cacheReadTokens,
                     SUM(mu.cache_creation_input_tokens) AS cacheCreateTokens,
                     {},
+                    {},
                     {}
              {} {}
              GROUP BY bucket, mu.provider_id, mu.model_id",
-            buckets.bucket_expr, SPEED_SUMS, DECODE_SUMS, FROM_CLAUSE, where_sql
+            buckets.bucket_expr, SPEED_SUMS, DECODE_SUMS, TTFT_SUMS, FROM_CLAUSE, where_sql
         ),
         &params,
         |r| {
@@ -1005,6 +1038,8 @@ pub fn get_trend_by_provider(
                 speed_output_tokens: r.get::<_, Option<i64>>(8)?.unwrap_or(0),
                 decode_duration_ms: r.get::<_, i64>(9)?,
                 decode_output_tokens: r.get::<_, i64>(10)?,
+                ttft_sum_ms: r.get::<_, Option<i64>>(11)?.unwrap_or(0),
+                ttft_count: r.get::<_, Option<i64>>(12)?.unwrap_or(0),
             })
         },
     )?;
@@ -1033,6 +1068,13 @@ pub fn get_trend_by_provider(
         acc.tokens += tokens;
         // cost_by_bp 已按 (bucket, provider_id) 聚合，直接赋值而非按模型循环累加
         acc.cost = cost;
+        acc.ttft_sum_ms += r.ttft_sum_ms;
+        acc.ttft_count += r.ttft_count;
+        acc.avg_ttft_ms = if acc.ttft_count > 0 {
+            Some((acc.ttft_sum_ms as f64 / acc.ttft_count as f64).round() as i64)
+        } else {
+            None
+        };
         let s = speed
             .entry(r.bucket.clone())
             .or_default()
@@ -3200,10 +3242,17 @@ pub fn get_monthly_trend(conn: &Connection, range: &Range, pricing_path: &std::p
                     r.decode_output_tokens,
                     Some(r.decode_duration_ms),
                 ),
+                avg_ttft_ms: if r.ttft_count > 0 {
+                    Some((r.ttft_sum_ms as f64 / r.ttft_count as f64).round() as i64)
+                } else {
+                    None
+                },
                 speed_output_tokens: r.speed_output_tokens,
                 speed_duration_ms: r.speed_duration_ms,
                 decode_output_tokens: r.decode_output_tokens,
                 decode_duration_ms: r.decode_duration_ms,
+                ttft_sum_ms: r.ttft_sum_ms,
+                ttft_count: r.ttft_count,
             },
         );
         let s = speed.entry(r.bucket.clone()).or_insert((0, 0, 0, 0));
@@ -3848,10 +3897,19 @@ mod tests {
         assert_eq!(trend[0].by_source.get("claude"), Some(&500));
         assert_eq!(trend[0].by_source.get("antigravity"), Some(&500));
         assert_eq!(trend[0].by_source.values().sum::<i64>(), trend[0].input_tokens + trend[0].output_tokens);
+        let claude_src = &trend[0].sources["claude"];
+        assert_eq!(claude_src.avg_ttft_ms, Some(500));
+        assert_eq!(claude_src.ttft_sum_ms, 500);
+        assert_eq!(claude_src.ttft_count, 1);
 
         let monthly = get_monthly_trend(&conn, &range, &path).unwrap();
         assert_eq!(monthly.len(), 1);
         assert_eq!(monthly[0].by_source.values().sum::<i64>(), monthly[0].input_tokens + monthly[0].output_tokens);
+        assert_eq!(monthly[0].sources["antigravity"].avg_ttft_ms, Some(400));
+
+        let by_model = get_trend_by_model(&conn, &range, &path, None).unwrap();
+        assert_eq!(by_model[0].models["deepseek"].avg_ttft_ms, Some(300));
+        assert_eq!(by_model[0].models["deepseek"].ttft_count, 1);
 
         let projects = get_project_stats(&conn, &range, &path).unwrap();
         assert_eq!(projects.len(), 1);

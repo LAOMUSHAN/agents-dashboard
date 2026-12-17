@@ -220,12 +220,17 @@ export function mergeTrendSeriesValue(target: TrendSeriesValue, add: TrendSeries
   const spDur = (target.speedDurationMs ?? 0) + (add.speedDurationMs ?? 0);
   const decOut = (target.decodeOutputTokens ?? 0) + (add.decodeOutputTokens ?? 0);
   const decDur = (target.decodeDurationMs ?? 0) + (add.decodeDurationMs ?? 0);
+  const ttftSum = (target.ttftSumMs ?? 0) + (add.ttftSumMs ?? 0);
+  const ttftCnt = (target.ttftCount ?? 0) + (add.ttftCount ?? 0);
   target.speedOutputTokens = spOut;
   target.speedDurationMs = spDur;
   target.decodeOutputTokens = decOut;
   target.decodeDurationMs = decDur;
+  target.ttftSumMs = ttftSum;
+  target.ttftCount = ttftCnt;
   target.tokensPerSec = weightedSpeedFromSums(spOut, spDur);
   target.decodeTokensPerSec = weightedSpeedFromSums(decOut, decDur);
+  target.avgTtftMs = avgTtftFromSums(ttftSum, ttftCnt);
 }
 
 export interface MergedModelVariant {
@@ -288,10 +293,13 @@ export function aggregateModelTrendPoints(
           cost: 0,
           tokensPerSec: null,
           decodeTokensPerSec: null,
+          avgTtftMs: null,
           speedOutputTokens: 0,
           speedDurationMs: 0,
           decodeOutputTokens: 0,
           decodeDurationMs: 0,
+          ttftSumMs: 0,
+          ttftCount: 0,
         };
         values[key] = cur;
       }

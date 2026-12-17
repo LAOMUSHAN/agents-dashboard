@@ -38,7 +38,7 @@ import { Segmented } from "./ui/segmented";
 import { SearchInput } from "./ui/search-input";
 import { SourceDot } from "./SourceBadge";
 import { StatusDot, type StatusKind } from "./ui/status-dot";
-import { HitRatePill, StackBar, Waterfall } from "./ui/data-viz";
+import { HitRatePill, StackBar, TtftPill, Waterfall } from "./ui/data-viz";
 import {
   OdometerTokens,
   ShimmerTitle,
@@ -656,14 +656,14 @@ function groupStats(requests: RequestRow[]) {
 /**
  * 8 列紧凑列宽分配：
  * 对话 | 时间 | 模型 | 首字 | 命中率 | Tokens | 速度 | 费用
- * 「首字」仅显示 8.4s 单数字（54px），把约 30px 空间归还给对话名称与模型列。
+ * 「首字」为带底色药丸（8.4s），列宽 66px 容纳药丸内边距与圆点。
  */
 function computeRequestColumns(containerW: number) {
   const narrow = containerW < 840;
   const ultraNarrow = containerW < 720;
   const timeW = ultraNarrow ? 50 : 80;
   const modelW = narrow ? 136 : containerW >= 1120 ? 174 : 156;
-  const ttftW = 54;
+  const ttftW = 66;
   const hitW = 68;
   const tokW = narrow ? 84 : 94;
   const spdW = 68;
@@ -1316,7 +1316,7 @@ export function RequestLog({
               <th className={cn(TH_BASE, "text-left")}>对话</th>
               <th className={cn(TH_BASE, "text-left")}>时间</th>
               <th className={cn(TH_BASE, "text-left")}>模型</th>
-              <th className={TH_NUM}>
+              <th className={cn(TH_BASE, "text-center")}>
                 <Hint
                   content={
                     <HintText title="首字延迟 (TTFT)">
@@ -1473,7 +1473,7 @@ export function RequestLog({
                       </div>
                     </td>
                     {/* 首字列：仅显示 8.4s 紧凑数字，悬停可看完整耗时+首字构成 */}
-                    <td className={TD_NUM}>
+                    <td className={cn(TD_BASE, "text-center")}>
                       <Hint
                         content={
                           <SpeedDurationCard
@@ -1493,8 +1493,8 @@ export function RequestLog({
                         align="end"
                         openDelay={180}
                       >
-                        <span className="block w-full text-right text-[11.5px] text-muted-foreground tabular-nums">
-                          {fmtSeconds(s.ttft)}
+                        <span className="flex w-full justify-center">
+                          <TtftPill ms={s.ttft} />
                         </span>
                       </Hint>
                     </td>
@@ -1770,7 +1770,7 @@ export function RequestLog({
                             </div>
                           </td>
                           {/* 首字列：仅显示 5.1s 数字 */}
-                          <td className={TD_NUM}>
+                          <td className={cn(TD_BASE, "text-center")}>
                             <Hint
                               content={
                                 <SpeedDurationCard
@@ -1791,8 +1791,8 @@ export function RequestLog({
                               align="end"
                               openDelay={180}
                             >
-                              <span className="block w-full text-right text-[11.5px] text-muted-foreground tabular-nums">
-                                {fmtSeconds(r.timeToFirstTokenMs)}
+                              <span className="flex w-full justify-center">
+                                <TtftPill ms={r.timeToFirstTokenMs} />
                               </span>
                             </Hint>
                           </td>

@@ -429,12 +429,17 @@ function mergeSeriesValue(acc: TrendSeriesValue, add: TrendSeriesValue): void {
   const spDur = (acc.speedDurationMs ?? 0) + (add.speedDurationMs ?? 0);
   const decOut = (acc.decodeOutputTokens ?? 0) + (add.decodeOutputTokens ?? 0);
   const decDur = (acc.decodeDurationMs ?? 0) + (add.decodeDurationMs ?? 0);
+  const ttftSum = (acc.ttftSumMs ?? 0) + (add.ttftSumMs ?? 0);
+  const ttftCnt = (acc.ttftCount ?? 0) + (add.ttftCount ?? 0);
   acc.speedOutputTokens = spOut;
   acc.speedDurationMs = spDur;
   acc.decodeOutputTokens = decOut;
   acc.decodeDurationMs = decDur;
+  acc.ttftSumMs = ttftSum;
+  acc.ttftCount = ttftCnt;
   acc.tokensPerSec = weightedSpeed(spOut, spDur);
   acc.decodeTokensPerSec = weightedSpeed(decOut, decDur);
+  acc.avgTtftMs = ttftCnt > 0 ? Math.round(ttftSum / ttftCnt) : null;
 }
 
 /**
@@ -498,7 +503,15 @@ export function rollupTrendPoints(
       for (const [s, v] of Object.entries(p.sources)) {
         let sc = cur.sources![s];
         if (!sc) {
-          sc = { tokens: 0, cost: 0, tokensPerSec: null, decodeTokensPerSec: null };
+          sc = {
+            tokens: 0,
+            cost: 0,
+            tokensPerSec: null,
+            decodeTokensPerSec: null,
+            avgTtftMs: null,
+            ttftSumMs: 0,
+            ttftCount: 0,
+          };
           cur.sources![s] = sc;
         }
         mergeSeriesValue(sc, v);
@@ -530,7 +543,15 @@ export function rollupTrendSeries(
     for (const [name, v] of Object.entries(p.values)) {
       let sv = cur.values[name];
       if (!sv) {
-        sv = { tokens: 0, cost: 0, tokensPerSec: null, decodeTokensPerSec: null };
+        sv = {
+          tokens: 0,
+          cost: 0,
+          tokensPerSec: null,
+          decodeTokensPerSec: null,
+          avgTtftMs: null,
+          ttftSumMs: 0,
+          ttftCount: 0,
+        };
         cur.values[name] = sv;
       }
       mergeSeriesValue(sv, v);

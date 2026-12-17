@@ -1114,6 +1114,11 @@ impl AnalyticsEngine {
                 st_ref.1 += r.output_tokens;
                 st_ref.2 += calls;
 
+                if let Some(t) = ttft_opt {
+                    tb.source_ttft_sum[src_idx] += t;
+                    tb.source_ttft_cnt[src_idx] += 1;
+                }
+
                 // summary
                 sum_requests += calls;
                 sum_sessions.insert(sess_key);
@@ -1159,6 +1164,10 @@ impl AnalyticsEngine {
                 mb.source_speed_dur[src_idx] += sp_dur;
                 mb.source_decode_out[src_idx] += dec_out;
                 mb.source_decode_dur[src_idx] += dec_dur;
+                if let Some(t) = ttft_opt {
+                    mb.source_ttft_sum[src_idx] += t;
+                    mb.source_ttft_cnt[src_idx] += 1;
+                }
 
                 // model_trend
                 let mt = local_model_trend.entry((bucket_idx, r.model_idx)).or_default();
@@ -1168,6 +1177,10 @@ impl AnalyticsEngine {
                 mt.speed_dur += sp_dur;
                 mt.decode_out += dec_out;
                 mt.decode_dur += dec_dur;
+                if let Some(t) = ttft_opt {
+                    mt.ttft_sum += t;
+                    mt.ttft_cnt += 1;
+                }
 
                 // provider_trend
                 let pt = local_prov_trend
@@ -1179,6 +1192,10 @@ impl AnalyticsEngine {
                 pt.speed_dur += sp_dur;
                 pt.decode_out += dec_out;
                 pt.decode_dur += dec_dur;
+                if let Some(t) = ttft_opt {
+                    pt.ttft_sum += t;
+                    pt.ttft_cnt += 1;
+                }
 
                 // models
                 let ma = &mut local_models[r.model_idx as usize];
@@ -1455,10 +1472,13 @@ impl AnalyticsEngine {
                             acc.source_decode_out[s],
                             Some(acc.source_decode_dur[s]),
                         ),
+                        avg_ttft_ms: avg_round(acc.source_ttft_sum[s], acc.source_ttft_cnt[s]),
                         speed_output_tokens: acc.source_speed_out[s],
                         speed_duration_ms: acc.source_speed_dur[s],
                         decode_output_tokens: acc.source_decode_out[s],
                         decode_duration_ms: acc.source_decode_dur[s],
+                        ttft_sum_ms: acc.source_ttft_sum[s],
+                        ttft_count: acc.source_ttft_cnt[s],
                     },
                 );
             }
@@ -1585,10 +1605,13 @@ impl AnalyticsEngine {
                             acc.source_decode_out[s],
                             Some(acc.source_decode_dur[s]),
                         ),
+                        avg_ttft_ms: avg_round(acc.source_ttft_sum[s], acc.source_ttft_cnt[s]),
                         speed_output_tokens: acc.source_speed_out[s],
                         speed_duration_ms: acc.source_speed_dur[s],
                         decode_output_tokens: acc.source_decode_out[s],
                         decode_duration_ms: acc.source_decode_dur[s],
+                        ttft_sum_ms: acc.source_ttft_sum[s],
+                        ttft_count: acc.source_ttft_cnt[s],
                     },
                 );
             }
@@ -3356,6 +3379,10 @@ impl AnalyticsEngine {
                 tb.source_speed_dur[src_idx] += sp_dur;
                 tb.source_decode_out[src_idx] += dec_out;
                 tb.source_decode_dur[src_idx] += dec_dur;
+                if let Some(t) = r.ttft() {
+                    tb.source_ttft_sum[src_idx] += t;
+                    tb.source_ttft_cnt[src_idx] += 1;
+                }
             }
         }
 
@@ -3389,10 +3416,13 @@ impl AnalyticsEngine {
                             acc.source_decode_out[s],
                             Some(acc.source_decode_dur[s]),
                         ),
+                        avg_ttft_ms: avg_round(acc.source_ttft_sum[s], acc.source_ttft_cnt[s]),
                         speed_output_tokens: acc.source_speed_out[s],
                         speed_duration_ms: acc.source_speed_dur[s],
                         decode_output_tokens: acc.source_decode_out[s],
                         decode_duration_ms: acc.source_decode_dur[s],
+                        ttft_sum_ms: acc.source_ttft_sum[s],
+                        ttft_count: acc.source_ttft_cnt[s],
                     },
                 );
             }
@@ -3494,6 +3524,10 @@ impl AnalyticsEngine {
                             acc.decode_out += r.output_tokens;
                         }
                     }
+                }
+                if let Some(t) = r.ttft() {
+                    acc.ttft_sum += t;
+                    acc.ttft_cnt += 1;
                 }
             }
             for ((bidx, mi), acc) in local {
@@ -3597,6 +3631,10 @@ impl AnalyticsEngine {
                             acc.decode_out += r.output_tokens;
                         }
                     }
+                }
+                if let Some(t) = r.ttft() {
+                    acc.ttft_sum += t;
+                    acc.ttft_cnt += 1;
                 }
             }
             for ((bidx, pri), acc) in local {
@@ -3838,6 +3876,8 @@ struct TrendBucketAcc {
     source_speed_dur: [i64; 7],
     source_decode_out: [i64; 7],
     source_decode_dur: [i64; 7],
+    source_ttft_sum: [i64; 7],
+    source_ttft_cnt: [i64; 7],
 }
 
 #[derive(Default)]
@@ -3859,6 +3899,8 @@ struct MonthBucketAcc {
     source_speed_dur: [i64; 7],
     source_decode_out: [i64; 7],
     source_decode_dur: [i64; 7],
+    source_ttft_sum: [i64; 7],
+    source_ttft_cnt: [i64; 7],
 }
 
 #[derive(Default, Clone)]
@@ -3870,6 +3912,8 @@ struct SeriesAcc {
     speed_dur: i64,
     decode_out: i64,
     decode_dur: i64,
+    ttft_sum: i64,
+    ttft_cnt: i64,
 }
 
 impl SeriesAcc {
@@ -3881,6 +3925,8 @@ impl SeriesAcc {
         self.speed_dur += other.speed_dur;
         self.decode_out += other.decode_out;
         self.decode_dur += other.decode_dur;
+        self.ttft_sum += other.ttft_sum;
+        self.ttft_cnt += other.ttft_cnt;
     }
 
     fn into_token_cost(self) -> TokenCost {
@@ -3889,10 +3935,13 @@ impl SeriesAcc {
             cost: self.cost,
             tokens_per_sec: weighted_tokens_per_sec(self.speed_out, Some(self.speed_dur)),
             decode_tokens_per_sec: weighted_tokens_per_sec(self.decode_out, Some(self.decode_dur)),
+            avg_ttft_ms: avg_round(self.ttft_sum, self.ttft_cnt),
             speed_output_tokens: self.speed_out,
             speed_duration_ms: self.speed_dur,
             decode_output_tokens: self.decode_out,
             decode_duration_ms: self.decode_dur,
+            ttft_sum_ms: self.ttft_sum,
+            ttft_count: self.ttft_cnt,
         }
     }
 }
