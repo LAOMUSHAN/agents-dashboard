@@ -812,13 +812,16 @@ export function RequestLog({
     }
   }, [source, drillFilter?.sourceOverride, updateDrill]);
 
-  const effectiveRange: Range = useMemo(
-    () =>
-      drillFilter?.timeRange
-        ? { from: drillFilter.timeRange.from, to: drillFilter.timeRange.to }
-        : range,
-    [drillFilter?.timeRange, range],
-  );
+  const effectiveRange: Range = useMemo(() => {
+    if (drillFilter?.timeRange) {
+      return { from: drillFilter.timeRange.from, to: drillFilter.timeRange.to };
+    }
+    // 「运行中」页签代表此刻全局正在运行的对话，不受侧栏历史截止日期（如昨天/跨零点自定义范围）截断
+    if (statusTab === "running") {
+      return {};
+    }
+    return range;
+  }, [drillFilter?.timeRange, statusTab, range]);
   const effectiveSource: SourceFilter = drillFilter?.sourceOverride ?? source;
 
   const filters = useMemo<RequestLogFilters>(() => {
@@ -1083,6 +1086,9 @@ export function RequestLog({
   const layout = useMemo(() => computeRequestColumns(containerW), [containerW]);
   const showSourceDot = effectiveSource === "all";
   const nowMs = liveSummary?.sampledAt ?? Date.now();
+  const rangeExcludesNow = Boolean(
+    statusTab !== "running" && effectiveRange.to != null && effectiveRange.to < nowMs,
+  );
   const activeThreads = liveSummary?.totalActiveThreads ?? 0;
   const activeMain = liveSummary?.mainActiveCount ?? 0;
   const activeSubs = liveSummary?.subagentActiveCount ?? 0;
@@ -1206,7 +1212,9 @@ export function RequestLog({
           openDelay={180}
           content={
             <HintText title="运行中对话">
-              点击切换仅看运行中对话（含主对话与并发子智能体）。
+              {rangeExcludesNow
+                ? "当前时间范围已截止于历史日期，点击切换「运行中」即可查看此刻全部活跃对话（含主对话与子智能体）。"
+                : "点击切换仅看运行中对话（含主对话与并发子智能体）。"}
             </HintText>
           }
         >

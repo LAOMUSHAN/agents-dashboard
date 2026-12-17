@@ -593,6 +593,7 @@ fn read_mimo_source(path: &Path) -> Result<(Vec<SessionRow>, Vec<ModelRow>, Vec<
                     let status = match raw_status {
                         "error" => "error",
                         "cancelled" | "aborted" => "cancelled",
+                        "pending" | "running" | "in_progress" => "running",
                         _ => "completed",
                     }
                     .to_string();
@@ -931,6 +932,57 @@ mod tests {
         let (status, dur): (String, Option<i64>) = iconn
             .query_row(
                 "SELECT status, duration_ms FROM mimo_model_usage WHERE id = 'm-live'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "running");
+        assert_eq!(dur, None);
+        drop(iconn);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preserves_running_tool_status_for_live_phase() {
+        let dir = temp_dir("running-tool");
+        let src = dir.join("mimocode.db");
+        let idx = dir.join("index.sqlite");
+        let conn = Connection::open(&src).unwrap();
+        let recent = now_ms() - 10_000;
+        conn.execute_batch(
+            "CREATE TABLE session(id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT);
+             CREATE TABLE claude_import(source_uuid TEXT PRIMARY KEY, session_id TEXT NOT NULL);
+             CREATE TABLE external_import(source TEXT, source_key TEXT, session_id TEXT NOT NULL);
+             CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
+             CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, data TEXT);
+             INSERT INTO session VALUES('s1', NULL, 'C:\\\\proj', 'live');",
+        )
+        .unwrap();
+        let msg = format!(
+            r#"{{"role":"assistant","modelID":"mimo-v2.5-pro","providerID":"xiaomi","tokens":{{"input":100,"output":0}},"time":{{"created":{recent}}}}}"#
+        );
+        conn.execute(
+            "INSERT INTO message VALUES('m-live', 's1', ?1, ?2)",
+            params![recent, msg],
+        )
+        .unwrap();
+        let tool_part = format!(
+            r#"{{"type":"tool","tool":"bash","state":{{"status":"running","time":{{"start":{recent}}}}}}}"#
+        );
+        conn.execute(
+            "INSERT INTO part VALUES('p-live', 'm-live', 's1', ?1, ?2)",
+            params![recent, tool_part],
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut indexer = MimoIndexer::new(src, idx.clone());
+        indexer.ensure_fresh(true).unwrap();
+
+        let iconn = Connection::open(&idx).unwrap();
+        let (status, dur): (String, Option<i64>) = iconn
+            .query_row(
+                "SELECT status, duration_ms FROM mimo_tool_usage WHERE id = 'p-live'",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )

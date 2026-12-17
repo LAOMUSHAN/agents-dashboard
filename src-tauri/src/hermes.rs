@@ -131,7 +131,34 @@ pub struct HermesIndexer {
     last_stamp: Option<String>,
     last_stats: Option<IndexStats>,
     data_version: u64,
+    live_stamp: String,
+    live_cache: HermesLiveSnapshot,
+    live_last_checked: Option<Instant>,
 }
+
+/// Hermes 权威运行态会话（只读轻量快照，不写索引、不触发分区重载）。
+#[derive(Debug, Clone)]
+pub struct HermesLiveSession {
+    pub session_id: String,
+    pub root_session_id: String,
+    pub is_subagent: bool,
+    pub agent: Option<String>,
+    /// "thinking" | "tool"
+    pub phase: String,
+    pub tool_name: Option<String>,
+    /// 当前阶段开始时间（最新消息时间，缺失时回退到租约获取时间）
+    pub phase_started_at_ms: i64,
+    /// 租约过期时间，用于缓存快照时剔除已过期租约
+    pub lease_expires_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct HermesLiveSnapshot {
+    pub available: bool,
+    pub active: Vec<HermesLiveSession>,
+}
+
+const LIVE_MAX_AGE_MS: i64 = 900_000;
 
 struct SessionRow {
     id: String,
@@ -216,11 +243,62 @@ impl HermesIndexer {
             last_stamp: None,
             last_stats: None,
             data_version: 1,
+            live_stamp: String::new(),
+            live_cache: HermesLiveSnapshot::default(),
+            live_last_checked: None,
         }
     }
 
     pub fn data_version(&self) -> u64 {
         self.data_version
+    }
+
+    /// 只读轻量轮询 Hermes 运行态（`state.db` + WAL 指纹不变时零 SQLite 打开）。
+    /// 活跃判据：`session_turn_leases` 未过期租约；阶段由该会话最新一条消息推导。
+    pub fn poll_live_states(&mut self) -> HermesLiveSnapshot {
+        self.poll_live_states_at(now_ms())
+    }
+
+    pub(crate) fn poll_live_states_at(&mut self, now: i64) -> HermesLiveSnapshot {
+        if let Some(t) = self.live_last_checked {
+            if t.elapsed() < Duration::from_millis(800) && self.live_cache.available {
+                return self.prune_live_cache(now);
+            }
+        }
+        let live_db = self
+            .source_dbs
+            .iter()
+            .find(|p| !is_archive_db(p) && p.exists())
+            .cloned();
+        let Some(live_db) = live_db else {
+            self.live_stamp.clear();
+            self.live_cache = HermesLiveSnapshot::default();
+            self.live_last_checked = Some(Instant::now());
+            return HermesLiveSnapshot::default();
+        };
+        let stamp = live_db_stamp(&live_db);
+        self.live_last_checked = Some(Instant::now());
+        if self.live_cache.available && stamp == self.live_stamp {
+            return self.prune_live_cache(now);
+        }
+        match read_live_states(&live_db, now) {
+            Ok(snapshot) => {
+                self.live_stamp = stamp;
+                self.live_cache = snapshot;
+                self.prune_live_cache(now)
+            }
+            Err(_) => {
+                // 读取瞬时失败（如 WAL 切换/锁竞争）：保留上一份有效快照，不推进指纹以便下轮重试
+                self.prune_live_cache(now)
+            }
+        }
+    }
+
+    fn prune_live_cache(&mut self, now: i64) -> HermesLiveSnapshot {
+        self.live_cache
+            .active
+            .retain(|s| s.lease_expires_at_ms > now);
+        self.live_cache.clone()
     }
 
     pub fn ensure_fresh(&mut self, full: bool) -> Result<IndexStats, AppError> {
@@ -656,6 +734,34 @@ fn sources_stamp(dbs: &[PathBuf]) -> String {
         }
     }
     parts.join(";")
+}
+
+/// 实时运行态专用指纹：在 db/WAL 文件元数据之外追加 `-shm` 头部 40 字节签名，
+/// 避免 Windows NTFS 原地覆写 WAL 帧时 `(size, mtime)` 延迟刷新造成缓存假命中。
+fn live_db_stamp(db_path: &Path) -> String {
+    let mut stamp = sources_stamp(std::slice::from_ref(&db_path.to_path_buf()));
+    stamp.push('|');
+    stamp.push_str(&shm_header_stamp(db_path));
+    stamp
+}
+
+fn shm_header_stamp(db_path: &Path) -> String {
+    use std::io::Read;
+    let mut p = db_path.as_os_str().to_os_string();
+    p.push("-shm");
+    let shm_path = PathBuf::from(p);
+    let Ok(mut f) = fs::File::open(&shm_path) else {
+        return String::new();
+    };
+    let mut buf = [0u8; 40];
+    if f.read_exact(&mut buf).is_err() {
+        return String::new();
+    }
+    let i_change = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
+    let mx_frame = u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]);
+    let salt0 = u32::from_le_bytes([buf[32], buf[33], buf[34], buf[35]]);
+    let salt1 = u32::from_le_bytes([buf[36], buf[37], buf[38], buf[39]]);
+    format!("{i_change}:{mx_frame}:{salt0:x}:{salt1:x}")
 }
 
 fn table_cols(conn: &Connection, table: &str) -> HashSet<String> {
@@ -1273,6 +1379,241 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+struct LiveSessMeta {
+    parent_id: Option<String>,
+    end_reason: Option<String>,
+    started_at: i64,
+    title: Option<String>,
+    display_name: Option<String>,
+}
+
+/// 计算会话的租约归属根：与 Hermes 侧一致，沿 `parent.end_reason='compression'` 向上追溯到压缩链根。
+fn live_lease_key(sid: &str, meta: &HashMap<String, LiveSessMeta>) -> String {
+    let mut cur = sid.to_string();
+    let mut seen = HashSet::new();
+    while seen.insert(cur.clone()) {
+        let Some(m) = meta.get(&cur) else { break };
+        let Some(pid) = m.parent_id.as_ref() else { break };
+        let parent_is_compression = meta
+            .get(pid)
+            .map(|p| p.end_reason.as_deref() == Some("compression"))
+            .unwrap_or(false);
+        if !parent_is_compression {
+            break;
+        }
+        cur = pid.clone();
+    }
+    cur
+}
+
+fn parse_live_tool_names(tool_calls: &str, fallback: &str) -> Option<String> {
+    let mut names: Vec<String> = Vec::new();
+    if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(tool_calls) {
+        for item in arr {
+            let name = item
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(|n| n.as_str())
+                .or_else(|| item.get("name").and_then(|n| n.as_str()));
+            if let Some(n) = name {
+                let n = n.trim();
+                if !n.is_empty() && !names.iter().any(|x| x == n) {
+                    names.push(n.to_string());
+                }
+            }
+        }
+    }
+    if names.is_empty() {
+        let fb = fallback.trim();
+        if !fb.is_empty() {
+            return Some(fb.to_string());
+        }
+        return None;
+    }
+    Some(names.join(" / "))
+}
+
+/// 只读打开 Hermes 实时库，基于 `session_turn_leases` + 最新消息推导运行态快照。
+fn read_live_states(path: &Path, now_ms: i64) -> Result<HermesLiveSnapshot, AppError> {
+    let conn = open_ro(path)?;
+    let empty = || HermesLiveSnapshot {
+        available: true,
+        active: Vec::new(),
+    };
+    if !has_table(&conn, "sessions") || !has_table(&conn, "session_turn_leases") {
+        return Ok(empty());
+    }
+
+    let scols = table_cols(&conn, "sessions");
+    let opt_col = |name: &str| -> String {
+        if scols.contains(name) {
+            name.to_string()
+        } else {
+            "NULL".to_string()
+        }
+    };
+    let sql = format!(
+        "SELECT id, {}, {}, COALESCE(started_at, 0.0), {}, {} FROM sessions",
+        opt_col("parent_session_id"),
+        opt_col("end_reason"),
+        opt_col("title"),
+        opt_col("display_name"),
+    );
+    let mut meta: HashMap<String, LiveSessMeta> = HashMap::new();
+    {
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                LiveSessMeta {
+                    parent_id: r.get::<_, Option<String>>(1)?.filter(|s| !s.is_empty()),
+                    end_reason: r.get::<_, Option<String>>(2)?,
+                    started_at: sec_to_ms(r.get::<_, f64>(3)?),
+                    title: r.get::<_, Option<String>>(4)?.filter(|s| !s.trim().is_empty()),
+                    display_name: r
+                        .get::<_, Option<String>>(5)?
+                        .filter(|s| !s.trim().is_empty()),
+                },
+            ))
+        })?;
+        for row in rows {
+            let (id, m) = row?;
+            meta.insert(id, m);
+        }
+    }
+    if meta.is_empty() {
+        return Ok(empty());
+    }
+
+    let mut lineage_groups: HashMap<String, Vec<String>> = HashMap::new();
+    for sid in meta.keys() {
+        let root = live_lease_key(sid, &meta);
+        lineage_groups.entry(root).or_default().push(sid.clone());
+    }
+
+    let has_messages = has_table(&conn, "messages");
+    let mcols = if has_messages {
+        table_cols(&conn, "messages")
+    } else {
+        HashSet::new()
+    };
+    let opt_m = |name: &str| -> String {
+        if mcols.contains(name) {
+            format!("COALESCE({name}, '')")
+        } else {
+            "''".to_string()
+        }
+    };
+    let ts_expr = if mcols.contains("timestamp") {
+        "COALESCE(timestamp, 0.0)".to_string()
+    } else {
+        "0.0".to_string()
+    };
+    let msg_sql = format!(
+        "SELECT role, {}, {}, {}, {} FROM messages WHERE session_id = ?1 ORDER BY id DESC LIMIT 1",
+        opt_m("finish_reason"),
+        opt_m("tool_calls"),
+        opt_m("tool_name"),
+        ts_expr,
+    );
+
+    let mut lease_stmt = conn.prepare(
+        "SELECT conversation_id, acquired_at, expires_at FROM session_turn_leases WHERE expires_at > ?1",
+    )?;
+    let leases: Vec<(String, f64, f64)> = lease_stmt
+        .query_map([now_ms as f64 / 1000.0], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut active: Vec<HermesLiveSession> = Vec::new();
+    for (conversation_id, acquired_at, expires_at) in leases {
+        let Some(candidates) = lineage_groups.get(&conversation_id) else {
+            continue;
+        };
+        let Some(sid) = candidates.iter().max_by_key(|sid| {
+            meta.get(*sid)
+                .map(|m| {
+                    let rank = if m.end_reason.as_deref() == Some("compression") {
+                        0
+                    } else {
+                        1
+                    };
+                    (m.started_at, rank)
+                })
+                .unwrap_or((0, 0))
+        }) else {
+            continue;
+        };
+        let m = &meta[sid];
+        let lease_exp_ms = sec_to_ms(expires_at);
+        let acquired_ms = sec_to_ms(acquired_at);
+        if lease_exp_ms <= now_ms {
+            continue;
+        }
+
+        let mut phase = "thinking".to_string();
+        let mut tool_name: Option<String> = None;
+        let mut phase_started_ms = acquired_ms;
+        if has_messages {
+            let mut stmt = conn.prepare(&msg_sql)?;
+            let last = stmt
+                .query_row([sid.as_str()], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, f64>(4)?,
+                    ))
+                })
+                .optional()?;
+            if let Some((role, finish_reason, tool_calls, msg_tool_name, ts)) = last {
+                let ts_ms = if ts > 0.0 { sec_to_ms(ts) } else { acquired_ms };
+                if ts_ms > 0 {
+                    phase_started_ms = ts_ms;
+                }
+                match role.as_str() {
+                    "assistant" if finish_reason == "tool_calls" => {
+                        phase = "tool".to_string();
+                        tool_name = parse_live_tool_names(&tool_calls, &msg_tool_name);
+                    }
+                    "assistant" => {
+                        // 最终回答已落盘，租约尚未释放的收尾窗口不算运行中
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if phase_started_ms <= 0 || now_ms.saturating_sub(phase_started_ms) > LIVE_MAX_AGE_MS {
+            continue;
+        }
+        let root_session_id = m.parent_id.clone().unwrap_or_else(|| sid.clone());
+        let is_subagent = m.parent_id.is_some();
+        let agent = if is_subagent {
+            m.title.clone().or_else(|| m.display_name.clone())
+        } else {
+            None
+        };
+        active.push(HermesLiveSession {
+            session_id: sid.clone(),
+            root_session_id,
+            is_subagent,
+            agent,
+            phase,
+            tool_name,
+            phase_started_at_ms: phase_started_ms,
+            lease_expires_at_ms: lease_exp_ms,
+        });
+    }
+    active.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+    Ok(HermesLiveSnapshot {
+        available: true,
+        active,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1439,5 +1780,110 @@ mod tests {
             )
             .unwrap();
         assert_eq!(non_null_tool_dur, 0, "批量落库工具耗时必须留 NULL");
+    }
+
+    #[test]
+    fn live_states_follow_turn_leases_and_latest_message_phase() {
+        let dir = temp_dir("live");
+        let src = dir.join("state.db");
+        let idx = dir.join("index.sqlite");
+        let conn = Connection::open(&src).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sessions(
+                id TEXT PRIMARY KEY, parent_session_id TEXT, end_reason TEXT,
+                started_at REAL, title TEXT, display_name TEXT
+             );
+             CREATE TABLE messages(
+                id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, role TEXT,
+                tool_name TEXT, timestamp REAL, finish_reason TEXT, tool_calls TEXT
+             );
+             CREATE TABLE session_turn_leases(
+                conversation_id TEXT PRIMARY KEY, holder TEXT,
+                acquired_at REAL, expires_at REAL
+             );",
+        )
+        .unwrap();
+        let now_s = 1_800_000_000.0f64;
+        let now = (now_s * 1000.0) as i64;
+        conn.execute_batch(&format!(
+            "INSERT INTO sessions VALUES('s-main', NULL, NULL, {}, NULL, NULL);
+             INSERT INTO sessions VALUES('s-sub', 's-main', NULL, {}, 'researcher', NULL);
+             INSERT INTO sessions VALUES('s-old', NULL, NULL, {}, NULL, NULL);
+             INSERT INTO sessions VALUES('s-done', NULL, NULL, {}, NULL, NULL);
+             INSERT INTO sessions VALUES('s-comp-root', NULL, 'compression', {}, NULL, NULL);
+             INSERT INTO sessions VALUES('s-comp-child', 's-comp-root', NULL, {}, NULL, NULL);
+             INSERT INTO messages(session_id, role, timestamp) VALUES('s-main', 'user', {});
+             INSERT INTO messages(session_id, role, timestamp, finish_reason, tool_calls)
+                VALUES('s-sub', 'assistant', {}, 'tool_calls',
+                       '[{{\"function\":{{\"name\":\"web_search\"}}}},{{\"function\":{{\"name\":\"terminal\"}}}}]');
+             INSERT INTO messages(session_id, role, timestamp) VALUES('s-old', 'user', {});
+             INSERT INTO messages(session_id, role, timestamp, finish_reason)
+                VALUES('s-done', 'assistant', {}, 'stop');
+             INSERT INTO messages(session_id, role, timestamp) VALUES('s-comp-root', 'assistant', {});
+             INSERT INTO messages(session_id, role, timestamp) VALUES('s-comp-child', 'user', {});
+             INSERT INTO session_turn_leases VALUES('s-main', 'h', {}, {});
+             INSERT INTO session_turn_leases VALUES('s-sub', 'h', {}, {});
+             INSERT INTO session_turn_leases VALUES('s-old', 'h', {}, {});
+             INSERT INTO session_turn_leases VALUES('s-done', 'h', {}, {});
+             INSERT INTO session_turn_leases VALUES('s-comp-root', 'h', {}, {});",
+            now_s - 100.0,
+            now_s - 90.0,
+            now_s - 100.0,
+            now_s - 80.0,
+            now_s - 500.0,
+            now_s - 50.0,
+            now_s - 10.0,
+            now_s - 5.0,
+            now_s - 20.0,
+            now_s - 2.0,
+            now_s - 30.0,
+            now_s - 4.0,
+            now_s - 30.0,
+            now_s + 60.0,
+            now_s - 30.0,
+            now_s + 60.0,
+            now_s - 100.0,
+            now_s - 1.0,
+            now_s - 30.0,
+            now_s + 60.0,
+            now_s - 20.0,
+            now_s + 60.0,
+        ))
+        .unwrap();
+        drop(conn);
+
+        let mut indexer = HermesIndexer::new(vec![src], idx);
+        let snap = indexer.poll_live_states_at(now);
+        assert!(snap.available);
+        assert_eq!(snap.active.len(), 3, "活跃: {:#?}", snap.active);
+
+        let main = snap.active.iter().find(|s| s.session_id == "s-main").unwrap();
+        assert_eq!(main.phase, "thinking");
+        assert_eq!(main.root_session_id, "s-main");
+        assert!(!main.is_subagent);
+        assert_eq!(main.phase_started_at_ms, now - 10_000);
+
+        let sub = snap.active.iter().find(|s| s.session_id == "s-sub").unwrap();
+        assert_eq!(sub.phase, "tool");
+        assert_eq!(sub.tool_name.as_deref(), Some("web_search / terminal"));
+        assert_eq!(sub.root_session_id, "s-main");
+        assert!(sub.is_subagent);
+        assert_eq!(sub.agent.as_deref(), Some("researcher"));
+
+        let comp = snap
+            .active
+            .iter()
+            .find(|s| s.session_id == "s-comp-child")
+            .unwrap();
+        assert_eq!(comp.phase, "thinking");
+        assert_eq!(comp.root_session_id, "s-comp-root");
+        assert_eq!(comp.phase_started_at_ms, now - 4_000);
+        assert!(!snap.active.iter().any(|s| s.session_id == "s-old"));
+        assert!(!snap.active.iter().any(|s| s.session_id == "s-done"));
+
+        // 指纹未变时命中缓存，并按 now 剔除已过期租约
+        indexer.live_last_checked = None;
+        let expired = indexer.poll_live_states_at(now + 61_000);
+        assert!(expired.active.is_empty());
     }
 }

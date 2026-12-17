@@ -13,11 +13,31 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const SCHEMA_VERSION: &str = "2";
 /// 增量回看尾部行数，用于捕捉刚刚原地更新的请求/工具行
 const TAIL_RECHECK_ROWS: i64 = 32;
+/// 在途消息/子会话的最大回看时长（长模型调用可超过 25s 宽限）
+const LIVE_MAX_AGE_MS: i64 = 10 * 60 * 1000;
+
+/// 单个 ZCode 权威活跃子智能体
+#[derive(Clone, Debug, Default)]
+pub struct ZcodeLiveThread {
+    pub session_id: String,
+    pub root_session_id: String,
+    pub agent: Option<String>,
+}
+
+/// ZCode 权威运行态快照（纯内存，不落盘）
+/// - `workflow_active`：动态 workflow 运行中且节点仍在 running 的 actor（权威状态）
+/// - `inflight_subs`：普通子智能体最新 assistant 消息尚未完成（模型调用在途）
+#[derive(Clone, Debug, Default)]
+pub struct ZcodeLiveSnapshot {
+    pub available: bool,
+    pub workflow_active: Vec<ZcodeLiveThread>,
+    pub inflight_subs: Vec<ZcodeLiveThread>,
+}
 
 pub struct ZcodeLiveIndexer {
     zcode_path: PathBuf,
@@ -28,6 +48,8 @@ pub struct ZcodeLiveIndexer {
     initialized: bool,
     last_available: bool,
     last_stamp: Option<String>,
+    live_snapshot: ZcodeLiveSnapshot,
+    live_snapshot_ready: bool,
     /// 每次源数据实际发生变化时递增，供内存分析引擎按分区增量重载
     data_version: u64,
 }
@@ -43,12 +65,18 @@ impl ZcodeLiveIndexer {
             initialized: false,
             last_available: false,
             last_stamp: None,
+            live_snapshot: ZcodeLiveSnapshot::default(),
+            live_snapshot_ready: false,
             data_version: 1,
         }
     }
 
     pub fn data_version(&self) -> u64 {
         self.data_version
+    }
+
+    pub fn live_snapshot(&self) -> ZcodeLiveSnapshot {
+        self.live_snapshot.clone()
     }
 
     pub fn available(&self) -> bool {
@@ -90,6 +118,8 @@ impl ZcodeLiveIndexer {
                 self.initialized = true;
                 self.last_available = false;
                 self.last_stamp = None;
+                self.live_snapshot = ZcodeLiveSnapshot::default();
+                self.live_snapshot_ready = false;
             }
             self.last_run = Some(Instant::now());
             return Ok(false);
@@ -104,7 +134,7 @@ impl ZcodeLiveIndexer {
         let mut conn = self.open_index()?;
         let schema_rebuilt = self.init_schema(&conn, full)?;
 
-        if !full && !schema_rebuilt {
+        if !full && !schema_rebuilt && self.live_snapshot_ready {
             let saved_stamp: Option<String> = conn
                 .query_row(
                     "SELECT value FROM zcode_live_meta WHERE key = 'source_stamp'",
@@ -122,6 +152,10 @@ impl ZcodeLiveIndexer {
         }
 
         let src = open_zcode_ro(&self.zcode_path)?;
+        // 源库打开即刷新权威子智能体快照；即使用量三表未变（仅 message/part 写入），
+        // 在途状态也能在下一次心跳生效（不递增 data_version、不触发分区重载）。
+        self.live_snapshot = load_live_snapshot(&src, now_ms());
+        self.live_snapshot_ready = true;
         let canonical = canonical_key(&self.zcode_path);
         let prev_path: Option<String> = conn
             .query_row(
@@ -736,6 +770,149 @@ fn meta_str(conn: &Connection, key: &str) -> Result<Option<String>, AppError> {
         .optional()?)
 }
 
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn table_exists(conn: &Connection, table: &str) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1",
+        [table],
+        |_| Ok(()),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .is_some()
+}
+
+fn load_live_snapshot(src: &Connection, now: i64) -> ZcodeLiveSnapshot {
+    try_load_live_snapshot(src, now).unwrap_or_default()
+}
+
+/// 读取 ZCode 权威子智能体运行态：
+/// 1. 动态 workflow：`dwf_run.status='running'` 且 `dwf_node.status='running'` 的 actor；
+/// 2. 普通子智能体：最近活跃子会话中，最新 assistant 消息无 `time.completed`（模型调用在途）。
+/// 只读小表 + 按 `(session_id, sequence)` 索引点查 message，不扫 `part` 正文。
+fn try_load_live_snapshot(src: &Connection, now: i64) -> Result<ZcodeLiveSnapshot, AppError> {
+    let mut snap = ZcodeLiveSnapshot {
+        available: true,
+        ..Default::default()
+    };
+
+    if table_exists(src, "dwf_node")
+        && table_exists(src, "dwf_actor")
+        && table_exists(src, "dwf_run")
+    {
+        let has_session = table_exists(src, "session");
+        let sql = if has_session {
+            "SELECT a.session_id,
+                    COALESCE(r.parent_session_id, s.parent_id, ''),
+                    a.name
+             FROM dwf_node n
+             JOIN dwf_run r ON r.id = n.run_id
+             JOIN dwf_actor a ON a.run_id = n.run_id
+                  AND a.site_id = n.actor_site_id
+                  AND a.ordinal = n.actor_ordinal
+             LEFT JOIN session s ON s.id = a.session_id
+             WHERE r.status = 'running'
+               AND n.status = 'running'
+               AND a.session_id IS NOT NULL"
+        } else {
+            "SELECT a.session_id,
+                    COALESCE(r.parent_session_id, ''),
+                    a.name
+             FROM dwf_node n
+             JOIN dwf_run r ON r.id = n.run_id
+             JOIN dwf_actor a ON a.run_id = n.run_id
+                  AND a.site_id = n.actor_site_id
+                  AND a.ordinal = n.actor_ordinal
+             WHERE r.status = 'running'
+               AND n.status = 'running'
+               AND a.session_id IS NOT NULL"
+        };
+        let mut st = src.prepare(sql)?;
+        let mut q = st.query([])?;
+        while let Some(r) = q.next()? {
+            let sid: String = r.get(0)?;
+            let root: String = r.get(1)?;
+            let name: Option<String> = r.get(2)?;
+            if sid.is_empty() || root.is_empty() {
+                continue;
+            }
+            snap.workflow_active.push(ZcodeLiveThread {
+                session_id: sid,
+                root_session_id: root,
+                agent: name.filter(|s| !s.trim().is_empty()),
+            });
+        }
+    }
+
+    if table_exists(src, "session") && table_exists(src, "message") {
+        let has_task_type = table_has_col(src, "session", "task_type");
+        let cutoff = now.saturating_sub(LIVE_MAX_AGE_MS);
+        let sql = if has_task_type {
+            "SELECT id, COALESCE(parent_id, '') FROM session
+             WHERE parent_id IS NOT NULL AND time_updated >= ?1
+               AND COALESCE(task_type, '') <> 'workflow_child'"
+        } else {
+            "SELECT id, COALESCE(parent_id, '') FROM session
+             WHERE parent_id IS NOT NULL AND time_updated >= ?1"
+        };
+        let mut st = src.prepare(sql)?;
+        let candidates: Vec<(String, String)> = st
+            .query_map([cutoff], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(st);
+        let wf_ids: HashSet<String> = snap
+            .workflow_active
+            .iter()
+            .map(|t| t.session_id.clone())
+            .collect();
+        let mut msg_st = src.prepare(
+            "SELECT json_extract(data, '$.role'),
+                    json_extract(data, '$.time.completed'),
+                    time_created
+             FROM message
+             WHERE session_id = ?1
+             ORDER BY sequence DESC
+             LIMIT 1",
+        )?;
+        for (sid, root) in candidates {
+            if root.is_empty() || wf_ids.contains(&sid) {
+                continue;
+            }
+            let row = msg_st
+                .query_row([&sid], |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, Option<i64>>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                })
+                .optional()?;
+            if let Some((role, completed, created)) = row {
+                if role.as_deref() == Some("assistant")
+                    && completed.is_none()
+                    && created <= now
+                    && now.saturating_sub(created) <= LIVE_MAX_AGE_MS
+                {
+                    snap.inflight_subs.push(ZcodeLiveThread {
+                        session_id: sid,
+                        root_session_id: root,
+                        agent: None,
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(snap)
+}
+
 fn open_zcode_ro(path: &Path) -> Result<Connection, AppError> {
     let uri = format!("file:{}?mode=ro", path_for_uri(path));
     let conn = Connection::open_with_flags(
@@ -785,4 +962,125 @@ fn file_stamp(path: &Path) -> String {
         }
     }
     parts.join("|")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn setup_conn() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session(
+                id TEXT PRIMARY KEY,
+                parent_id TEXT,
+                time_updated INTEGER,
+                task_type TEXT
+             );
+             CREATE TABLE message(
+                session_id TEXT,
+                sequence INTEGER,
+                data TEXT,
+                time_created INTEGER
+             );
+             CREATE TABLE dwf_run(
+                id TEXT PRIMARY KEY,
+                parent_session_id TEXT,
+                status TEXT
+             );
+             CREATE TABLE dwf_actor(
+                run_id TEXT,
+                site_id TEXT,
+                ordinal INTEGER,
+                name TEXT,
+                session_id TEXT
+             );
+             CREATE TABLE dwf_node(
+                run_id TEXT,
+                actor_site_id TEXT,
+                actor_ordinal INTEGER,
+                status TEXT
+             );",
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn snapshot_counts_running_workflow_nodes_and_inflight_subagent_messages() {
+        let conn = setup_conn();
+        let now = 10_000_000i64;
+        conn.execute_batch(&format!(
+            "INSERT INTO session VALUES('root-1', NULL, {now}, 'interactive');
+             INSERT INTO session VALUES('wf-run-1', 'root-1', {now}, 'workflow_child');
+             INSERT INTO session VALUES('wf-done-1', 'root-1', {now}, 'workflow_child');
+             INSERT INTO session VALUES('sub-run-1', 'root-1', {now}, 'subagent_child');
+             INSERT INTO session VALUES('sub-done-1', 'root-1', {now}, 'subagent_child');
+             INSERT INTO dwf_run VALUES('run-1', 'root-1', 'running');
+             INSERT INTO dwf_actor VALUES('run-1', 'actor#1', 1, '拆解员·EP01', 'wf-run-1');
+             INSERT INTO dwf_actor VALUES('run-1', 'actor#1', 2, '拆解员·EP02', 'wf-done-1');
+             INSERT INTO dwf_node VALUES('run-1', 'actor#1', 1, 'running');
+             INSERT INTO dwf_node VALUES('run-1', 'actor#1', 2, 'completed');"
+        ))
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message VALUES(?1, 1, ?2, ?3)",
+            params![
+                "sub-run-1",
+                format!("{{\"role\":\"assistant\",\"time\":{{\"created\":{}}}}}", now - 3_000),
+                now - 3_000
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message VALUES(?1, 1, ?2, ?3)",
+            params![
+                "sub-done-1",
+                format!(
+                    "{{\"role\":\"assistant\",\"time\":{{\"created\":{},\"completed\":{}}}}}",
+                    now - 9_000,
+                    now - 1_000
+                ),
+                now - 9_000
+            ],
+        )
+        .unwrap();
+
+        let snap = try_load_live_snapshot(&conn, now).unwrap();
+        assert!(snap.available);
+        assert_eq!(snap.workflow_active.len(), 1);
+        assert_eq!(snap.workflow_active[0].session_id, "wf-run-1");
+        assert_eq!(snap.workflow_active[0].root_session_id, "root-1");
+        assert_eq!(
+            snap.workflow_active[0].agent.as_deref(),
+            Some("拆解员·EP01")
+        );
+        assert_eq!(snap.inflight_subs.len(), 1);
+        assert_eq!(snap.inflight_subs[0].session_id, "sub-run-1");
+        assert_eq!(snap.inflight_subs[0].root_session_id, "root-1");
+    }
+
+    #[test]
+    fn snapshot_handles_missing_dwf_tables() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session(
+                id TEXT PRIMARY KEY,
+                parent_id TEXT,
+                time_updated INTEGER
+             );
+             CREATE TABLE message(
+                session_id TEXT,
+                sequence INTEGER,
+                data TEXT,
+                time_created INTEGER
+             );
+             INSERT INTO session VALUES('root-1', NULL, 100);",
+        )
+        .unwrap();
+        let snap = try_load_live_snapshot(&conn, 200).unwrap();
+        assert!(snap.available);
+        assert!(snap.workflow_active.is_empty());
+        assert!(snap.inflight_subs.is_empty());
+    }
 }

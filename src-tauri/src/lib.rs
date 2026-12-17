@@ -207,6 +207,18 @@ impl Inner {
         (avail, indexer.data_version())
     }
 
+    /// 读取 ZCode 权威子智能体运行态快照（纯内存克隆；隐藏托盘时返回空快照，不读盘）。
+    fn poll_zcode_live_snapshot(&self) -> zcode_live::ZcodeLiveSnapshot {
+        if !self.visible.load(Ordering::Relaxed) {
+            return zcode_live::ZcodeLiveSnapshot::default();
+        }
+        let indexer = self
+            .zcode_live
+            .lock()
+            .expect("zcode live index mutex poisoned");
+        indexer.live_snapshot()
+    }
+
     /// 极轻量读取 Antigravity 权威运行态（< 0.6ms，零索引写盘、零分区重载；隐藏托盘时不读盘）。
     fn poll_antigravity_live(&self) -> antigravity::AgLiveSnapshot {
         if !self.visible.load(Ordering::Relaxed) {
@@ -219,58 +231,96 @@ impl Inner {
         indexer.poll_live_states()
     }
 
+    /// 极轻量读取 Hermes 租约运行态（state.db + WAL 指纹不变时纯 stat，零 SQLite 打开、零写盘、零分区重载；隐藏托盘时不读盘）。
+    fn poll_hermes_live(&self) -> hermes::HermesLiveSnapshot {
+        if !self.visible.load(Ordering::Relaxed) {
+            return hermes::HermesLiveSnapshot::default();
+        }
+        let mut indexer = self.hermes.lock().expect("hermes index mutex poisoned");
+        indexer.poll_live_states()
+    }
+
     /// 供 `get_live_sessions` 5s 轻量心跳使用的低开销同步：
     /// - Antigravity 仅做 0.5ms 权威运行态只读点查（不重扫 10×33MB WAL 会话库、不写盘、不重载内存分区）；
-    /// - Hermes / MiMo / ZcodeHistory 无流式运行态，完全零磁盘访问；
-    /// - ZCodeLive / Codex / DSH / Claude 仅在筛选范围包含时做轻量增量检查（无写入时纯 stat < 1ms）。
-    fn sync_live_sources(&self, filter: SourceFilter) -> ([u64; analytics::PART_COUNT], antigravity::AgLiveSnapshot) {
+    /// - Hermes 仅做 `state.db`/WAL 指纹 + `session_turn_leases` 只读快照（无变化时纯 stat、不写盘、不重载分区）；
+    /// - MiMo 仅在筛选范围包含时做增量检查（未完成消息/工具运行态随心跳进入请求日志）；
+    /// - ZcodeHistory 属历史归档无运行态，完全零磁盘访问；
+    /// - ZCodeLive / Codex / DSH / Claude 仅在筛选范围包含时做轻量增量检查（无写入时纯 stat < 1ms）；
+    ///   ZCodeLive 在源库指纹变化时顺带刷新权威子智能体快照（workflow 运行节点 + 在途消息）。
+    fn sync_live_sources(
+        &self,
+        filter: SourceFilter,
+    ) -> (
+        [u64; analytics::PART_COUNT],
+        antigravity::AgLiveSnapshot,
+        hermes::HermesLiveSnapshot,
+        zcode_live::ZcodeLiveSnapshot,
+    ) {
         let inc_zc = filter.includes(sources::SourceId::Zcode);
         let inc_cx = filter.includes(sources::SourceId::Codex);
         let inc_dsh = filter.includes(sources::SourceId::Dsh);
         let inc_cc = filter.includes(sources::SourceId::Claude);
         let inc_ag = filter.includes(sources::SourceId::Antigravity);
+        let inc_hm = filter.includes(sources::SourceId::Hermes);
+        let inc_mm = filter.includes(sources::SourceId::Mimo);
 
-        let (zc_ver, dsh_ver, claude_ver, codex_ver, ag_live) = std::thread::scope(|s| {
-            let h_zl = s.spawn(|| {
-                if inc_zc {
-                    self.ensure_zcode_live(false).1
-                } else {
-                    self.zcode_live.lock().map(|g| g.data_version()).unwrap_or(1)
-                }
+        let (zc_ver, dsh_ver, claude_ver, codex_ver, ag_live, hm_live, mimo_ver) =
+            std::thread::scope(|s| {
+                let h_zl = s.spawn(|| {
+                    if inc_zc {
+                        self.ensure_zcode_live(false).1
+                    } else {
+                        self.zcode_live.lock().map(|g| g.data_version()).unwrap_or(1)
+                    }
+                });
+                let h_dsh = s.spawn(|| {
+                    if inc_dsh {
+                        let _ = self.ensure_dsh(false);
+                    }
+                    self.dsh.lock().map(|g| g.data_version()).unwrap_or(1)
+                });
+                let h_cc = s.spawn(|| {
+                    if inc_cc {
+                        let _ = self.ensure_claude(false);
+                    }
+                    self.claude.lock().map(|g| g.data_version()).unwrap_or(1)
+                });
+                let h_cx = s.spawn(|| {
+                    if inc_cx {
+                        let _ = self.ensure_codex(false);
+                    }
+                    self.codex.lock().map(|g| g.data_version()).unwrap_or(1)
+                });
+                let h_ag = s.spawn(|| {
+                    if inc_ag {
+                        self.poll_antigravity_live()
+                    } else {
+                        antigravity::AgLiveSnapshot::default()
+                    }
+                });
+                let h_hm = s.spawn(|| {
+                    if inc_hm {
+                        self.poll_hermes_live()
+                    } else {
+                        hermes::HermesLiveSnapshot::default()
+                    }
+                });
+                let h_mm = s.spawn(|| {
+                    if inc_mm {
+                        let _ = self.ensure_mimo(false);
+                    }
+                    self.mimo.lock().map(|g| g.data_version()).unwrap_or(1)
+                });
+                (
+                    h_zl.join().unwrap_or(1),
+                    h_dsh.join().unwrap_or(1),
+                    h_cc.join().unwrap_or(1),
+                    h_cx.join().unwrap_or(1),
+                    h_ag.join().unwrap_or_default(),
+                    h_hm.join().unwrap_or_default(),
+                    h_mm.join().unwrap_or(1),
+                )
             });
-            let h_dsh = s.spawn(|| {
-                if inc_dsh {
-                    let _ = self.ensure_dsh(false);
-                }
-                self.dsh.lock().map(|g| g.data_version()).unwrap_or(1)
-            });
-            let h_cc = s.spawn(|| {
-                if inc_cc {
-                    let _ = self.ensure_claude(false);
-                }
-                self.claude.lock().map(|g| g.data_version()).unwrap_or(1)
-            });
-            let h_cx = s.spawn(|| {
-                if inc_cx {
-                    let _ = self.ensure_codex(false);
-                }
-                self.codex.lock().map(|g| g.data_version()).unwrap_or(1)
-            });
-            let h_ag = s.spawn(|| {
-                if inc_ag {
-                    self.poll_antigravity_live()
-                } else {
-                    antigravity::AgLiveSnapshot::default()
-                }
-            });
-            (
-                h_zl.join().unwrap_or(1),
-                h_dsh.join().unwrap_or(1),
-                h_cc.join().unwrap_or(1),
-                h_cx.join().unwrap_or(1),
-                h_ag.join().unwrap_or_default(),
-            )
-        });
 
         let mut versions = [1u64; analytics::PART_COUNT];
         versions[analytics::PartId::ZcodeLive as usize] = zc_ver;
@@ -292,12 +342,13 @@ impl Inner {
             .lock()
             .map(|g| g.data_version())
             .unwrap_or(1);
-        versions[analytics::PartId::Mimo as usize] = self
-            .mimo
-            .lock()
-            .map(|g| g.data_version())
-            .unwrap_or(1);
-        (versions, ag_live)
+        versions[analytics::PartId::Mimo as usize] = mimo_ver;
+        let zc_live = if inc_zc {
+            self.poll_zcode_live_snapshot()
+        } else {
+            zcode_live::ZcodeLiveSnapshot::default()
+        };
+        (versions, ag_live, hm_live, zc_live)
     }
 
     /// 并行执行全部 8 个索引器的增量检查，返回各分区最新版本号与源状态。
@@ -499,6 +550,8 @@ impl Inner {
     ) -> Result<types::DashboardPayload, AppError> {
         let (versions, sources) = self.sync_all_sources(false);
         let ag_live = self.poll_antigravity_live();
+        let hm_live = self.poll_hermes_live();
+        let zc_live = self.poll_zcode_live_snapshot();
         let names = self.provider_names();
         let rate_window = rate_window_sec.map(|s| s.clamp(1, 86_400));
         // 窗口终点与面板查询同一时刻，避免速度指标比面板早/晚一个刷新周期
@@ -547,6 +600,8 @@ impl Inner {
             .expect("analytics engine mutex poisoned");
         engine.sync_partitions(&self.index_path, versions)?;
         engine.set_ag_live(ag_live);
+        engine.set_hm_live(hm_live);
+        engine.set_zc_live(zc_live);
         let effective_rate_window = match rate_window {
             Some(w) if rate_window_auto => {
                 Some(engine.suggest_rate_window_sec(filter, w.max(30), 180, rate_now))
@@ -724,6 +779,8 @@ async fn get_requests(
     tauri::async_runtime::spawn_blocking(move || {
         let (versions, _) = inner.sync_all_sources(false);
         let ag_live = inner.poll_antigravity_live();
+        let hm_live = inner.poll_hermes_live();
+        let zc_live = inner.poll_zcode_live_snapshot();
         let now = queries::now_ms();
         let (live_summary, precomputed_page) = {
             let mut engine = inner
@@ -732,6 +789,8 @@ async fn get_requests(
                 .expect("analytics engine mutex poisoned");
             engine.sync_partitions(&inner.index_path, versions)?;
             engine.set_ag_live(ag_live);
+            engine.set_hm_live(hm_live);
+            engine.set_zc_live(zc_live);
             let live = engine.query_live_sessions(filter, now);
             let page_ids = engine.query_request_log_page_ids(
                 &range,
@@ -762,7 +821,7 @@ async fn get_requests(
     .map_err(|e| AppError::Task(e.to_string()))?
 }
 
-/// 轻量实时运行态快照（Antigravity 仅做 0.5ms 权威摘要点查，零写盘、零分区重载；隐藏托盘时不扫盘）
+/// 轻量实时运行态快照（Antigravity 摘要点查 + Hermes 租约快照 + ZCode 权威子智能体快照 + 在范围源增量检查，零写盘、零分区重载；隐藏托盘时不扫盘）
 #[tauri::command]
 async fn get_live_sessions(
     state: tauri::State<'_, AppState>,
@@ -771,13 +830,15 @@ async fn get_live_sessions(
     let inner = state.inner.clone();
     let filter = source.unwrap_or_default();
     tauri::async_runtime::spawn_blocking(move || {
-        let (versions, ag_live) = inner.sync_live_sources(filter);
+        let (versions, ag_live, hm_live, zc_live) = inner.sync_live_sources(filter);
         let mut engine = inner
             .analytics
             .lock()
             .expect("analytics engine mutex poisoned");
         engine.sync_partitions(&inner.index_path, versions)?;
         engine.set_ag_live(ag_live);
+        engine.set_hm_live(hm_live);
+        engine.set_zc_live(zc_live);
         Ok(engine.query_live_sessions(filter, queries::now_ms()))
     })
     .await

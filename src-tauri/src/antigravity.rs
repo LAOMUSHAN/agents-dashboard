@@ -309,11 +309,19 @@ impl AntigravityIndexer {
             return self.live_cache.clone();
         }
 
-        let snap = self.read_live_states_from_summaries(now, summaries_mtime_ms);
-        self.live_stamp = stamp;
-        self.live_cache = snap.clone();
-        self.live_last_checked = Some(Instant::now());
-        snap
+        match self.read_live_states_from_summaries(now, summaries_mtime_ms) {
+            Some(snap) => {
+                self.live_stamp = stamp;
+                self.live_cache = snap.clone();
+                self.live_last_checked = Some(Instant::now());
+                snap
+            }
+            None => {
+                // 偶发锁冲突时保留上一次有效快照且不推进 live_stamp，避免用无视 WAL 的陈旧主库污染缓存
+                self.live_last_checked = Some(Instant::now());
+                self.live_cache.clone()
+            }
+        }
     }
 
     fn compute_summaries_stamp_and_mtime(&self) -> (String, i64) {
@@ -326,14 +334,16 @@ impl AntigravityIndexer {
             };
             let mt = mtime_ms(&meta);
             let (ws, wm) = wal_stamp(&db_path);
+            let shm_sig = shm_header_stamp(&db_path);
             max_mtime = max_mtime.max(mt).max(wm);
             stamps.push(format!(
-                "{}:{}:{}:{}:{}",
+                "{}:{}:{}:{}:{}:{}",
                 db_path.display(),
                 meta.len(),
                 mt,
                 ws,
-                wm
+                wm,
+                shm_sig
             ));
         }
         (stamps.join("|"), max_mtime)
@@ -354,7 +364,7 @@ impl AntigravityIndexer {
         best
     }
 
-    fn read_live_states_from_summaries(&self, now: i64, summaries_mtime_ms: i64) -> AgLiveSnapshot {
+    fn read_live_states_from_summaries(&self, now: i64, summaries_mtime_ms: i64) -> Option<AgLiveSnapshot> {
         struct RawLiveRow {
             root_idx: usize,
             session_id: String,
@@ -367,6 +377,7 @@ impl AntigravityIndexer {
             summary_lmt_ms: i64,
         }
 
+        let mut any_exists = false;
         let mut available = false;
         let mut by_id: HashMap<String, RawLiveRow> = HashMap::new();
         let mut parent_lookup: HashMap<String, Option<String>> = HashMap::new();
@@ -376,7 +387,9 @@ impl AntigravityIndexer {
             if !db_path.exists() {
                 continue;
             }
-            let Ok(src) = open_source_ro(&db_path) else {
+            any_exists = true;
+            // 实时运行态严禁降级 `immutable=1`（immutable 会彻底忽略 -wal 导致读到过时快照并误杀 in_flight）
+            let Ok(src) = open_source_ro_strict(&db_path) else {
                 continue;
             };
             available = true;
@@ -455,7 +468,11 @@ impl AntigravityIndexer {
         }
 
         if !available {
-            return AgLiveSnapshot::default();
+            return if any_exists {
+                None
+            } else {
+                Some(AgLiveSnapshot::default())
+            };
         }
 
         // 若存在多层嵌套子智能体且中间父节点不在非 IDLE 集合中，做一次极小集合点查补齐 parent 链
@@ -470,7 +487,7 @@ impl AntigravityIndexer {
         if !missing_parents.is_empty() {
             for root in &self.roots {
                 let db_path = root.join("conversation_summaries.db");
-                let Ok(src) = open_source_ro(&db_path) else {
+                let Ok(src) = open_source_ro_strict(&db_path) else {
                     continue;
                 };
                 let Ok(mut st) = src.prepare(
@@ -555,11 +572,11 @@ impl AntigravityIndexer {
             });
         }
 
-        AgLiveSnapshot {
+        Some(AgLiveSnapshot {
             available: true,
             active,
             summaries_mtime_ms,
-        }
+        })
     }
 
     /// 供主进程测试或按需查看：是否存在任一可用根目录。
@@ -1098,6 +1115,25 @@ pub fn ensure_tables(conn: &Connection) -> Result<(), AppError> {
          CREATE INDEX IF NOT EXISTS idx_ag_tool_started ON antigravity_tool_usage(started_at);",
     )?;
     Ok(())
+}
+
+/// 严格只读打开（可感知 WAL，绝不降级 `immutable=1`），专供实时运行态快照使用。
+fn open_source_ro_strict(path: &Path) -> Result<Connection, AppError> {
+    let uri_path = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .replace('?', "%3f")
+        .replace('#', "%23");
+    let ro_uri = format!("file:{uri_path}?mode=ro");
+    let conn = Connection::open_with_flags(
+        &ro_uri,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+    )
+    .map_err(|e| AppError::Unavailable(format!("无法只读打开 {}: {e}", path.display())))?;
+    let _ = conn.execute_batch("PRAGMA busy_timeout=1500; PRAGMA query_only=ON;");
+    conn.query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0))
+        .map_err(|e| AppError::Unavailable(format!("校验只读库失败 {}: {e}", path.display())))?;
+    Ok(conn)
 }
 
 fn open_source_ro(path: &Path) -> Result<Connection, AppError> {
@@ -2814,6 +2850,27 @@ fn wal_stamp(db_path: &Path) -> (u64, i64) {
         Ok(m) => (m.len(), mtime_ms(&m)),
         Err(_) => (0, 0),
     }
+}
+
+/// 读取 SQLite WAL-index (`-shm`) 头部 40 字节中的 `(iChange, mxFrame, aSalt0, aSalt1)`（耗时 ~0.01ms）：
+/// 每次 WAL commit 必变，避免 Windows NTFS 原地覆写 WAL 帧时目录项 `(size, mtime)` 延迟刷新导致缓存假命中。
+fn shm_header_stamp(db_path: &Path) -> String {
+    use std::io::Read;
+    let mut p = db_path.as_os_str().to_os_string();
+    p.push("-shm");
+    let shm_path = PathBuf::from(p);
+    let Ok(mut f) = fs::File::open(&shm_path) else {
+        return String::new();
+    };
+    let mut buf = [0u8; 40];
+    if f.read_exact(&mut buf).is_err() {
+        return String::new();
+    }
+    let i_change = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
+    let mx_frame = u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]);
+    let salt0 = u32::from_le_bytes([buf[32], buf[33], buf[34], buf[35]]);
+    let salt1 = u32::from_le_bytes([buf[36], buf[37], buf[38], buf[39]]);
+    format!("{i_change}:{mx_frame}:{salt0:x}:{salt1:x}")
 }
 
 fn now_ms() -> i64 {

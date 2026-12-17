@@ -571,6 +571,10 @@ pub struct AnalyticsEngine {
     last_dashboard: Option<CachedDashboard>,
     /// Antigravity 权威运行态轻量内存快照（由 conversation_summaries.db 0.5ms 直读，不触发分区重载）
     ag_live: crate::antigravity::AgLiveSnapshot,
+    /// Hermes 租约运行态只读快照（state.db + WAL 指纹不变时零 SQLite 打开，不触发分区重载）
+    hm_live: crate::hermes::HermesLiveSnapshot,
+    /// ZCode 权威子智能体运行态快照（workflow 运行节点 + 未完成 assistant 消息）
+    zc_live: crate::zcode_live::ZcodeLiveSnapshot,
 }
 
 impl AnalyticsEngine {
@@ -591,12 +595,24 @@ impl AnalyticsEngine {
             time_cache: LocalTimeCache::new(),
             last_dashboard: None,
             ag_live: crate::antigravity::AgLiveSnapshot::default(),
+            hm_live: crate::hermes::HermesLiveSnapshot::default(),
+            zc_live: crate::zcode_live::ZcodeLiveSnapshot::default(),
         }
     }
 
     /// 注入最新的 Antigravity 权威运行态快照（纯内存覆盖，零磁盘写、零分区重载）。
     pub fn set_ag_live(&mut self, snap: crate::antigravity::AgLiveSnapshot) {
         self.ag_live = snap;
+    }
+
+    /// 注入最新的 Hermes 租约运行态快照（纯内存覆盖，零磁盘写、零分区重载）。
+    pub fn set_hm_live(&mut self, snap: crate::hermes::HermesLiveSnapshot) {
+        self.hm_live = snap;
+    }
+
+    /// 注入最新的 ZCode 权威子智能体运行态快照（纯内存覆盖，零磁盘写、零分区重载）。
+    pub fn set_zc_live(&mut self, snap: crate::zcode_live::ZcodeLiveSnapshot) {
+        self.zc_live = snap;
     }
 
     /// 仅重载版本号发生变化的分区；未变化的源零 SQLite 读取。
@@ -2108,7 +2124,11 @@ impl AnalyticsEngine {
     /// 1. 吐字在途（`part.in_flight`）：提供 `live_tps` / `subagent_tps` 与 `generating` 阶段（与 `query_token_rate` 口径解耦互不污染）；
     /// 2. 工具执行态（`part.active_tools`）：全源（Antigravity/ZCode/Claude/Codex/DSH）正在跑工具的线程标为 `tool`，不再掉成停止；
     /// 3. Antigravity 权威运行态（`self.ag_live`）：补齐未吐字/思考等待/刚启动子智能体，并以权威 IDLE 收口消除结束拖尾；
+    /// 3b. Hermes 租约运行态（`self.hm_live`）：以 `session_turn_leases` 为权威活跃判据，补齐 thinking/tool 阶段与子智能体；
+    /// 3c. ZCode 权威子智能体运行态（`self.zc_live`）：workflow 运行节点 + 未完成 assistant 消息，长模型调用不再漏计；
     /// 4. 非权威源按线程独立 L2 宽限期（25s）：按主/子线程各自维系，彻底修复原根会话短路导致子智能体漏计的问题。
+    ///    Hermes 会话/小时桶模型不适用单次调用宽限期（会误标 grace），完全交由租约快照判定；
+    ///    ZCode 子智能体在权威快照可用时完全由快照判定（完成即收口，不走 25s 拖尾）。
     pub fn query_live_sessions(&self, filter: SourceFilter, now: i64) -> LiveSessionsSummary {
         const MAX_INFLIGHT_MS: i64 = 10 * 60 * 1000;
         const MAX_ACTIVE_TOOL_MS: i64 = 15 * 60 * 1000;
@@ -2201,6 +2221,7 @@ impl AnalyticsEngine {
 
         let ag_auth_available =
             filter.includes(SourceId::Antigravity) && self.ag_live.available;
+        let zc_auth_available = filter.includes(SourceId::Zcode) && self.zc_live.available;
         let ag_auth_ids: HashSet<String> = if ag_auth_available {
             self.ag_live
                 .active
@@ -2384,8 +2405,70 @@ impl AnalyticsEngine {
             }
         }
 
+        // Step C2: Hermes 租约运行态（state.db session_turn_leases + 最新消息推导 thinking/tool）
+        if filter.includes(SourceId::Hermes) && self.hm_live.available {
+            for s in &self.hm_live.active {
+                if s.lease_expires_at_ms <= now || s.phase_started_at_ms <= 0 {
+                    continue;
+                }
+                let elapsed = now.saturating_sub(s.phase_started_at_ms);
+                if elapsed > MAX_ACTIVE_TOOL_MS {
+                    continue;
+                }
+                let raw_sid = format!("hm:{}", s.session_id);
+                let root_sid = format!("hm:{}", s.root_session_id);
+                let (phase, tool_name) = if s.phase == "tool" {
+                    (ThreadPhase::Tool, s.tool_name.clone())
+                } else {
+                    (ThreadPhase::Thinking, None)
+                };
+                upsert_thread(
+                    &mut by_root,
+                    SourceId::Hermes.as_str(),
+                    root_sid,
+                    raw_sid,
+                    s.is_subagent,
+                    s.agent.clone(),
+                    phase,
+                    tool_name,
+                    0.0,
+                    elapsed,
+                    true,
+                );
+            }
+        }
+
+        // Step C3: ZCode 权威子智能体运行态（workflow 运行节点 + 未完成 assistant 消息在途）
+        if zc_auth_available {
+            for s in self
+                .zc_live
+                .workflow_active
+                .iter()
+                .chain(self.zc_live.inflight_subs.iter())
+            {
+                if s.session_id.is_empty() || s.root_session_id.is_empty() {
+                    continue;
+                }
+                upsert_thread(
+                    &mut by_root,
+                    SourceId::Zcode.as_str(),
+                    format!("zc:{}", s.root_session_id),
+                    format!("zc:{}", s.session_id),
+                    true,
+                    s.agent.clone(),
+                    ThreadPhase::Thinking,
+                    None,
+                    0.0,
+                    0,
+                    true,
+                );
+            }
+        }
+
         // Step D: 非权威源按线程独立 L2 宽限期（25s）：
         // 已有权威状态表的 Antigravity 不再走猜测宽限期，彻底消除结束后的拖尾闪烁；
+        // Hermes 为会话/小时桶模型（单次调用会话在结束后会被误标 grace），完全交由租约快照判定；
+        // ZCode 子智能体在权威快照可用时完全由快照判定（完成即收口，不走 25s 拖尾）；
         // 其他源按 raw_sid 独立判断，同根会话下其余处于间隙的子智能体不再被跳过。
         let grace_floor = now - GRACE_MS;
         let scan_floor = now - MAX_INFLIGHT_MS;
@@ -2394,6 +2477,9 @@ impl AnalyticsEngine {
                 continue;
             }
             if part.part_id == PartId::Antigravity && ag_auth_available {
+                continue;
+            }
+            if part.part_id == PartId::Hermes {
                 continue;
             }
             let lo = part.rows.partition_point(|r| r.started_at < scan_floor);
@@ -2415,6 +2501,9 @@ impl AnalyticsEngine {
                     .cloned()
                     .unwrap_or_else(|| root_sid.clone());
                 let is_sub = raw_sid != *root_sid;
+                if part.part_id == PartId::ZcodeLive && is_sub && zc_auth_available {
+                    continue;
+                }
                 if let Some(root) = by_root.get(root_sid) {
                     let already_present = if is_sub {
                         root.subagents.contains_key(&raw_sid)
@@ -5661,5 +5750,166 @@ mod tests {
         assert_eq!(root.active_subagents, 3);
         assert_eq!(root.generating_subagents, 1);
         assert_eq!(root.subagents.iter().filter(|s| s.phase == "grace").count(), 2);
+    }
+
+    #[test]
+    fn hermes_live_snapshot_drives_running_and_skips_l2_grace() {
+        let mut engine = AnalyticsEngine::new();
+        let now = 9_000_000i64;
+        {
+            let part = &mut engine.partitions[PartId::Hermes as usize];
+            part.root_session_ids = vec!["hm:root-1".into()];
+            part.raw_session_ids = vec!["hm:root-1".into()];
+            part.rows.push(make_row(now - 10_000, 5_000, None, 500, 0, 0));
+        }
+        // 没有租约快照时，已完成的 Hermes 单次调用行绝不能落入 L2 宽限期
+        let live = engine.query_live_sessions(SourceFilter::Hermes, now);
+        assert!(live.sessions.is_empty(), "{:?}", live.sessions);
+
+        engine.set_hm_live(crate::hermes::HermesLiveSnapshot {
+            available: true,
+            active: vec![
+                crate::hermes::HermesLiveSession {
+                    session_id: "root-1".into(),
+                    root_session_id: "root-1".into(),
+                    is_subagent: false,
+                    agent: None,
+                    phase: "thinking".into(),
+                    tool_name: None,
+                    phase_started_at_ms: now - 8_000,
+                    lease_expires_at_ms: now + 60_000,
+                },
+                crate::hermes::HermesLiveSession {
+                    session_id: "sub-1".into(),
+                    root_session_id: "root-1".into(),
+                    is_subagent: true,
+                    agent: Some("researcher".into()),
+                    phase: "tool".into(),
+                    tool_name: Some("web_search".into()),
+                    phase_started_at_ms: now - 3_000,
+                    lease_expires_at_ms: now + 60_000,
+                },
+            ],
+        });
+        let live = engine.query_live_sessions(SourceFilter::Hermes, now);
+        assert_eq!(live.active_conversations, 1);
+        assert_eq!(live.main_active_count, 1);
+        assert_eq!(live.subagent_active_count, 1);
+        let s = &live.sessions[0];
+        assert_eq!(s.root_session_id, "hm:root-1");
+        assert!(s.main_running);
+        assert_eq!(s.main_phase, "thinking");
+        assert_eq!(s.active_subagents, 1);
+        assert_eq!(s.subagents[0].phase, "tool");
+        assert_eq!(s.subagents[0].tool_name.as_deref(), Some("web_search"));
+        assert!(!s.is_grace);
+
+        // 租约过期后立即收口
+        engine.set_hm_live(crate::hermes::HermesLiveSnapshot {
+            available: true,
+            active: vec![crate::hermes::HermesLiveSession {
+                session_id: "root-1".into(),
+                root_session_id: "root-1".into(),
+                is_subagent: false,
+                agent: None,
+                phase: "thinking".into(),
+                tool_name: None,
+                phase_started_at_ms: now - 8_000,
+                lease_expires_at_ms: now - 1,
+            }],
+        });
+        let live = engine.query_live_sessions(SourceFilter::Hermes, now);
+        assert!(live.sessions.is_empty());
+    }
+
+    #[test]
+    fn zcode_live_snapshot_counts_workflow_and_inflight_and_suppresses_grace() {
+        let mut engine = AnalyticsEngine::new();
+        let now = 9_000_000i64;
+        {
+            let part = &mut engine.partitions[PartId::ZcodeLive as usize];
+            part.models.push("deepseek-v4.1-flash".into());
+            part.tool_names.push("Bash".into());
+            part.root_session_ids = vec!["zc:root-1".into()];
+            part.raw_session_ids = vec![
+                "zc:root-1".into(),     // 0
+                "zc:sub-done".into(),   // 1
+                "zc:wf-tool".into(),    // 2
+                "zc:wf-think".into(),   // 3
+                "zc:sub-inflight".into(), // 4
+            ];
+            // 刚完成的子智能体：无快照时靠 25s L2 宽限显示
+            let mut done = make_row(now - 10_000, 5_000, None, 500, 0, 1);
+            done.root_session_idx = 0;
+            part.rows.push(done);
+        }
+
+        let live = engine.query_live_sessions(SourceFilter::Zcode, now);
+        assert_eq!(live.subagent_active_count, 1);
+        assert_eq!(live.sessions[0].subagents[0].phase, "grace");
+
+        engine
+            .partitions[PartId::ZcodeLive as usize]
+            .active_tools
+            .push(ActiveToolRow {
+                started_at: now - 2_000,
+                raw_session_idx: 2,
+                root_session_idx: 0,
+                tool_name_idx: 0,
+                is_subagent: true,
+            });
+        engine.set_zc_live(crate::zcode_live::ZcodeLiveSnapshot {
+            available: true,
+            workflow_active: vec![
+                crate::zcode_live::ZcodeLiveThread {
+                    session_id: "wf-think".into(),
+                    root_session_id: "root-1".into(),
+                    agent: Some("拆解员·EP01".into()),
+                },
+                crate::zcode_live::ZcodeLiveThread {
+                    session_id: "wf-tool".into(),
+                    root_session_id: "root-1".into(),
+                    agent: Some("拆解员·EP02".into()),
+                },
+            ],
+            inflight_subs: vec![crate::zcode_live::ZcodeLiveThread {
+                session_id: "sub-inflight".into(),
+                root_session_id: "root-1".into(),
+                agent: None,
+            }],
+        });
+
+        let live = engine.query_live_sessions(SourceFilter::Zcode, now);
+        assert_eq!(live.active_conversations, 1);
+        assert_eq!(live.main_active_count, 0);
+        assert_eq!(live.subagent_active_count, 3);
+        let root = &live.sessions[0];
+        assert_eq!(root.root_session_id, "zc:root-1");
+        assert!(!root.main_running);
+        assert_eq!(root.main_phase, "waiting_subagents");
+        assert_eq!(root.active_subagents, 3);
+        assert!(!root.is_grace);
+        assert!(root.subagents.iter().all(|s| s.session_id != "zc:sub-done"));
+        assert_eq!(root.subagents.iter().filter(|s| s.phase == "tool").count(), 1);
+        assert_eq!(
+            root.subagents.iter().filter(|s| s.phase == "thinking").count(),
+            2
+        );
+        assert!(root
+            .subagents
+            .iter()
+            .any(|s| s.session_id == "zc:wf-think" && s.agent.as_deref() == Some("拆解员·EP01")));
+
+        // 节点完成/消息完成后快照清空：已完成的子智能体立即收口，不再挂 25s 宽限
+        engine.partitions[PartId::ZcodeLive as usize]
+            .active_tools
+            .clear();
+        engine.set_zc_live(crate::zcode_live::ZcodeLiveSnapshot {
+            available: true,
+            workflow_active: vec![],
+            inflight_subs: vec![],
+        });
+        let live = engine.query_live_sessions(SourceFilter::Zcode, now);
+        assert!(live.sessions.is_empty(), "{:?}", live.sessions);
     }
 }
