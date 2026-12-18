@@ -29,14 +29,14 @@ import {
   isCnyCurrency,
   moneyRate,
 } from "../format";
-import { sourceColorVar, sourceLabel } from "@/lib/sourceRegistry";
+import { SOURCE_ORDER, sourceColorVar, sourceLabel, sourceMeta } from "@/lib/sourceRegistry";
 import type { DrillTimeRange } from "@/lib/trendGranularity";
 import { CalendarClock, ChevronDown, ChevronRight, GitBranch, ScrollText, X } from "lucide-react";
 import { Panel } from "./ui/panel";
 import { Hint, HintText } from "./ui/hint";
 import { Segmented } from "./ui/segmented";
 import { SearchInput } from "./ui/search-input";
-import { SourceDot } from "./SourceBadge";
+import { SourceDot, SourceDotStack } from "./SourceBadge";
 import { StatusDot, type StatusKind } from "./ui/status-dot";
 import { HitRatePill, StackBar, TtftPill, Waterfall } from "./ui/data-viz";
 import {
@@ -86,6 +86,8 @@ export interface RequestLogDrillFilter {
   timeRange?: DrillTimeRange;
   /** 局部来源覆写（不动侧栏全局数据源；仅在图表卡片点单个 Agent 时传入） */
   sourceOverride?: SourceId;
+  /** 仅展示多 Agent 跨源协作会话 */
+  collabOnly?: boolean;
   /** 兼容旧调用的兜底展示名 */
   label?: string;
   /** 由 App.drillToLog 分配的递增序号：仅新跳转时复位搜索词与运行中状态，移除单个芯片时不误清 */
@@ -105,7 +107,8 @@ function normalizeDrillFilter(next: RequestLogDrillFilter): RequestLogDrillFilte
       hasProviders ||
       next.project ||
       next.sessionId ||
-      hasStatus,
+      hasStatus ||
+      next.collabOnly,
   );
   if (!hasAny) return null;
   return {
@@ -155,6 +158,7 @@ function TimeCell({ startedAt, compact }: { startedAt: number; compact: boolean 
 
 interface ModelUsage {
   modelId: string;
+  source: string;
   tokens: number;
 }
 
@@ -172,8 +176,11 @@ function shortModelId(id: string) {
 
 function shortAgentName(agent: string | null | undefined): string | null {
   if (!agent) return null;
-  const clean = agent.replace(/^zcode-/, "").trim();
-  if (!clean || clean === "main") return null;
+  const clean = agent
+    .replace(/^zcode-/, "")
+    .replace(/^dsh-worker:/, "")
+    .trim();
+  if (!clean || clean === "main" || clean === "dsh") return null;
   return clean;
 }
 
@@ -182,9 +189,10 @@ function modelBreakdown(requests: RequestRow[]): ModelBreakdown {
   const sub = new Map<string, ModelUsage>();
   for (const r of requests) {
     const bucket = isSubagentRow(r) ? sub : main;
-    const usage = bucket.get(r.modelId) ?? { modelId: r.modelId, tokens: 0 };
+    const key = `${r.source}:${r.modelId}`;
+    const usage = bucket.get(key) ?? { modelId: r.modelId, source: r.source, tokens: 0 };
     usage.tokens += r.inputTokens + r.outputTokens;
-    bucket.set(r.modelId, usage);
+    bucket.set(key, usage);
   }
   const byTokens = (a: ModelUsage, b: ModelUsage) => b.tokens - a.tokens;
   const mainModels = [...main.values()].sort(byTokens);
@@ -203,10 +211,12 @@ function ModelUsageSection({
   label,
   models,
   tone,
+  showSourceDots,
 }: {
   label: string;
   models: ModelUsage[];
   tone: string;
+  showSourceDots: boolean;
 }) {
   if (models.length === 0) return null;
   const total = models.reduce((sum, m) => sum + m.tokens, 0);
@@ -219,9 +229,12 @@ function ModelUsageSection({
       </div>
       <div className="mt-1 space-y-1">
         {models.map((m) => (
-          <div key={m.modelId} className="flex items-baseline justify-between gap-3">
-            <span className="min-w-0 break-all font-mono text-[10.5px] leading-snug text-foreground/90">
-              {m.modelId}
+          <div key={`${m.source}:${m.modelId}`} className="flex items-center justify-between gap-2.5">
+            <span className="flex min-w-0 items-center gap-1.5">
+              {showSourceDots && <SourceDot source={m.source} active showTitle={false} />}
+              <span className="min-w-0 break-all font-mono text-[10.5px] leading-snug text-foreground/90">
+                {m.modelId}
+              </span>
             </span>
             <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">
               {fmtTokens(m.tokens)}
@@ -234,12 +247,19 @@ function ModelUsageSection({
 }
 
 function ModelUsageCard({ main, sub }: { main: ModelUsage[]; sub: ModelUsage[] }) {
+  const uniqueSources = new Set([...main, ...sub].map((m) => m.source));
+  const showSourceDots = uniqueSources.size > 1;
   return (
     <div>
       <div className="text-[10px] font-medium tracking-[0.04em] text-muted-foreground">模型用量</div>
       <div className="mt-2 max-h-[300px] space-y-2.5 overflow-y-auto pr-1">
-        <ModelUsageSection label="主智能体" models={main} tone="bg-clay" />
-        <ModelUsageSection label="子智能体" models={sub} tone="bg-muted-foreground/50" />
+        <ModelUsageSection label="主智能体" models={main} tone="bg-clay" showSourceDots={showSourceDots} />
+        <ModelUsageSection
+          label="子智能体"
+          models={sub}
+          tone="bg-muted-foreground/50"
+          showSourceDots={showSourceDots}
+        />
       </div>
       {main.length === 0 && sub.length === 0 && (
         <div className="mt-2 text-[11px] text-muted-foreground">没有可展示的模型</div>
@@ -249,6 +269,81 @@ function ModelUsageCard({ main, sub }: { main: ModelUsage[]; sub: ModelUsage[] }
           Token = 输入 + 输出
         </div>
       )}
+    </div>
+  );
+}
+
+interface SourceTokenShare {
+  source: string;
+  tokens: number;
+  calls: number;
+}
+
+function groupSourceBreakdown(g: RequestGroup): SourceTokenShare[] {
+  const map = new Map<string, SourceTokenShare>();
+  for (const r of g.requests) {
+    const cur = map.get(r.source) ?? { source: r.source, tokens: 0, calls: 0 };
+    cur.tokens += r.inputTokens + r.outputTokens;
+    cur.calls += Math.max(1, r.callCount ?? 1);
+    map.set(r.source, cur);
+  }
+  const order = (id: string) => {
+    if (id === g.source) return -1;
+    const idx = SOURCE_ORDER.indexOf(id as SourceId);
+    return idx >= 0 ? idx : 99;
+  };
+  return [...map.values()].sort((a, b) => order(a.source) - order(b.source));
+}
+
+function MultiAgentTokensCard({
+  breakdown,
+  totalTokens,
+  cacheRead,
+  input,
+  output,
+  cacheCreate,
+}: {
+  breakdown: SourceTokenShare[];
+  totalTokens: number;
+  cacheRead: number;
+  input: number;
+  output: number;
+  cacheCreate: number;
+}) {
+  const promptTotal = input + cacheCreate;
+  const hitPct = promptTotal > 0 ? `${((cacheRead / promptTotal) * 100).toFixed(1)}%` : "—";
+  return (
+    <div>
+      <div className="text-[10px] font-medium tracking-[0.04em] text-muted-foreground">
+        多 Agent Token 拆解
+      </div>
+      <div className="mt-2 space-y-1.5 text-[11px]">
+        {breakdown.map((b) => {
+          const share = totalTokens > 0 ? `${Math.round((b.tokens / totalTokens) * 100)}%` : "0%";
+          return (
+            <div key={b.source} className="flex items-center justify-between gap-3">
+              <span className="flex min-w-0 items-center gap-1.5 text-foreground/90">
+                <SourceDot source={b.source} active showTitle={false} />
+                <span className="truncate font-medium">{sourceLabel(b.source)}</span>
+                <span className="shrink-0 text-[10px] text-muted-foreground tabular-nums">
+                  {fmtNumber(b.calls)} 步
+                </span>
+              </span>
+              <span className="shrink-0 font-mono tabular-nums">
+                {fmtTokens(b.tokens)}
+                <span className="ml-1.5 text-[10px] text-muted-foreground">{share}</span>
+              </span>
+            </div>
+          );
+        })}
+      </div>
+      <div className="mt-2 space-y-1 border-t border-border/50 pt-1.5 text-[10.5px]">
+        <CardRow label="缓存读 / 命中率" value={`${fmtTokens(cacheRead)} · ${hitPct}`} />
+        <CardRow label="未命中输入 / 输出" value={`${fmtTokens(Math.max(input - cacheRead, 0))} / ${fmtTokens(output)}`} />
+      </div>
+      <div className="mt-1.5 border-t border-border/50 pt-1 text-[9.5px] text-muted-foreground/70">
+        色条按各 Agent 占比分段 · 账本仍按各自执行源分账
+      </div>
     </div>
   );
 }
@@ -370,29 +465,39 @@ function SubagentsHintCard({ info }: { info: LiveSessionStatus }) {
       )}
       {list.length > 0 && (
         <div className="mt-2 max-h-[220px] space-y-1 overflow-y-auto border-t border-border/50 pt-1.5 pr-0.5 text-[11px]">
-          {list.map((sub) => (
-            <div key={sub.sessionId} className="flex items-center justify-between gap-2.5">
-              <span className="flex min-w-0 items-center gap-1.5">
-                <span
-                  className={cn(
-                    "size-1.5 shrink-0 rounded-full",
-                    sub.phase === "generating"
-                      ? "bg-clay"
-                      : sub.phase === "tool"
-                        ? "bg-foreground/70"
-                        : "bg-muted-foreground/55",
-                  )}
-                  aria-hidden
-                />
-                <span className="min-w-0 truncate font-mono text-[10.5px] text-foreground/90">
-                  {subagentDisplayName(sub)}
+          {list.map((sub) => {
+            const subSrc = sub.source ?? info.source;
+            const isCross = subSrc !== info.source;
+            const subColor = sourceColorVar(subSrc);
+            return (
+              <div key={sub.sessionId} className="flex items-center justify-between gap-2.5">
+                <span className="flex min-w-0 items-center gap-1.5">
+                  <span
+                    className={cn(
+                      "size-1.5 shrink-0 rounded-full",
+                      sub.phase === "generating" && "dot-live",
+                    )}
+                    style={{
+                      background:
+                        isCross || sub.phase === "generating"
+                          ? subColor
+                          : sub.phase === "tool"
+                            ? "var(--cds-text-secondary)"
+                            : "var(--cds-text-muted)",
+                    }}
+                    aria-hidden
+                  />
+                  <span className="min-w-0 truncate font-mono text-[10.5px] text-foreground/90">
+                    {isCross ? `${sourceLabel(subSrc)} · ` : ""}
+                    {subagentDisplayName(sub)}
+                  </span>
                 </span>
-              </span>
-              <span className="shrink-0 font-mono text-[10px] text-muted-foreground tabular-nums">
-                {subagentPhaseText(sub)}
-              </span>
-            </div>
-          ))}
+                <span className="shrink-0 font-mono text-[10px] text-muted-foreground tabular-nums">
+                  {subagentPhaseText(sub)}
+                </span>
+              </div>
+            );
+          })}
         </div>
       )}
     </div>
@@ -717,6 +822,155 @@ interface FlyingDelta {
   dx: number;
 }
 
+interface SubtaskTimelineItem {
+  kind: "subtask";
+  key: string;
+  sessionId: string;
+  source: string;
+  isCrossSource: boolean;
+  roleName: string | null;
+  title: string;
+  rows: RequestRow[];
+  stats: ReturnType<typeof groupStats>;
+  sortTime: number;
+  liveSub: LiveSubagentStatus | null;
+}
+
+interface MainTimelineItem {
+  kind: "main";
+  row: RequestRow;
+  index: number;
+  sortTime: number;
+}
+
+type GroupTimelineItem = MainTimelineItem | SubtaskTimelineItem;
+
+function isGroupChildRow(g: RequestGroup, r: RequestRow): boolean {
+  if (isSubagentRow(r)) return true;
+  if (r.source !== g.source) return true;
+  if (r.sessionId && r.sessionId !== g.sessionId) return true;
+  return false;
+}
+
+/** 清理 `[worker:preset·项目名]` 标签中与角色名重复的前缀，保留清晰任务说明 */
+function cleanSubtaskTitle(rawTitle: string | null | undefined, roleName: string | null): string | null {
+  const t = rawTitle?.trim();
+  if (!t) return null;
+  const m = t.match(/^\[worker:([^·\]]+)(?:·([^\]]+))?\]$/);
+  if (m) {
+    const head = m[1]?.trim() ?? "";
+    const tail = m[2]?.trim() ?? "";
+    if (tail && (!roleName || head === roleName)) return tail;
+    return tail ? `${head} · ${tail}` : head;
+  }
+  return t;
+}
+
+/**
+ * 将主对话内的请求与运行态组装为「主步 + 二级可折叠子任务」时间轴：
+ * - 所有同源子智能体与跨源外挂按子 `sessionId` 归并成 1 条子任务汇总行，按首次出现时间嵌在主线原位；
+ * - 尚未落库的纯运行中子智能体也生成实时子任务行，避免运行态丢失。
+ */
+function buildGroupTimeline(
+  g: RequestGroup,
+  liveInfo: LiveSessionStatus | null,
+  nowMs: number,
+): GroupTimelineItem[] {
+  const liveSubBySid = new Map<string, LiveSubagentStatus>();
+  for (const sub of liveInfo?.subagents ?? []) {
+    liveSubBySid.set(sub.sessionId, sub);
+  }
+
+  const items: GroupTimelineItem[] = [];
+  const subOrder: string[] = [];
+  const subBuckets = new Map<string, RequestRow[]>();
+
+  g.requests.forEach((r, idx) => {
+    if (!isGroupChildRow(g, r)) {
+      items.push({ kind: "main", row: r, index: idx, sortTime: r.startedAt });
+      return;
+    }
+    const sid = r.sessionId || r.id;
+    let list = subBuckets.get(sid);
+    if (!list) {
+      list = [];
+      subBuckets.set(sid, list);
+      subOrder.push(sid);
+    }
+    list.push(r);
+  });
+
+  const matchedLiveSids = new Set<string>();
+  for (const sid of subOrder) {
+    const rows = subBuckets.get(sid) ?? [];
+    if (rows.length === 0) continue;
+    const first = rows[0];
+    const subSource = first.source;
+    const isCrossSource = subSource !== g.source;
+    const liveSub = liveSubBySid.get(sid) ?? null;
+    if (liveSub) matchedLiveSids.add(sid);
+
+    const roleName =
+      shortAgentName(first.delegationRole) ??
+      shortAgentName(first.agent) ??
+      (liveSub ? shortAgentName(liveSub.agent) : null);
+    const cleanedTitle =
+      cleanSubtaskTitle(first.delegationLabel, roleName) ??
+      cleanSubtaskTitle(first.title, roleName) ??
+      null;
+    const firstAction = buildChildAction(first, true, first.status === "running").primary;
+    const title =
+      cleanedTitle ??
+      (roleName ? firstAction : isCrossSource ? `${sourceLabel(subSource)} 协作任务` : firstAction);
+
+    items.push({
+      kind: "subtask",
+      key: `${g.sessionId}::${sid}`,
+      sessionId: sid,
+      source: subSource,
+      isCrossSource,
+      roleName,
+      title,
+      rows,
+      stats: groupStats(rows),
+      sortTime: first.startedAt,
+      liveSub,
+    });
+  }
+
+  // 尚未有落库行的纯运行中子智能体（非 grace）
+  for (const sub of liveInfo?.subagents ?? []) {
+    if (sub.phase === "grace" || matchedLiveSids.has(sub.sessionId)) continue;
+    const subSource = sub.source ?? g.source;
+    const isCrossSource = subSource !== g.source;
+    const roleName = shortAgentName(sub.agent) ?? subagentDisplayName(sub);
+    const liveAction =
+      sub.phase === "tool"
+        ? sub.toolName
+          ? `正在执行 ${sub.toolName}…`
+          : "正在执行工具…"
+        : sub.phase === "generating"
+          ? "子智能体流式生成中…"
+          : "等待模型首字输出…";
+    items.push({
+      kind: "subtask",
+      key: `${g.sessionId}::${sub.sessionId}`,
+      sessionId: sub.sessionId,
+      source: subSource,
+      isCrossSource,
+      roleName,
+      title: liveAction,
+      rows: [],
+      stats: groupStats([]),
+      sortTime: Math.max(0, nowMs - sub.elapsedMs),
+      liveSub: sub,
+    });
+  }
+
+  items.sort((a, b) => a.sortTime - b.sortTime);
+  return items;
+}
+
 export function RequestLog({
   range,
   source,
@@ -727,6 +981,7 @@ export function RequestLog({
   drillFilter = null,
   onUpdateDrillFilter,
   onClearDrillFilter,
+  onSwitchToAllCollab,
 }: {
   range: Range;
   source: SourceFilter;
@@ -737,8 +992,11 @@ export function RequestLog({
   drillFilter?: RequestLogDrillFilter | null;
   onUpdateDrillFilter?: (next: RequestLogDrillFilter | null) => void;
   onClearDrillFilter?: () => void;
+  /** 从单源视图点击「由 <Source> 派发」或「↗ N <Source>」切回「全部」并直达展开协作根对话 */
+  onSwitchToAllCollab?: (sessionId: string) => void;
 }) {
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
+  const [expandedSubtasks, setExpandedSubtasks] = useState<Set<string>>(new Set());
   const [searchInput, setSearchInput] = useState("");
   const [statusTab, setStatusTab] = useState<"all" | "running">("all");
   const debouncedSearch = useDebouncedValue(searchInput.trim(), 220);
@@ -841,6 +1099,7 @@ export function RequestLog({
     }
     if (drillFilter?.project) f.project = drillFilter.project;
     if (drillFilter?.sessionId) f.sessionId = drillFilter.sessionId;
+    if (drillFilter?.collabOnly) f.collabOnly = true;
     return f;
   }, [
     statusTab,
@@ -851,6 +1110,7 @@ export function RequestLog({
     drillFilter?.providers,
     drillFilter?.project,
     drillFilter?.sessionId,
+    drillFilter?.collabOnly,
   ]);
 
   const filterKey = JSON.stringify(filters);
@@ -859,6 +1119,7 @@ export function RequestLog({
   // 切换范围/数据源/筛选时重置展开状态与增量基线（防止切筛选触发假增量飞入）
   useEffect(() => {
     setExpanded(drillFilter?.sessionId ? new Set([drillFilter.sessionId]) : new Set());
+    setExpandedSubtasks(new Set());
     prevTotalsRef.current = new Map();
     baselineReadyRef.current = false;
     setFlyingDeltas({});
@@ -958,13 +1219,31 @@ export function RequestLog({
         newlyIncreased.push({ key: gKey, delta: gTok - prevG, color: sourceColorVar(g.source) });
       }
       if (expanded.has(g.sessionId)) {
+        const subSums = new Map<string, { tokens: number; source: string }>();
         for (const r of g.requests) {
           const rKey = `r:${r.id}`;
           const rTok = r.inputTokens + r.outputTokens;
           nextTotals.set(rKey, rTok);
           const prevR = prevTotalsRef.current.get(rKey);
           if (baselineReadyRef.current && prevR != null && rTok > prevR) {
-            newlyIncreased.push({ key: rKey, delta: rTok - prevR, color: sourceColorVar(g.source) });
+            newlyIncreased.push({ key: rKey, delta: rTok - prevR, color: sourceColorVar(r.source) });
+          }
+          if (isGroupChildRow(g, r)) {
+            const subKey = `sub:${g.sessionId}::${r.sessionId || r.id}`;
+            const cur = subSums.get(subKey) ?? { tokens: 0, source: r.source };
+            cur.tokens += rTok;
+            subSums.set(subKey, cur);
+          }
+        }
+        for (const [subKey, info] of subSums.entries()) {
+          nextTotals.set(subKey, info.tokens);
+          const prevSub = prevTotalsRef.current.get(subKey);
+          if (baselineReadyRef.current && prevSub != null && info.tokens > prevSub) {
+            newlyIncreased.push({
+              key: subKey,
+              delta: info.tokens - prevSub,
+              color: sourceColorVar(info.source),
+            });
           }
         }
       }
@@ -1071,6 +1350,14 @@ export function RequestLog({
       const next = new Set(prev);
       if (next.has(sessionId)) next.delete(sessionId);
       else next.add(sessionId);
+      return next;
+    });
+
+  const toggleSubtask = (subtaskKey: string) =>
+    setExpandedSubtasks((prev) => {
+      const next = new Set(prev);
+      if (next.has(subtaskKey)) next.delete(subtaskKey);
+      else next.add(subtaskKey);
       return next;
     });
 
@@ -1181,6 +1468,14 @@ export function RequestLog({
         key: "status",
         text: `状态：${statusLabel(drillFilter.status)}`,
         onRemove: () => updateDrill({ status: undefined }),
+      });
+    }
+    if (drillFilter.collabOnly) {
+      chips.push({
+        key: "collab",
+        text: "多 Agent 协作",
+        title: "仅显示参与跨源多 Agent 协作的会话",
+        onRemove: () => updateDrill({ collabOnly: undefined }),
       });
     }
     return chips;
@@ -1360,26 +1655,374 @@ export function RequestLog({
               const gTokens = s.input + s.output;
               const gDeltas = flyingDeltas[gKey];
 
+              // 多 Agent 协作识别：无论处于「全部 / 仅 DSH / 仅 Antigravity」，参与协作的会话始终统一渲染叠放多源圆点
+              const sourceBreakdown = groupSourceBreakdown(g);
+              const hasVisibleMultiSource = sourceBreakdown.length > 1;
+              const dotSources =
+                g.collabSources && g.collabSources.length > 1
+                  ? g.collabSources
+                  : hasVisibleMultiSource
+                    ? sourceBreakdown.map((b) => b.source)
+                    : [g.source];
+              const isMultiAgentRow = dotSources.length > 1;
+              const activeSources: string[] = isLive
+                ? liveInfo?.participantSources && liveInfo.participantSources.length > 0
+                  ? liveInfo.participantSources
+                  : hasRunningRow
+                    ? [...new Set(g.requests.filter((r) => r.status === "running").map((r) => r.source))]
+                    : [g.source]
+                : [];
+              const liveBorderStyle: CSSProperties | undefined = isLive
+                ? isMultiAgentRow
+                  ? {
+                      boxShadow: `inset 2px 0 0 ${sourceColorVar(dotSources[0])}, inset 4px 0 0 ${sourceColorVar(dotSources[1])}`,
+                    }
+                  : { boxShadow: `inset 2px 0 0 ${srcColor}` }
+                : undefined;
+
+              const renderStepRow = (r: RequestRow, idx: number, nestedInSubtask: boolean) => {
+                const child = isGroupChildRow(g, r);
+                const rowRunning = r.status === "running";
+                const rowSrcColor = sourceColorVar(r.source);
+                const tokenTotal = r.inputTokens + r.outputTokens;
+                const agentName = shortAgentName(r.delegationRole ?? r.agent);
+                const childLiveTps = rowRunning
+                  ? child && r.sessionId
+                    ? (liveInfo?.subagentTps[r.sessionId] ?? 0)
+                    : liveInfo && !liveInfo.isGrace
+                      ? Math.max(
+                          0,
+                          liveInfo.liveTps -
+                            Object.values(liveInfo.subagentTps).reduce((a, b) => a + b, 0),
+                        )
+                      : 0
+                  : 0;
+                const action = buildChildAction(r, child, rowRunning);
+                const modelMeta = buildChildModelMeta(r, rowRunning, nowMs);
+                const rKey = `r:${r.id}`;
+                const rDeltas = flyingDeltas[rKey];
+                const elapsedRunningMs = rowRunning ? Math.max(0, nowMs - r.startedAt) : null;
+
+                return (
+                  <tr
+                    key={r.id}
+                    className={cn(TR_CHILD, (child || nestedInSubtask) && "bg-accent/15")}
+                  >
+                    <td className={cn(TD_BASE, "max-w-0")}>
+                      <div
+                        className={cn(
+                          "flex min-w-0 items-center gap-1.5",
+                          nestedInSubtask ? "pl-8" : child ? "pl-5" : "pl-3",
+                        )}
+                      >
+                        {(child || nestedInSubtask) && (
+                          <span
+                            className="h-3.5 w-[1.5px] shrink-0 rounded-full"
+                            style={{ background: rowSrcColor, opacity: 0.6 }}
+                            aria-hidden
+                          />
+                        )}
+                        {rowRunning ? (
+                          <span
+                            className="dot-live size-1.5 shrink-0 rounded-full"
+                            style={
+                              {
+                                background: rowSrcColor,
+                                "--dot-dur": `${liveDotDurationSec(childLiveTps)}s`,
+                              } as CSSProperties
+                            }
+                            title="进行中"
+                          />
+                        ) : (
+                          <StatusDot kind={statusKind(r.status)} title={statusLabel(r.status)} />
+                        )}
+                        <span
+                          className={cn(
+                            "shrink-0 font-mono text-[10px] tabular-nums",
+                            r.status === "error"
+                              ? "text-danger"
+                              : rowRunning
+                                ? "text-foreground/85"
+                                : "text-muted-foreground/80",
+                          )}
+                          title={`该会话第 ${r.seq && r.seq > 0 ? r.seq : idx + 1} 步`}
+                        >
+                          #{String(r.seq && r.seq > 0 ? r.seq : idx + 1).padStart(2, "0")}
+                        </span>
+                        {(r.callCount ?? 1) > 1 && (
+                          <span
+                            className="shrink-0 rounded-full bg-src-hermes-soft px-1.5 py-px font-mono text-[9.5px] text-src-hermes-text tabular-nums"
+                            title={`该小时桶包含 ${fmtNumber(r.callCount ?? 1)} 次会话汇总调用`}
+                          >
+                            ×{fmtNumber(r.callCount ?? 1)}
+                          </span>
+                        )}
+                        {!nestedInSubtask && child && r.source !== g.source && (
+                          <SourceDot source={r.source} active showTitle={false} className="shrink-0" />
+                        )}
+                        {!nestedInSubtask && child && agentName && (
+                          <>
+                            <span
+                              className="shrink-0 max-w-[140px] truncate font-mono text-[10.5px] text-foreground/80"
+                              title={r.agent ?? undefined}
+                            >
+                              {agentName}
+                            </span>
+                            <span className="shrink-0 text-muted-foreground/45">·</span>
+                          </>
+                        )}
+                        {action.warnPart && (
+                          <>
+                            <span className="shrink-0 text-[11px] text-warn">
+                              {action.warnPart}
+                            </span>
+                            <span className="shrink-0 text-muted-foreground/45">·</span>
+                          </>
+                        )}
+                        {rowRunning ? (
+                          <ShimmerTitle
+                            active
+                            liveTps={childLiveTps}
+                            className="text-[11.5px] font-medium"
+                            title={action.primary}
+                          >
+                            {action.primary}
+                          </ShimmerTitle>
+                        ) : action.toolHint && action.toolHint.length > 0 ? (
+                          <Hint
+                            className="w-[240px]"
+                            openDelay={220}
+                            content={
+                              <div>
+                                <div className="text-[10px] font-medium text-muted-foreground">
+                                  本步工具调用
+                                </div>
+                                <div className="mt-1.5 space-y-1 text-[11px]">
+                                  {action.toolHint.map((t) => (
+                                    <div
+                                      key={t.name}
+                                      className="flex items-baseline justify-between gap-3"
+                                    >
+                                      <span
+                                        className={cn(
+                                          "min-w-0 truncate font-mono",
+                                          t.errors > 0
+                                            ? "text-danger"
+                                            : t.cancelled > 0
+                                              ? "text-warn"
+                                              : "text-foreground/90",
+                                        )}
+                                      >
+                                        {t.name}
+                                        {t.count > 1 ? ` ×${t.count}` : ""}
+                                      </span>
+                                      <span className="shrink-0 font-mono text-[10px] text-muted-foreground tabular-nums">
+                                        {t.maxMs != null ? fmtDuration(t.maxMs) : "—"}
+                                      </span>
+                                    </div>
+                                  ))}
+                                </div>
+                              </div>
+                            }
+                          >
+                            <span
+                              className={cn(
+                                "min-w-0 flex-1 truncate text-[11px] text-foreground/75",
+                                action.isMono && "font-mono",
+                              )}
+                            >
+                              {action.primary}
+                            </span>
+                          </Hint>
+                        ) : (
+                          <span
+                            className={cn(
+                              "min-w-0 flex-1 truncate text-[11.5px]",
+                              r.status === "error"
+                                ? "text-danger"
+                                : r.status === "cancelled"
+                                  ? "text-warn"
+                                  : "text-muted-foreground",
+                            )}
+                            title={r.errorMessage ?? action.primary}
+                          >
+                            {action.primary}
+                          </span>
+                        )}
+                      </div>
+                    </td>
+                    <td className={TD_BASE}>
+                      <TimeCell startedAt={r.startedAt} compact={layout.compactTime} />
+                    </td>
+                    <td className={cn(TD_BASE, "max-w-0")}>
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <span
+                          className="inline-block max-w-full truncate rounded bg-accent/70 px-1.5 py-0.5 font-mono text-[10px] text-foreground/90"
+                          title={r.modelId}
+                        >
+                          {shortModelId(r.modelId)}
+                        </span>
+                        {modelMeta && (
+                          <span
+                            title={modelMeta.title}
+                            className={cn(
+                              "shrink-0 font-mono text-[10px] tabular-nums",
+                              modelMeta.tone === "danger"
+                                ? "text-danger"
+                                : modelMeta.tone === "warn"
+                                  ? "text-warn"
+                                  : modelMeta.tone === "live"
+                                    ? "text-clay"
+                                    : "text-muted-foreground",
+                            )}
+                          >
+                            {modelMeta.text}
+                          </span>
+                        )}
+                      </div>
+                    </td>
+                    <td className={cn(TD_BASE, "text-center")}>
+                      <Hint
+                        content={
+                          <SpeedDurationCard
+                            data={{
+                              kind: "request",
+                              durationMs: r.durationMs,
+                              ttftMs: r.timeToFirstTokenMs,
+                              maxMs: s.maxDuration,
+                              status: r.status,
+                              speed: r.tokensPerSec,
+                              decode: r.decodeTokensPerSec,
+                              liveTps: rowRunning ? childLiveTps : null,
+                              elapsedMs: elapsedRunningMs,
+                            }}
+                          />
+                        }
+                        className="w-[224px]"
+                        align="end"
+                        openDelay={180}
+                      >
+                        <span className="flex w-full justify-center">
+                          <TtftPill ms={r.timeToFirstTokenMs} />
+                        </span>
+                      </Hint>
+                    </td>
+                    <td className={cn(TD_BASE, "text-center")}>
+                      {rowRunning && r.inputTokens === 0 ? (
+                        <EmptyDash className="text-[11px]" />
+                      ) : (
+                        <HitRatePill
+                          read={r.cacheReadTokens}
+                          input={r.inputTokens}
+                          write={r.cacheCreateTokens}
+                        />
+                      )}
+                    </td>
+                    <td ref={setTokenCellRef(rKey)} className={TD_NUM}>
+                      {rowRunning && tokenTotal === 0 ? (
+                        <EmptyDash />
+                      ) : (
+                        <OdometerTokens
+                          key={`${rKey}:${scopeKey}`}
+                          value={tokenTotal}
+                          accentColor={rowSrcColor}
+                          rollDelayMs={380}
+                        />
+                      )}
+                    </td>
+                    <td
+                      ref={setSpeedCellRef(rKey)}
+                      className={cn(TD_NUM, "relative overflow-visible")}
+                    >
+                      <Hint
+                        content={
+                          <SpeedDurationCard
+                            data={{
+                              kind: "request",
+                              durationMs: r.durationMs,
+                              ttftMs: r.timeToFirstTokenMs,
+                              maxMs: s.maxDuration,
+                              status: r.status,
+                              speed: r.tokensPerSec,
+                              decode: r.decodeTokensPerSec,
+                              liveTps: rowRunning ? childLiveTps : null,
+                              elapsedMs: elapsedRunningMs,
+                            }}
+                          />
+                        }
+                        className="w-[224px]"
+                        align="end"
+                        openDelay={160}
+                      >
+                        {rowRunning ? (
+                          <div className="flex flex-col items-end leading-tight">
+                            <span className="text-[11px] text-foreground/80">
+                              {elapsedRunningMs != null
+                                ? fmtElapsedCompact(elapsedRunningMs)
+                                : "进行中"}
+                            </span>
+                            <span className="text-[9.5px] text-muted-foreground">在途</span>
+                          </div>
+                        ) : (
+                          <div className="flex flex-col items-end leading-tight">
+                            <span>{fmtSpeed(r.tokensPerSec)}</span>
+                            <span className="text-[10px] text-muted-foreground">
+                              解 {fmtSpeed(r.decodeTokensPerSec)}
+                            </span>
+                          </div>
+                        )}
+                      </Hint>
+                      {rDeltas?.map((fd) => (
+                        <span
+                          key={fd.id}
+                          className="delta-fly rounded-full border border-border bg-popover px-1.5 py-px font-mono text-[10px] font-semibold shadow-md"
+                          style={
+                            {
+                              right: "8px",
+                              top: "50%",
+                              marginTop: "-9px",
+                              color: fd.color,
+                              "--fly-dx": `${fd.dx}px`,
+                            } as CSSProperties
+                          }
+                        >
+                          {fmtDeltaTokens(fd.delta)}
+                        </span>
+                      ))}
+                    </td>
+                    <td className={TD_NUM}>
+                      {rowRunning ? (
+                        <EmptyDash />
+                      ) : (
+                        <SplitCost singleCost={r.cost} singleCurrency={r.currency} />
+                      )}
+                    </td>
+                  </tr>
+                );
+              };
+
+              const timeline = open ? buildGroupTimeline(g, liveInfo, nowMs) : [];
+              const runningSids = new Set(
+                g.requests.filter((r) => r.status === "running").map((r) => r.sessionId),
+              );
+
               return (
                 <Fragment key={g.sessionId}>
                   <tr
                     className={cn(TR_ROW, "cursor-pointer", open && "bg-accent/30")}
                     onClick={() => toggleGroup(g.sessionId)}
                   >
-                    <td
-                      className={cn(TD_BASE, "max-w-0")}
-                      style={isLive ? { boxShadow: `inset 2px 0 0 ${srcColor}` } : undefined}
-                    >
+                    <td className={cn(TD_BASE, "max-w-0")} style={liveBorderStyle}>
                       <div className="flex min-w-0 items-center gap-1.5">
                         <span className="inline-flex w-3 shrink-0 items-center text-muted-foreground">
                           {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
                         </span>
-                        {(showSourceDot || isLive) && (
-                          <SourceDot
-                            source={g.source}
-                            active
-                            breathing={isLive}
+                        {(isMultiAgentRow || showSourceDot || isLive) && (
+                          <SourceDotStack
+                            sources={dotSources}
+                            activeSources={activeSources}
                             breatheDurSec={liveDotDurationSec(liveTps)}
+                            max={3}
                             className="shrink-0"
                           />
                         )}
@@ -1390,6 +2033,10 @@ export function RequestLog({
                           title={
                             g.title
                               ? `${g.title}${g.project ? `\n项目：${g.project}` : ""}${
+                                  isMultiAgentRow
+                                    ? `\n多 Agent 协作：${dotSources.map((id) => sourceLabel(id)).join(" + ")}`
+                                    : ""
+                                }${
                                   isLive
                                     ? liveTps > 5
                                       ? `\n实时吞吐：~${Math.round(liveTps)} tok/s`
@@ -1401,6 +2048,65 @@ export function RequestLog({
                         >
                           {g.title ?? "(无标题会话)"}
                         </ShimmerTitle>
+                        {/* 单源子视图（如「仅 DSH」）：完整显示「由 Antigravity 派发」，点击跳转「全部」查看完整协作 */}
+                        {g.delegatedFrom && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onSwitchToAllCollab?.(g.delegatedFrom!.sessionId);
+                            }}
+                            title={
+                              g.delegatedFrom.title
+                                ? `父对话：${g.delegatedFrom.title}\n点击切回「全部」查看完整多 Agent 协作`
+                                : `由 ${sourceLabel(g.delegatedFrom.source)} 派发 · 点击切回「全部」查看完整协作`
+                            }
+                            className="inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-px text-[10px] font-medium transition-opacity hover:opacity-85"
+                            style={{
+                              background:
+                                sourceMeta(g.delegatedFrom.source)?.softVar ?? "var(--cds-alpha-2)",
+                              color:
+                                sourceMeta(g.delegatedFrom.source)?.textVar ??
+                                "var(--cds-text-secondary)",
+                            }}
+                          >
+                            <span
+                              className="size-1.5 shrink-0 rounded-full"
+                              style={{ background: sourceColorVar(g.delegatedFrom.source) }}
+                              aria-hidden
+                            />
+                            <span>由 {sourceLabel(g.delegatedFrom.source)} 派发</span>
+                          </button>
+                        )}
+                        {/* 单源父视图（如「仅 Antigravity」）：只读外部协作提示标（0 混入统计），点击对称跳转「全部」 */}
+                        {g.delegatedChildren && g.delegatedChildren.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onSwitchToAllCollab?.(g.sessionId);
+                            }}
+                            title={`此对话含 ${g.delegatedChildren
+                              .map((c) => `${c.sessions} 次 ${sourceLabel(c.source)} 协作`)
+                              .join("、")}（未计入本单源统计）\n点击切回「全部」查看完整多 Agent 协作`}
+                            className="inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-px font-mono text-[10px] font-medium tabular-nums transition-opacity hover:opacity-85"
+                            style={{
+                              background:
+                                sourceMeta(g.delegatedChildren[0].source)?.softVar ??
+                                "var(--cds-alpha-2)",
+                              color:
+                                sourceMeta(g.delegatedChildren[0].source)?.textVar ??
+                                "var(--cds-text-secondary)",
+                            }}
+                          >
+                            <span>
+                              ↗{" "}
+                              {g.delegatedChildren
+                                .map((c) => `${c.sessions} ${sourceLabel(c.source)}`)
+                                .join(" · ")}
+                            </span>
+                          </button>
+                        )}
                         {activeSubCount > 0 && liveInfo && (
                           <Hint
                             className="w-[268px]"
@@ -1472,7 +2178,6 @@ export function RequestLog({
                         )}
                       </div>
                     </td>
-                    {/* 首字列：仅显示 8.4s 紧凑数字，悬停可看完整耗时+首字构成 */}
                     <td className={cn(TD_BASE, "text-center")}>
                       <Hint
                         content={
@@ -1502,23 +2207,58 @@ export function RequestLog({
                       <HitRatePill read={s.cacheRead} input={s.input} write={s.cacheCreate} />
                     </td>
                     <td ref={setTokenCellRef(gKey)} className={TD_NUM}>
-                      <div className="flex w-full flex-col items-end gap-1">
-                        <OdometerTokens
-                          key={`${gKey}:${scopeKey}`}
-                          value={gTokens}
-                          accentColor={srcColor}
-                          rollDelayMs={380}
-                        />
-                        <StackBar
-                          segments={[
-                            { value: s.cacheRead, color: srcColor },
-                            { value: Math.max(s.input - s.cacheRead, 0), color: "var(--cds-gray-350)" },
-                            { value: s.output, color: "var(--cds-gray-500)" },
-                          ]}
-                          max={maxTotal}
-                          className="w-full"
-                        />
-                      </div>
+                      {hasVisibleMultiSource ? (
+                        <Hint
+                          className="w-[264px]"
+                          align="end"
+                          openDelay={160}
+                          content={
+                            <MultiAgentTokensCard
+                              breakdown={sourceBreakdown}
+                              totalTokens={gTokens}
+                              cacheRead={s.cacheRead}
+                              input={s.input}
+                              output={s.output}
+                              cacheCreate={s.cacheCreate}
+                            />
+                          }
+                        >
+                          <div className="flex w-full flex-col items-end gap-1">
+                            <OdometerTokens
+                              key={`${gKey}:${scopeKey}`}
+                              value={gTokens}
+                              accentColor={srcColor}
+                              rollDelayMs={380}
+                            />
+                            <StackBar
+                              segments={sourceBreakdown.map((b) => ({
+                                value: b.tokens,
+                                color: sourceColorVar(b.source),
+                              }))}
+                              max={maxTotal}
+                              className="w-full"
+                            />
+                          </div>
+                        </Hint>
+                      ) : (
+                        <div className="flex w-full flex-col items-end gap-1">
+                          <OdometerTokens
+                            key={`${gKey}:${scopeKey}`}
+                            value={gTokens}
+                            accentColor={srcColor}
+                            rollDelayMs={380}
+                          />
+                          <StackBar
+                            segments={[
+                              { value: s.cacheRead, color: srcColor },
+                              { value: Math.max(s.input - s.cacheRead, 0), color: "var(--cds-gray-350)" },
+                              { value: s.output, color: "var(--cds-gray-500)" },
+                            ]}
+                            max={maxTotal}
+                            className="w-full"
+                          />
+                        </div>
+                      )}
                     </td>
                     <td
                       ref={setSpeedCellRef(gKey)}
@@ -1573,456 +2313,457 @@ export function RequestLog({
                     </td>
                   </tr>
 
+                  {/* 一级展开：主步骤按时间流展示，所有同源/跨源子智能体默认折为 1 条任务汇总行（点击再二次展开内部步骤） */}
                   {open &&
-                    g.requests.map((r, i) => {
-                      const child = isSubagentRow(r);
-                      const rowRunning = r.status === "running";
-                      const tokenTotal = r.inputTokens + r.outputTokens;
-                      const agentName = shortAgentName(r.agent);
-                      const childLiveTps = rowRunning
-                        ? child && r.sessionId
-                          ? (liveInfo?.subagentTps[r.sessionId] ?? 0)
-                          : liveInfo && !liveInfo.isGrace
-                            ? Math.max(
-                                0,
-                                liveInfo.liveTps -
-                                  Object.values(liveInfo.subagentTps).reduce((a, b) => a + b, 0),
-                              )
-                            : 0
-                        : 0;
-                      const action = buildChildAction(r, child, rowRunning);
-                      const modelMeta = buildChildModelMeta(r, rowRunning, nowMs);
-                      const rKey = `r:${r.id}`;
-                      const rDeltas = flyingDeltas[rKey];
-                      const elapsedRunningMs = rowRunning ? Math.max(0, nowMs - r.startedAt) : null;
+                    timeline.map((item) => {
+                      if (item.kind === "main") {
+                        return renderStepRow(item.row, item.index, false);
+                      }
+
+                      const subOpen = expandedSubtasks.has(item.key);
+                      const subColor = sourceColorVar(item.source);
+                      const subMeta = sourceMeta(item.source);
+                      const subHasRunningRow = item.rows.some((r) => r.status === "running");
+                      const subIsLive = Boolean(item.liveSub) || subHasRunningRow;
+                      const subLiveTps = item.liveSub?.liveTps ?? 0;
+                      const subTokens = item.stats.input + item.stats.output;
+                      const subCellKey = `sub:${item.key}`;
+                      const subDeltas = flyingDeltas[subCellKey];
+                      const subFirst = item.rows[0];
+                      const canExpandSub = item.rows.length > 0;
+                      const subLivePhaseText = item.liveSub
+                        ? subagentPhaseText(item.liveSub)
+                        : subHasRunningRow
+                          ? "在途"
+                          : null;
 
                       return (
-                        <tr key={r.id} className={cn(TR_CHILD, child && "bg-accent/15")}>
-                          <td className={cn(TD_BASE, "max-w-0")}>
-                            <div
-                              className={cn(
-                                "flex min-w-0 items-center gap-1.5",
-                                child ? "pl-5" : "pl-3",
-                              )}
-                            >
-                              {child && (
+                        <Fragment key={item.key}>
+                          <tr
+                            className={cn(
+                              TR_CHILD,
+                              canExpandSub && "cursor-pointer",
+                              item.isCrossSource ? "hover:brightness-105" : "bg-accent/15 hover:bg-accent/25",
+                            )}
+                            style={
+                              item.isCrossSource
+                                ? {
+                                    background: `color-mix(in srgb, ${subColor} 6%, transparent)`,
+                                  }
+                                : undefined
+                            }
+                            onClick={canExpandSub ? () => toggleSubtask(item.key) : undefined}
+                          >
+                            <td className={cn(TD_BASE, "max-w-0")}>
+                              <div className="flex min-w-0 items-center gap-1.5 pl-4">
                                 <span
-                                  className="h-3.5 w-[1.5px] shrink-0 rounded-full"
-                                  style={{ background: srcColor, opacity: 0.55 }}
+                                  className="h-4 w-[2px] shrink-0 rounded-full"
+                                  style={{ background: subColor, opacity: item.isCrossSource ? 0.9 : 0.6 }}
                                   aria-hidden
                                 />
-                              )}
-                              {rowRunning ? (
-                                <span
-                                  className="dot-live size-1.5 shrink-0 rounded-full"
-                                  style={
-                                    {
-                                      background: srcColor,
-                                      "--dot-dur": `${liveDotDurationSec(childLiveTps)}s`,
-                                    } as CSSProperties
-                                  }
-                                  title="进行中"
-                                />
-                              ) : (
-                                <StatusDot kind={statusKind(r.status)} title={statusLabel(r.status)} />
-                              )}
-                              <span
-                                className={cn(
-                                  "shrink-0 font-mono text-[10px] tabular-nums",
-                                  r.status === "error"
-                                    ? "text-danger"
-                                    : rowRunning
-                                      ? "text-foreground/85"
-                                      : "text-muted-foreground/80",
-                                )}
-                                title={`该会话第 ${r.seq && r.seq > 0 ? r.seq : i + 1} 步`}
-                              >
-                                #{String(r.seq && r.seq > 0 ? r.seq : i + 1).padStart(2, "0")}
-                              </span>
-                              {(r.callCount ?? 1) > 1 && (
-                                <span
-                                  className="shrink-0 rounded-full bg-src-hermes-soft px-1.5 py-px font-mono text-[9.5px] text-src-hermes-text tabular-nums"
-                                  title={`该小时桶包含 ${fmtNumber(r.callCount ?? 1)} 次会话汇总调用`}
-                                >
-                                  ×{fmtNumber(r.callCount ?? 1)}
-                                </span>
-                              )}
-                              {child && agentName && (
-                                <>
+                                {canExpandSub ? (
                                   <span
-                                    className="shrink-0 max-w-[140px] truncate font-mono text-[10.5px] text-foreground/80"
-                                    title={r.agent ?? undefined}
+                                    className="inline-flex w-3 shrink-0 items-center text-muted-foreground"
+                                    style={item.isCrossSource ? { color: subMeta?.textVar } : undefined}
                                   >
-                                    {agentName}
+                                    {subOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
                                   </span>
-                                  <span className="shrink-0 text-muted-foreground/45">·</span>
-                                </>
-                              )}
-                              {action.warnPart && (
-                                <>
-                                  <span className="shrink-0 text-[11px] text-warn">
-                                    {action.warnPart}
+                                ) : (
+                                  <span className="inline-block w-3 shrink-0" aria-hidden />
+                                )}
+                                {subIsLive ? (
+                                  <span
+                                    className="dot-live size-1.5 shrink-0 rounded-full"
+                                    style={
+                                      {
+                                        background: subColor,
+                                        "--dot-dur": `${liveDotDurationSec(subLiveTps)}s`,
+                                      } as CSSProperties
+                                    }
+                                    title="子智能体运行中"
+                                  />
+                                ) : item.isCrossSource ? (
+                                  <SourceDot source={item.source} active showTitle={false} className="shrink-0" />
+                                ) : (
+                                  <StatusDot
+                                    kind={item.stats.errors > 0 ? "error" : "completed"}
+                                    title={item.stats.errors > 0 ? "含失败步骤" : "子智能体已完成"}
+                                  />
+                                )}
+                                {item.isCrossSource && (
+                                  <span
+                                    className="shrink-0 rounded px-1 py-px font-mono text-[9.5px] font-semibold"
+                                    style={{
+                                      background: subMeta?.softVar ?? "var(--cds-alpha-2)",
+                                      color: subMeta?.textVar ?? "var(--cds-text-secondary)",
+                                    }}
+                                  >
+                                    {sourceLabel(item.source)}
                                   </span>
-                                  <span className="shrink-0 text-muted-foreground/45">·</span>
-                                </>
-                              )}
-                              {rowRunning ? (
-                                <ShimmerTitle
-                                  active
-                                  liveTps={childLiveTps}
-                                  className="text-[11.5px] font-medium"
-                                  title={action.primary}
-                                >
-                                  {action.primary}
-                                </ShimmerTitle>
-                              ) : action.toolHint && action.toolHint.length > 0 ? (
-                                <Hint
-                                  className="w-[240px]"
-                                  openDelay={220}
-                                  content={
-                                    <div>
-                                      <div className="text-[10px] font-medium text-muted-foreground">
-                                        本步工具调用
-                                      </div>
-                                      <div className="mt-1.5 space-y-1 text-[11px]">
-                                        {action.toolHint.map((t) => (
-                                          <div
-                                            key={t.name}
-                                            className="flex items-baseline justify-between gap-3"
-                                          >
-                                            <span
-                                              className={cn(
-                                                "min-w-0 truncate font-mono",
-                                                t.errors > 0
-                                                  ? "text-danger"
-                                                  : t.cancelled > 0
-                                                    ? "text-warn"
-                                                    : "text-foreground/90",
-                                              )}
-                                            >
-                                              {t.name}
-                                              {t.count > 1 ? ` ×${t.count}` : ""}
-                                            </span>
-                                            <span className="shrink-0 font-mono text-[10px] text-muted-foreground tabular-nums">
-                                              {t.maxMs != null ? fmtDuration(t.maxMs) : "—"}
-                                            </span>
-                                          </div>
-                                        ))}
-                                      </div>
-                                    </div>
-                                  }
-                                >
+                                )}
+                                {item.roleName && (
+                                  <>
+                                    <span
+                                      className="shrink-0 max-w-[140px] truncate font-mono text-[10.5px] font-medium"
+                                      style={
+                                        item.isCrossSource
+                                          ? { color: subMeta?.textVar }
+                                          : undefined
+                                      }
+                                      title={item.roleName}
+                                    >
+                                      {item.roleName}
+                                    </span>
+                                    <span className="shrink-0 text-muted-foreground/45">·</span>
+                                  </>
+                                )}
+                                {subIsLive ? (
+                                  <ShimmerTitle
+                                    active
+                                    liveTps={subLiveTps}
+                                    className="text-[11.5px] font-medium"
+                                    title={item.title}
+                                  >
+                                    {item.title}
+                                  </ShimmerTitle>
+                                ) : (
+                                  <span
+                                    className="min-w-0 flex-1 truncate text-[11.5px] text-foreground/85"
+                                    title={item.title}
+                                  >
+                                    {item.title}
+                                  </span>
+                                )}
+                                {item.stats.calls > 0 && (
                                   <span
                                     className={cn(
-                                      "min-w-0 flex-1 truncate text-[11px] text-foreground/75",
-                                      action.isMono && "font-mono",
+                                      "shrink-0 rounded-full px-1.5 py-px font-mono text-[10px] tabular-nums",
+                                      !item.isCrossSource && "bg-accent text-muted-foreground",
                                     )}
+                                    style={
+                                      item.isCrossSource
+                                        ? {
+                                            background: subMeta?.softVar ?? "var(--cds-alpha-2)",
+                                            color: subMeta?.textVar ?? "var(--cds-text-secondary)",
+                                          }
+                                        : undefined
+                                    }
+                                    title={`点击${subOpen ? "收起" : "展开"}该子智能体内部 ${fmtNumber(item.stats.calls)} 步调用`}
                                   >
-                                    {action.primary}
+                                    {fmtNumber(item.stats.calls)} 步
+                                  </span>
+                                )}
+                                {item.stats.errors > 0 && (
+                                  <span className="inline-flex shrink-0 items-center gap-1 text-[10px] text-danger tabular-nums">
+                                    <StatusDot kind="error" />
+                                    {item.stats.errors}
+                                  </span>
+                                )}
+                              </div>
+                            </td>
+                            <td className={TD_BASE}>
+                              {subFirst ? (
+                                <TimeCell startedAt={subFirst.startedAt} compact={layout.compactTime} />
+                              ) : (
+                                <EmptyDash />
+                              )}
+                            </td>
+                            <td className={cn(TD_BASE, "max-w-0")}>
+                              {item.stats.modelUsage.primary ? (
+                                <div className="flex min-w-0 items-center gap-1">
+                                  <span
+                                    className="inline-block max-w-full truncate rounded bg-accent/70 px-1.5 py-0.5 font-mono text-[10px] text-foreground/85"
+                                    title={item.stats.modelUsage.primary.modelId}
+                                  >
+                                    {shortModelId(item.stats.modelUsage.primary.modelId)}
+                                  </span>
+                                  {item.stats.modelUsage.otherCount > 0 && (
+                                    <span className="shrink-0 text-[10px] text-muted-foreground tabular-nums">
+                                      +{item.stats.modelUsage.otherCount}
+                                    </span>
+                                  )}
+                                </div>
+                              ) : subLivePhaseText ? (
+                                <span
+                                  className="font-mono text-[10px]"
+                                  style={{ color: subMeta?.textVar ?? "var(--cds-clay)" }}
+                                >
+                                  {subLivePhaseText}
+                                </span>
+                              ) : (
+                                <EmptyDash />
+                              )}
+                            </td>
+                            <td className={cn(TD_BASE, "text-center")}>
+                              {item.rows.length > 0 ? (
+                                <Hint
+                                  content={
+                                    <SpeedDurationCard
+                                      data={{
+                                        kind: "session",
+                                        totalMs: item.stats.totalDuration,
+                                        ttftSumMs: item.stats.ttftSum,
+                                        ttftCount: item.stats.ttftCount,
+                                        requests: item.stats.calls,
+                                        speed: item.stats.speed,
+                                        decode: item.stats.decode,
+                                      }}
+                                    />
+                                  }
+                                  className="w-[224px]"
+                                  align="end"
+                                  openDelay={180}
+                                >
+                                  <span className="flex w-full justify-center">
+                                    <TtftPill ms={item.stats.ttft} />
                                   </span>
                                 </Hint>
                               ) : (
-                                <span
-                                  className={cn(
-                                    "min-w-0 flex-1 truncate text-[11.5px]",
-                                    r.status === "error"
-                                      ? "text-danger"
-                                      : r.status === "cancelled"
-                                        ? "text-warn"
-                                        : "text-muted-foreground",
-                                  )}
-                                  title={r.errorMessage ?? action.primary}
-                                >
-                                  {action.primary}
-                                </span>
+                                <EmptyDash />
                               )}
-                            </div>
-                          </td>
-                          <td className={TD_BASE}>
-                            <TimeCell startedAt={r.startedAt} compact={layout.compactTime} />
-                          </td>
-                          {/* 模型列：紧凑短名胶囊 + 右侧轻量元标签（思64% / 重试 / 进行中耗时） */}
-                          <td className={cn(TD_BASE, "max-w-0")}>
-                            <div className="flex min-w-0 items-center gap-1.5">
-                              <span
-                                className="inline-block max-w-full truncate rounded bg-accent/70 px-1.5 py-0.5 font-mono text-[10px] text-foreground/90"
-                                title={r.modelId}
-                              >
-                                {shortModelId(r.modelId)}
-                              </span>
-                              {modelMeta && (
-                                <span
-                                  title={modelMeta.title}
-                                  className={cn(
-                                    "shrink-0 font-mono text-[10px] tabular-nums",
-                                    modelMeta.tone === "danger"
-                                      ? "text-danger"
-                                      : modelMeta.tone === "warn"
-                                        ? "text-warn"
-                                        : modelMeta.tone === "live"
-                                          ? "text-clay"
-                                          : "text-muted-foreground",
-                                  )}
-                                >
-                                  {modelMeta.text}
-                                </span>
+                            </td>
+                            <td className={cn(TD_BASE, "text-center")}>
+                              {item.rows.length > 0 ? (
+                                <HitRatePill
+                                  read={item.stats.cacheRead}
+                                  input={item.stats.input}
+                                  write={item.stats.cacheCreate}
+                                />
+                              ) : (
+                                <EmptyDash className="text-[11px]" />
                               )}
-                            </div>
-                          </td>
-                          {/* 首字列：仅显示 5.1s 数字 */}
-                          <td className={cn(TD_BASE, "text-center")}>
-                            <Hint
-                              content={
-                                <SpeedDurationCard
-                                  data={{
-                                    kind: "request",
-                                    durationMs: r.durationMs,
-                                    ttftMs: r.timeToFirstTokenMs,
-                                    maxMs: s.maxDuration,
-                                    status: r.status,
-                                    speed: r.tokensPerSec,
-                                    decode: r.decodeTokensPerSec,
-                                    liveTps: rowRunning ? childLiveTps : null,
-                                    elapsedMs: elapsedRunningMs,
-                                  }}
+                            </td>
+                            <td ref={setTokenCellRef(subCellKey)} className={TD_NUM}>
+                              {subTokens > 0 ? (
+                                <OdometerTokens
+                                  key={`${subCellKey}:${scopeKey}`}
+                                  value={subTokens}
+                                  accentColor={subColor}
+                                  rollDelayMs={380}
                                 />
-                              }
-                              className="w-[224px]"
-                              align="end"
-                              openDelay={180}
+                              ) : (
+                                <EmptyDash />
+                              )}
+                            </td>
+                            <td
+                              ref={setSpeedCellRef(subCellKey)}
+                              className={cn(TD_NUM, "relative overflow-visible")}
                             >
-                              <span className="flex w-full justify-center">
-                                <TtftPill ms={r.timeToFirstTokenMs} />
-                              </span>
-                            </Hint>
-                          </td>
-                          <td className={cn(TD_BASE, "text-center")}>
-                            {rowRunning && r.inputTokens === 0 ? (
-                              <EmptyDash className="text-[11px]" />
-                            ) : (
-                              <HitRatePill
-                                read={r.cacheReadTokens}
-                                input={r.inputTokens}
-                                write={r.cacheCreateTokens}
-                              />
-                            )}
-                          </td>
-                          <td ref={setTokenCellRef(rKey)} className={TD_NUM}>
-                            {rowRunning && tokenTotal === 0 ? (
-                              <EmptyDash />
-                            ) : (
-                              <OdometerTokens
-                                key={`${rKey}:${scopeKey}`}
-                                value={tokenTotal}
-                                accentColor={srcColor}
-                                rollDelayMs={380}
-                              />
-                            )}
-                          </td>
-                          <td
-                            ref={setSpeedCellRef(rKey)}
-                            className={cn(TD_NUM, "relative overflow-visible")}
-                          >
-                            <Hint
-                              content={
-                                <SpeedDurationCard
-                                  data={{
-                                    kind: "request",
-                                    durationMs: r.durationMs,
-                                    ttftMs: r.timeToFirstTokenMs,
-                                    maxMs: s.maxDuration,
-                                    status: r.status,
-                                    speed: r.tokensPerSec,
-                                    decode: r.decodeTokensPerSec,
-                                    liveTps: rowRunning ? childLiveTps : null,
-                                    elapsedMs: elapsedRunningMs,
-                                  }}
-                                />
-                              }
-                              className="w-[224px]"
-                              align="end"
-                              openDelay={160}
-                            >
-                              {rowRunning ? (
-                                <div className="flex flex-col items-end leading-tight">
-                                  <span className="text-[11px] text-foreground/80">
-                                    {elapsedRunningMs != null
-                                      ? fmtElapsedCompact(elapsedRunningMs)
-                                      : "进行中"}
-                                  </span>
-                                  <span className="text-[9.5px] text-muted-foreground">在途</span>
-                                </div>
+                              {item.rows.length > 0 ? (
+                                <Hint
+                                  content={
+                                    <SpeedDurationCard
+                                      data={{
+                                        kind: "session",
+                                        totalMs: item.stats.totalDuration,
+                                        ttftSumMs: item.stats.ttftSum,
+                                        ttftCount: item.stats.ttftCount,
+                                        requests: item.stats.calls,
+                                        speed: item.stats.speed,
+                                        decode: item.stats.decode,
+                                      }}
+                                    />
+                                  }
+                                  className="w-[224px]"
+                                  align="end"
+                                  openDelay={160}
+                                >
+                                  <div className="flex flex-col items-end leading-tight">
+                                    <span>
+                                      {subIsLive && subLiveTps > 5
+                                        ? `~${Math.round(subLiveTps)}`
+                                        : fmtSpeed(item.stats.speed)}
+                                    </span>
+                                    <span className="text-[10px] text-muted-foreground">
+                                      {subIsLive && subLivePhaseText
+                                        ? subLivePhaseText
+                                        : `解 ${fmtSpeed(item.stats.decode)}`}
+                                    </span>
+                                  </div>
+                                </Hint>
                               ) : (
                                 <div className="flex flex-col items-end leading-tight">
-                                  <span>{fmtSpeed(r.tokensPerSec)}</span>
-                                  <span className="text-[10px] text-muted-foreground">
-                                    解 {fmtSpeed(r.decodeTokensPerSec)}
+                                  <span className="text-[11px] text-foreground/80 tabular-nums">
+                                    {item.liveSub && item.liveSub.elapsedMs >= 1000
+                                      ? fmtElapsedCompact(item.liveSub.elapsedMs)
+                                      : "进行中"}
+                                  </span>
+                                  <span className="text-[9.5px] text-muted-foreground">
+                                    {subLivePhaseText ?? "运行中"}
                                   </span>
                                 </div>
                               )}
-                            </Hint>
-                            {rDeltas?.map((fd) => (
-                              <span
-                                key={fd.id}
-                                className="delta-fly rounded-full border border-border bg-popover px-1.5 py-px font-mono text-[10px] font-semibold shadow-md"
-                                style={
-                                  {
-                                    right: "8px",
-                                    top: "50%",
-                                    marginTop: "-9px",
-                                    color: fd.color,
-                                    "--fly-dx": `${fd.dx}px`,
-                                  } as CSSProperties
-                                }
-                              >
-                                {fmtDeltaTokens(fd.delta)}
-                              </span>
-                            ))}
-                          </td>
-                          <td className={TD_NUM}>
-                            {rowRunning ? (
-                              <EmptyDash />
-                            ) : (
-                              <SplitCost singleCost={r.cost} singleCurrency={r.currency} />
+                              {subDeltas?.map((fd) => (
+                                <span
+                                  key={fd.id}
+                                  className="delta-fly rounded-full border border-border bg-popover px-1.5 py-px font-mono text-[10px] font-semibold shadow-md"
+                                  style={
+                                    {
+                                      right: "8px",
+                                      top: "50%",
+                                      marginTop: "-9px",
+                                      color: fd.color,
+                                      "--fly-dx": `${fd.dx}px`,
+                                    } as CSSProperties
+                                  }
+                                >
+                                  {fmtDeltaTokens(fd.delta)}
+                                </span>
+                              ))}
+                            </td>
+                            <td className={TD_NUM}>
+                              {item.rows.length > 0 ? (
+                                <SplitCost usd={item.stats.costUsd} cny={item.stats.costCny} />
+                              ) : (
+                                <EmptyDash />
+                              )}
+                            </td>
+                          </tr>
+
+                          {/* 二次展开：该子智能体内部全部调用步骤（按自身真实 source 配色） */}
+                          {subOpen &&
+                            item.rows.map((r, ri) => renderStepRow(r, ri, true))}
+                          {subOpen &&
+                            item.liveSub &&
+                            item.liveSub.phase !== "grace" &&
+                            !runningSids.has(item.sessionId) && (
+                              <tr className={cn(TR_CHILD, "bg-accent/15")}>
+                                <td className={cn(TD_BASE, "max-w-0")}>
+                                  <div className="flex min-w-0 items-center gap-1.5 pl-8">
+                                    <span
+                                      className="h-3.5 w-[1.5px] shrink-0 rounded-full"
+                                      style={{ background: subColor, opacity: 0.65 }}
+                                      aria-hidden
+                                    />
+                                    <span
+                                      className="dot-live size-1.5 shrink-0 rounded-full"
+                                      style={
+                                        {
+                                          background: subColor,
+                                          "--dot-dur": `${liveDotDurationSec(subLiveTps)}s`,
+                                        } as CSSProperties
+                                      }
+                                    />
+                                    <ShimmerTitle
+                                      active
+                                      liveTps={subLiveTps}
+                                      className="text-[11.5px] font-medium"
+                                    >
+                                      {item.liveSub.phase === "tool"
+                                        ? item.liveSub.toolName
+                                          ? `正在执行 ${item.liveSub.toolName}…`
+                                          : "正在执行工具…"
+                                        : item.liveSub.phase === "generating"
+                                          ? "流式生成中…"
+                                          : "等待模型首字输出…"}
+                                    </ShimmerTitle>
+                                  </div>
+                                </td>
+                                <td className={TD_BASE}><EmptyDash /></td>
+                                <td className={TD_BASE}>
+                                  <span
+                                    className="font-mono text-[10px]"
+                                    style={{ color: subMeta?.textVar ?? "var(--cds-clay)" }}
+                                  >
+                                    {subLivePhaseText ?? "运行中"}
+                                  </span>
+                                </td>
+                                <td className={TD_NUM}><EmptyDash /></td>
+                                <td className={cn(TD_BASE, "text-center")}><EmptyDash className="text-[11px]" /></td>
+                                <td className={TD_NUM}><EmptyDash /></td>
+                                <td className={TD_NUM}>
+                                  <div className="flex flex-col items-end leading-tight">
+                                    <span className="text-[11px] text-foreground/80 tabular-nums">
+                                      {item.liveSub.elapsedMs >= 1000
+                                        ? fmtElapsedCompact(item.liveSub.elapsedMs)
+                                        : "进行中"}
+                                    </span>
+                                    <span className="text-[9.5px] text-muted-foreground">
+                                      {subLivePhaseText ?? "运行中"}
+                                    </span>
+                                  </div>
+                                </td>
+                                <td className={TD_NUM}><EmptyDash /></td>
+                              </tr>
                             )}
-                          </td>
-                        </tr>
+                        </Fragment>
                       );
                     })}
+
+                  {/* 主对话自身尚未落盘的纯实时占位行 */}
                   {open &&
                     liveInfo &&
-                    (() => {
-                      const runningSids = new Set(
-                        g.requests.filter((r) => r.status === "running").map((r) => r.sessionId),
-                      );
-                      const synthetic: Array<{
-                        key: string;
-                        isSub: boolean;
-                        agentName: string | null;
-                        actionText: string;
-                        badgeText: string;
-                        elapsedMs: number;
-                      }> = [];
-                      if (
-                        liveInfo.mainRunning &&
-                        !liveInfo.isGrace &&
-                        liveInfo.mainPhase !== "grace" &&
-                        !runningSids.has(g.sessionId)
-                      ) {
-                        synthetic.push({
-                          key: `live-main:${g.sessionId}`,
-                          isSub: false,
-                          agentName: null,
-                          actionText:
-                            liveInfo.mainPhase === "tool"
-                              ? liveInfo.mainToolName
-                                ? `正在执行 ${liveInfo.mainToolName}…`
-                                : "正在执行工具…"
-                              : "等待模型首字输出…",
-                          badgeText: liveInfo.mainPhase === "tool" ? "执行工具" : "思考等待",
-                          elapsedMs: liveInfo.oldestMs,
-                        });
-                      }
-                      for (const sub of liveInfo.subagents ?? []) {
-                        if (sub.phase === "grace" || runningSids.has(sub.sessionId)) continue;
-                        synthetic.push({
-                          key: `live-sub:${sub.sessionId}`,
-                          isSub: true,
-                          agentName: subagentDisplayName(sub),
-                          actionText:
-                            sub.phase === "tool"
-                              ? sub.toolName
-                                ? `正在执行 ${sub.toolName}…`
-                                : "正在执行工具…"
-                              : sub.phase === "generating"
-                                ? "子智能体流式生成中…"
-                                : "等待模型首字输出…",
-                          badgeText:
-                            sub.phase === "tool"
-                              ? "执行工具"
-                              : sub.phase === "generating"
-                                ? "在途"
-                                : "思考等待",
-                          elapsedMs: sub.elapsedMs,
-                        });
-                      }
-                      return synthetic.map((item) => (
-                        <tr key={item.key} className={cn(TR_CHILD, item.isSub && "bg-accent/15")}>
-                          <td className={cn(TD_BASE, "max-w-0")}>
-                            <div
-                              className={cn(
-                                "flex min-w-0 items-center gap-1.5",
-                                item.isSub ? "pl-5" : "pl-3",
-                              )}
+                    liveInfo.mainRunning &&
+                    !liveInfo.isGrace &&
+                    liveInfo.mainPhase !== "grace" &&
+                    !runningSids.has(g.sessionId) && (
+                      <tr className={TR_CHILD}>
+                        <td className={cn(TD_BASE, "max-w-0")}>
+                          <div className="flex min-w-0 items-center gap-1.5 pl-3">
+                            <span
+                              className="dot-live size-1.5 shrink-0 rounded-full"
+                              style={
+                                {
+                                  background: srcColor,
+                                  "--dot-dur": `${liveDotDurationSec(0)}s`,
+                                } as CSSProperties
+                              }
+                              title={liveInfo.mainPhase === "tool" ? "执行工具" : "思考等待"}
+                            />
+                            <ShimmerTitle
+                              active
+                              liveTps={0}
+                              className="text-[11.5px] font-medium"
+                              title={
+                                liveInfo.mainPhase === "tool"
+                                  ? liveInfo.mainToolName
+                                    ? `正在执行 ${liveInfo.mainToolName}…`
+                                    : "正在执行工具…"
+                                  : "等待模型首字输出…"
+                              }
                             >
-                              {item.isSub && (
-                                <span
-                                  className="h-3.5 w-[1.5px] shrink-0 rounded-full"
-                                  style={{ background: srcColor, opacity: 0.55 }}
-                                  aria-hidden
-                                />
-                              )}
-                              <span
-                                className="dot-live size-1.5 shrink-0 rounded-full"
-                                style={
-                                  {
-                                    background: srcColor,
-                                    "--dot-dur": `${liveDotDurationSec(0)}s`,
-                                  } as CSSProperties
-                                }
-                                title={item.badgeText}
-                              />
-                              {item.isSub && item.agentName && (
-                                <>
-                                  <span className="shrink-0 max-w-[140px] truncate font-mono text-[10.5px] text-foreground/80">
-                                    {item.agentName}
-                                  </span>
-                                  <span className="shrink-0 text-muted-foreground/45">·</span>
-                                </>
-                              )}
-                              <ShimmerTitle
-                                active
-                                liveTps={0}
-                                className="text-[11.5px] font-medium"
-                                title={item.actionText}
-                              >
-                                {item.actionText}
-                              </ShimmerTitle>
-                            </div>
-                          </td>
-                          <td className={TD_BASE}>
-                            <EmptyDash />
-                          </td>
-                          <td className={TD_BASE}>
-                            <span className="font-mono text-[10px] text-clay">{item.badgeText}</span>
-                          </td>
-                          <td className={TD_NUM}>
-                            <EmptyDash />
-                          </td>
-                          <td className={cn(TD_BASE, "text-center")}>
-                            <EmptyDash className="text-[11px]" />
-                          </td>
-                          <td className={TD_NUM}>
-                            <EmptyDash />
-                          </td>
-                          <td className={TD_NUM}>
-                            <div className="flex flex-col items-end leading-tight">
-                              <span className="text-[11px] text-foreground/80 tabular-nums">
-                                {item.elapsedMs >= 1000
-                                  ? fmtElapsedCompact(item.elapsedMs)
-                                  : "进行中"}
-                              </span>
-                              <span className="text-[9.5px] text-muted-foreground">
-                                {item.badgeText}
-                              </span>
-                            </div>
-                          </td>
-                          <td className={TD_NUM}>
-                            <EmptyDash />
-                          </td>
-                        </tr>
-                      ));
-                    })()}
+                              {liveInfo.mainPhase === "tool"
+                                ? liveInfo.mainToolName
+                                  ? `正在执行 ${liveInfo.mainToolName}…`
+                                  : "正在执行工具…"
+                                : "等待模型首字输出…"}
+                            </ShimmerTitle>
+                          </div>
+                        </td>
+                        <td className={TD_BASE}>
+                          <EmptyDash />
+                        </td>
+                        <td className={TD_BASE}>
+                          <span className="font-mono text-[10px] text-clay">
+                            {liveInfo.mainPhase === "tool" ? "执行工具" : "思考等待"}
+                          </span>
+                        </td>
+                        <td className={TD_NUM}>
+                          <EmptyDash />
+                        </td>
+                        <td className={cn(TD_BASE, "text-center")}>
+                          <EmptyDash className="text-[11px]" />
+                        </td>
+                        <td className={TD_NUM}>
+                          <EmptyDash />
+                        </td>
+                        <td className={TD_NUM}>
+                          <div className="flex flex-col items-end leading-tight">
+                            <span className="text-[11px] text-foreground/80 tabular-nums">
+                              {liveInfo.oldestMs >= 1000
+                                ? fmtElapsedCompact(liveInfo.oldestMs)
+                                : "进行中"}
+                            </span>
+                            <span className="text-[9.5px] text-muted-foreground">
+                              {liveInfo.mainPhase === "tool" ? "执行工具" : "思考等待"}
+                            </span>
+                          </div>
+                        </td>
+                        <td className={TD_NUM}>
+                          <EmptyDash />
+                        </td>
+                      </tr>
+                    )}
                 </Fragment>
               );
             })}

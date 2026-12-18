@@ -3,6 +3,7 @@ mod antigravity;
 mod claude;
 mod codex;
 mod db;
+mod delegations;
 mod dsh;
 mod error;
 mod hermes;
@@ -50,6 +51,8 @@ pub struct Inner {
     zcode_history: Mutex<zcode_history::ZcodeHistoryIndexer>,
     /// ZCode 实时库增量镜像器；将 zc.session/model_usage/tool_usage 同步至紧凑索引库
     zcode_live: Mutex<zcode_live::ZcodeLiveIndexer>,
+    /// 通用跨源多 Agent 委托拓扑消费器（无后台线程，指纹未变零开销）
+    delegations: Mutex<delegations::DelegationStore>,
     /// 按源分区的常驻内存分析引擎；只在源数据版本号变化时局部重载对应分区
     analytics: Mutex<analytics::AnalyticsEngine>,
     /// 主窗口是否可见；隐藏到托盘时即使前端还有漏网的刷新，也不做索引扫描/写入
@@ -229,6 +232,18 @@ impl Inner {
             .lock()
             .expect("antigravity index mutex poisoned");
         indexer.poll_live_states()
+    }
+
+    /// 轻量同步跨源委托拓扑（`delegations.jsonl` 指纹未变时纯 stat，零写库、零分区重载；隐藏托盘时不读盘）。
+    fn ensure_delegations(&self) -> Arc<delegations::DelegationSnapshot> {
+        let mut store = self
+            .delegations
+            .lock()
+            .expect("delegations mutex poisoned");
+        if !self.visible.load(Ordering::Relaxed) {
+            return store.snapshot();
+        }
+        store.ensure_fresh().unwrap_or_else(|_| store.snapshot())
     }
 
     /// 极轻量读取 Hermes 租约运行态（state.db + WAL 指纹不变时纯 stat，零 SQLite 打开、零写盘、零分区重载；隐藏托盘时不读盘）。
@@ -549,6 +564,7 @@ impl Inner {
         rate_window_auto: bool,
     ) -> Result<types::DashboardPayload, AppError> {
         let (versions, sources) = self.sync_all_sources(false);
+        let delegations = self.ensure_delegations();
         let ag_live = self.poll_antigravity_live();
         let hm_live = self.poll_hermes_live();
         let zc_live = self.poll_zcode_live_snapshot();
@@ -599,6 +615,7 @@ impl Inner {
             .lock()
             .expect("analytics engine mutex poisoned");
         engine.sync_partitions(&self.index_path, versions)?;
+        engine.set_delegations(delegations);
         engine.set_ag_live(ag_live);
         engine.set_hm_live(hm_live);
         engine.set_zc_live(zc_live);
@@ -778,6 +795,7 @@ async fn get_requests(
     let page_size = page_size.clamp(5, 50);
     tauri::async_runtime::spawn_blocking(move || {
         let (versions, _) = inner.sync_all_sources(false);
+        let delegations = inner.ensure_delegations();
         let ag_live = inner.poll_antigravity_live();
         let hm_live = inner.poll_hermes_live();
         let zc_live = inner.poll_zcode_live_snapshot();
@@ -788,6 +806,7 @@ async fn get_requests(
                 .lock()
                 .expect("analytics engine mutex poisoned");
             engine.sync_partitions(&inner.index_path, versions)?;
+            engine.set_delegations(delegations);
             engine.set_ag_live(ag_live);
             engine.set_hm_live(hm_live);
             engine.set_zc_live(zc_live);
@@ -831,11 +850,13 @@ async fn get_live_sessions(
     let filter = source.unwrap_or_default();
     tauri::async_runtime::spawn_blocking(move || {
         let (versions, ag_live, hm_live, zc_live) = inner.sync_live_sources(filter);
+        let delegations = inner.ensure_delegations();
         let mut engine = inner
             .analytics
             .lock()
             .expect("analytics engine mutex poisoned");
         engine.sync_partitions(&inner.index_path, versions)?;
+        engine.set_delegations(delegations);
         engine.set_ag_live(ag_live);
         engine.set_hm_live(hm_live);
         engine.set_zc_live(zc_live);
@@ -1293,7 +1314,7 @@ pub fn run() {
             // 不在这里建索引：App 启动阶段不做扫描；第一次查询时才补增量。
             let zcode_path = sources::zcode_db_path();
             let index_path = sources::dsh_index_path(&config_dir);
-            let dsh = dsh::DshIndexer::new(sources::dsh_sessions_root(), index_path.clone());
+            let dsh = dsh::DshIndexer::new_multi(sources::dsh_sessions_roots(), index_path.clone());
             let claude = claude::ClaudeIndexer::new(
                 sources::claude_projects_root(),
                 index_path.clone(),
@@ -1316,6 +1337,10 @@ pub fn run() {
                 zcode_path.clone(),
                 index_path.clone(),
             );
+            let delegations = delegations::DelegationStore::new(
+                delegations::default_delegations_path(&config_dir),
+                index_path.clone(),
+            );
             let window_state = Arc::new(window_state::WindowStateManager::new(&config_dir));
             app.manage(AppState {
                 inner: Arc::new(Inner {
@@ -1329,6 +1354,7 @@ pub fn run() {
                     mimo: Mutex::new(mimo),
                     zcode_history: Mutex::new(zcode_history),
                     zcode_live: Mutex::new(zcode_live),
+                    delegations: Mutex::new(delegations),
                     analytics: Mutex::new(analytics::AnalyticsEngine::new()),
                     visible: AtomicBool::new(true),
                     pricing_path,

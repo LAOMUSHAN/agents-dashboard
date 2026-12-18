@@ -12,6 +12,7 @@
 use crate::antigravity;
 use crate::claude;
 use crate::codex;
+use crate::delegations;
 use crate::hermes;
 use crate::mimo;
 use crate::zcode_history;
@@ -159,6 +160,7 @@ pub fn open_query(
     })?;
     // 各源索引表由各自索引器建；这里兜底建表，保证任意源尚未建索引时视图也能创建
     crate::dsh::ensure_tables(&conn)?;
+    delegations::ensure_tables(&conn)?;
     claude::ensure_tables(&conn)?;
     zcode_history::ensure_tables(&conn)?;
     antigravity::ensure_tables(&conn)?;
@@ -233,6 +235,7 @@ pub fn open_index_query(
     })?;
     let _ = conn.execute_batch("PRAGMA busy_timeout=5000;");
     crate::dsh::ensure_tables(&conn)?;
+    delegations::ensure_tables(&conn)?;
     claude::ensure_tables(&conn)?;
     zcode_history::ensure_tables(&conn)?;
     zcode_live::ensure_tables(&conn)?;
@@ -262,6 +265,28 @@ pub fn open_index_query(
         SourceFilter::Mimo => conn.execute_batch(MM_SESSION_INSERT),
     }
     .map_err(|e| AppError::Unavailable(format!("填充会话查询面失败: {e}")))?;
+
+    // 仅「全部」视图下将已登记且父会话真实存在的跨源子会话挂入父根会话；
+    // 单源视图保持各自完全独立，不混入任何异源行，底层 model_usage.source 始终保持真实执行源。
+    if filter == SourceFilter::All {
+        conn.execute_batch(
+            "UPDATE session
+                SET parent_id = (
+                        SELECT COALESCE(p.parent_id, l.parent_root_key)
+                          FROM cross_agent_links l
+                          JOIN session p ON p.id = l.parent_root_key
+                         WHERE l.child_key = session.id
+                         LIMIT 1
+                    ),
+                    task_type = 'subagent_child'
+              WHERE id IN (
+                        SELECT l.child_key
+                          FROM cross_agent_links l
+                          JOIN session p ON p.id = l.parent_root_key
+                    );",
+        )
+        .map_err(|e| AppError::Unavailable(format!("应用跨源协作挂载失败: {e}")))?;
+    }
 
     let zc_model = format!("{ZL_MODEL} UNION ALL {ZH_MODEL}");
     let cc_model = format!("{CLAUDE_MODEL} UNION ALL {CLAUDE_INFLIGHT_MODEL}");
@@ -666,6 +691,89 @@ mod tests {
         assert_eq!(by_window_u2.groups[0].requests.len(), 1);
         assert_eq!(by_window_u2.groups[0].requests[0].id, "zc:u2");
         assert_eq!(by_window_u2.groups[0].requests[0].seq, 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cross_agent_delegation_three_scope_views_and_existence_guard() {
+        let dir = temp_dir("cross-agent");
+        let index = dir.join("dsh-index.sqlite");
+        let pricing = dir.join("pricing.json");
+        let now = crate::queries::now_ms();
+
+        {
+            let conn = Connection::open(&index).unwrap();
+            crate::dsh::ensure_tables(&conn).unwrap();
+            crate::antigravity::ensure_tables(&conn).unwrap();
+            crate::delegations::ensure_tables(&conn).unwrap();
+            conn.execute_batch(&format!(
+                "INSERT INTO antigravity_session(id,parent_id,directory,title,task_type,time_created,time_updated)
+                    VALUES('ag-root', NULL, 'C:\\\\proj', '黑管儿天师重制', 'interactive', {}, {});
+                 INSERT INTO antigravity_model_usage(id,session_id,turn,step,model_id,provider_id,agent,status,started_at,completed_at,duration_ms,time_to_first_token_ms,input_tokens,output_tokens,reasoning_tokens,cache_read_input_tokens,cache_creation_input_tokens,retry_count,cancelled_by_user,context_exceeded)
+                    VALUES('ag-u1','ag-root',1,1,'gemini-4-neon','google-gemini','main','completed',{},{},4000,1200,1000,200,50,800,0,0,0,0);
+
+                 INSERT INTO dsh_session(id,raw_id,parent_id,directory,title,task_type,origin,agent,time_created,time_updated)
+                    VALUES('dsh-w1','session-dsh-w1',NULL,'C:\\\\proj','[worker:voice-act·黑管儿天师]','interactive',NULL,'dsh-worker:voice-act',{},{}),
+                          ('dsh-orphan','session-dsh-orphan',NULL,'C:\\\\proj','[worker:diag·孤儿测试]','interactive',NULL,'dsh-worker:diag',{},{});
+                 INSERT INTO dsh_model_usage(id,session_id,turn,step,model_id,provider_id,agent,status,started_at,completed_at,duration_ms,time_to_first_token_ms,input_tokens,output_tokens,cache_read_input_tokens,cache_creation_input_tokens)
+                    VALUES('dsh-u1','dsh-w1',1,1,'deepseek-v4.1-flash','workbuddy','dsh-worker:voice-act','completed',{},{},2000,500,500,100,400,0),
+                          ('dsh-u2','dsh-orphan',1,1,'deepseek-v4.1-flash','workbuddy','dsh-worker:diag','completed',{},{},1500,400,300,80,200,0);
+
+                 INSERT INTO cross_agent_links(child_key,child_source,child_session_id,parent_key,parent_source,parent_session_id,parent_root_key,parent_root_session_id,framework,role,task_label,created_at)
+                    VALUES('dsh:dsh-w1','dsh','dsh-w1','ag:ag-root','antigravity','ag-root','ag:ag-root','ag-root','dsh-worker','dsh-worker:voice-act','[worker:voice-act·黑管儿天师]',{}),
+                          ('dsh:dsh-orphan','dsh','dsh-orphan','ag:missing-parent','antigravity','missing-parent','ag:missing-parent','missing-parent','dsh-worker','dsh-worker:diag','[worker:diag·孤儿测试]',{});",
+                now - 60_000, now - 10_000,
+                now - 55_000, now - 51_000,
+                now - 50_000, now - 40_000,
+                now - 30_000, now - 20_000,
+                now - 48_000, now - 46_000,
+                now - 28_000, now - 26_500,
+                now - 50_000,
+                now - 30_000,
+            )).unwrap();
+        }
+
+        let range = crate::types::Range::default();
+        let filters = crate::types::RequestLogFilters::default();
+
+        // 1) 「全部」视图：dsh-w1 挂入 ag-root（保留 source=dsh），dsh-orphan 因父不在库守卫退回独立组
+        let conn_all = open_index_query(&index, SourceFilter::All).unwrap();
+        let all_res = crate::queries::get_request_log_filtered(&conn_all, &range, 1, 15, &pricing, &filters, None, None).unwrap();
+        assert_eq!(all_res.total, 2);
+        let ag_grp = all_res.groups.iter().find(|g| g.session_id == "ag:ag-root").unwrap();
+        assert_eq!(ag_grp.requests.len(), 2);
+        assert_eq!(ag_grp.collab_sources, vec!["antigravity", "dsh"]);
+        assert!(ag_grp.delegated_children.is_empty());
+        let dsh_row = ag_grp.requests.iter().find(|r| r.source == "dsh").unwrap();
+        assert_eq!(dsh_row.task_type.as_deref(), Some("subagent_child"));
+        assert_eq!(dsh_row.delegation_role.as_deref(), Some("dsh-worker:voice-act"));
+        let orphan_grp = all_res.groups.iter().find(|g| g.session_id == "dsh:dsh-orphan").unwrap();
+        assert_eq!(orphan_grp.collab_sources, vec!["antigravity", "dsh"]);
+        assert_eq!(orphan_grp.delegated_from.as_ref().unwrap().source, "antigravity");
+
+        // 2) 「仅 DSH」视图：完整保留 dsh-w1，双点保持 ["antigravity", "dsh"]，带 delegatedFrom + 父标题
+        let conn_dsh = open_index_query(&index, SourceFilter::Dsh).unwrap();
+        let dsh_res = crate::queries::get_request_log_filtered(&conn_dsh, &range, 1, 15, &pricing, &filters, None, None).unwrap();
+        assert_eq!(dsh_res.total, 2);
+        let w1 = dsh_res.groups.iter().find(|g| g.session_id == "dsh:dsh-w1").unwrap();
+        assert_eq!(w1.collab_sources, vec!["antigravity", "dsh"]);
+        let from = w1.delegated_from.as_ref().unwrap();
+        assert_eq!(from.source, "antigravity");
+        assert_eq!(from.session_id, "ag:ag-root");
+        assert_eq!(from.title.as_deref(), Some("黑管儿天师重制"));
+
+        // 3) 「仅 Antigravity」视图：仅含 1 条 AG 请求（0 混入 DSH），双点保持 ["antigravity", "dsh"]，带 delegatedChildren
+        let conn_ag = open_index_query(&index, SourceFilter::Antigravity).unwrap();
+        let ag_res = crate::queries::get_request_log_filtered(&conn_ag, &range, 1, 15, &pricing, &filters, None, None).unwrap();
+        assert_eq!(ag_res.total, 1);
+        let ag_only = &ag_res.groups[0];
+        assert_eq!(ag_only.requests.len(), 1);
+        assert_eq!(ag_only.requests[0].source, "antigravity");
+        assert_eq!(ag_only.collab_sources, vec!["antigravity", "dsh"]);
+        assert_eq!(ag_only.delegated_children.len(), 1);
+        assert_eq!(ag_only.delegated_children[0].source, "dsh");
+        assert_eq!(ag_only.delegated_children[0].sessions, 1);
 
         let _ = fs::remove_dir_all(&dir);
     }

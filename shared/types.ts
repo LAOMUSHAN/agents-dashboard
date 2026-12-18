@@ -83,6 +83,12 @@ export interface Summary {
   cacheSavingsCny: number;
   /** 出现过但没配置单价的模型列表 */
   unpricedModels: string[];
+  /** 区间内发生跨源多 Agent 协作的根会话数（仅「全部」视图非零） */
+  collabSessions?: number;
+  /** 区间内由跨源外挂/协作子智能体承接的请求数 */
+  collabOffloadedRequests?: number;
+  /** 区间内由跨源外挂/协作子智能体承接的 Token 数（input + output） */
+  collabOffloadedTokens?: number;
 }
 
 /** 趋势图分桶粒度；缺省按时间范围跨度自动推导 */
@@ -316,11 +322,17 @@ export interface RequestRow {
   errorCode?: string | null;
   errorMessage?: string | null;
   tools?: StepToolSummary[];
+  /** 跨源委托角色（如 dsh-worker:voice-act） */
+  delegationRole?: string | null;
+  /** 跨源委托任务摘要标题（如 [worker:voice-act·项目]） */
+  delegationLabel?: string | null;
 }
 
 /** 单个运行中子智能体的实时阶段详情 */
 export interface LiveSubagentStatus {
   sessionId: string;
+  /** 子智能体真实执行源（跨源协作时与主对话 source 不同） */
+  source?: string;
   agent: string | null;
   phase: "generating" | "tool" | "thinking" | "grace";
   toolName: string | null;
@@ -332,6 +344,8 @@ export interface LiveSubagentStatus {
 export interface LiveSessionStatus {
   rootSessionId: string;
   source: string;
+  /** 此刻正在活跃的参与源列表（主对话或跨源子智能体活跃时均包含） */
+  participantSources?: string[];
   mainRunning: boolean;
   /** 当前运行中的子智能体总数（含正在吐字、执行工具、思考等待与宽限期，按会话去重） */
   activeSubagents: number;
@@ -375,6 +389,23 @@ export interface RequestLogFilters {
   providers?: string[];
   project?: string;
   sessionId?: string;
+  /** true = 仅显示参与跨源多 Agent 协作的会话 */
+  collabOnly?: boolean;
+}
+
+/** 单源子视图中跨源被派发会话的派发源信息 */
+export interface DelegationParentInfo {
+  source: string;
+  sessionId: string;
+  title?: string | null;
+  role?: string | null;
+  framework?: string | null;
+}
+
+/** 单源父视图中未计入统计的外部协作源会话计数 */
+export interface DelegatedSourceCount {
+  source: string;
+  sessions: number;
 }
 
 /** 请求日志的一个分组 = 一个根会话(主会话)及其子代理会话的全部请求 */
@@ -384,6 +415,12 @@ export interface RequestGroup {
   title: string | null;
   project: string;
   requests: RequestRow[];
+  /** 参与跨源多 Agent 协作的完整有序源列表（主源在前，外挂源在后；三态视图一致） */
+  collabSources?: string[];
+  /** 单源子视图或降级独立态下的派发父对话溯源信息 */
+  delegatedFrom?: DelegationParentInfo | null;
+  /** 单源父视图中未计入本视图统计的外部协作源计数 */
+  delegatedChildren?: DelegatedSourceCount[];
 }
 
 export interface RequestLogResponse {

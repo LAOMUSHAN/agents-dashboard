@@ -502,7 +502,14 @@ export default function App() {
   const liveSources = useMemo(() => {
     const set = new Set<string>();
     for (const s of liveSummary?.sessions ?? []) {
-      if (s.source) set.add(s.source);
+      if (s.participantSources && s.participantSources.length > 0) {
+        for (const ps of s.participantSources) set.add(ps);
+      } else if (s.source) {
+        set.add(s.source);
+      }
+      for (const sub of s.subagents ?? []) {
+        if (sub.source) set.add(sub.source);
+      }
     }
     return set;
   }, [liveSummary]);
@@ -662,6 +669,7 @@ export default function App() {
                             providers={providers}
                             sourceTotals={sourceTotals}
                             onOpenUnpriced={() => openPricingSettings()}
+                            onDrillCollab={() => drillToLog({ collabOnly: true })}
                           />
                         );
                         break;
@@ -813,6 +821,10 @@ export default function App() {
                   drillFilter={logDrillFilter}
                   onUpdateDrillFilter={setLogDrillFilter}
                   onClearDrillFilter={() => setLogDrillFilter(null)}
+                  onSwitchToAllCollab={(targetSessionId) => {
+                    setSourceScope("all");
+                    drillToLog({ sessionId: targetSessionId });
+                  }}
                 />
               )}
 

@@ -90,3 +90,88 @@ export function SourceDot({
     />
   );
 }
+
+/**
+ * 多 Agent 协作叠放圆点：沿用用量明细 `-space-x-1 + ring-1 ring-card` 视觉语言，
+ * 主控源在前、协作源在后，各活跃源支持独立呼吸动效；单源时自动退化为普通 SourceDot。
+ */
+export function SourceDotStack({
+  sources,
+  activeSources,
+  breatheDurSec,
+  max = 3,
+  size = "sm",
+  title,
+  className,
+}: {
+  sources: string[];
+  activeSources?: readonly string[] | Set<string>;
+  breatheDurSec?: number;
+  max?: number;
+  size?: "sm" | "md";
+  title?: string;
+  className?: string;
+}) {
+  const unique: string[] = [];
+  for (const s of sources) {
+    if (s && !unique.includes(s)) unique.push(s);
+  }
+  const visible = unique.slice(0, max);
+  const isAct = (id: string) =>
+    activeSources instanceof Set ? activeSources.has(id) : Boolean(activeSources?.includes(id));
+
+  if (visible.length === 0) return null;
+  if (visible.length === 1) {
+    const id = visible[0];
+    return (
+      <SourceDot
+        source={id}
+        active
+        breathing={isAct(id)}
+        breatheDurSec={breatheDurSec}
+        size={size}
+        className={className}
+      />
+    );
+  }
+
+  const stackTitle =
+    title ?? `多 Agent 协作：${unique.map((id) => sourceLabel(id)).join(" + ")}`;
+
+  return (
+    <span
+      title={stackTitle}
+      className={cn("isolate inline-flex shrink-0 items-center -space-x-[2.5px]", className)}
+    >
+      {visible.map((id, idx) => {
+        const meta = sourceMeta(id);
+        const color = meta?.colorVar ?? "var(--cds-text-muted)";
+        const breathing = isAct(id);
+        const dim = size === "md" ? "size-2.5" : "size-[7.5px]";
+        return (
+          <span
+            key={id}
+            className={cn(
+              "relative inline-flex shrink-0 rounded-full bg-card ring-1 ring-card",
+              dim,
+            )}
+            style={{ zIndex: visible.length - idx }}
+          >
+            <span
+              className={cn(
+                "size-full rounded-full transition-[opacity,transform] duration-200",
+                breathing && "dot-live",
+              )}
+              style={{
+                background: color,
+                ...(breathing
+                  ? { ["--dot-dur" as string]: `${breatheDurSec ?? 2.0}s` }
+                  : { opacity: 0.94 }),
+              }}
+            />
+          </span>
+        );
+      })}
+    </span>
+  );
+}

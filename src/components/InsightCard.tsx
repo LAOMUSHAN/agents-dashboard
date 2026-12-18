@@ -4,6 +4,7 @@ import type { ModelStat, ProviderStat, Summary } from "../../shared/types";
 import { fmtCostSplit, fmtNumber, fmtPercent, fmtSpeed, fmtTokens } from "../format";
 import { sourceLabel } from "@/lib/source";
 import { StatBadge } from "./ui/stat-badge";
+import { Hint, HintText } from "./ui/hint";
 import { cn } from "@/lib/utils";
 
 type Insight = { text: string; tone?: "warn" | "info" };
@@ -14,6 +15,7 @@ export function InsightCard({
   providers,
   sourceTotals = [],
   onOpenUnpriced,
+  onDrillCollab,
 }: {
   summary: Summary | null;
   models: ModelStat[];
@@ -21,6 +23,7 @@ export function InsightCard({
   /** 按来源汇总的请求/tokens；用于在聚合视图里点明构成 */
   sourceTotals?: { id: string; requests: number; tokens: number }[];
   onOpenUnpriced?: () => void;
+  onDrillCollab?: () => void;
 }) {
   const insights = useMemo<Insight[]>(() => {
     const list: Insight[] = [];
@@ -39,6 +42,17 @@ export function InsightCard({
         )
         .join("，");
       list.push({ text: `区间内多个数据源都有用量：${parts}。` });
+    }
+
+    // 多 Agent 跨源协作分流洞察
+    const collabSessions = summary.collabSessions ?? 0;
+    const collabReqs = summary.collabOffloadedRequests ?? 0;
+    const collabTokens = summary.collabOffloadedTokens ?? 0;
+    const totalTokens = summary.inputTokens + summary.outputTokens;
+    if (collabSessions > 0 && collabReqs > 0) {
+      list.push({
+        text: `区间内有 ${fmtNumber(collabSessions)} 场多 Agent 协作，外挂子智能体承接了 ${fmtNumber(collabReqs)} 次调用（${fmtPercent(collabReqs, summary.requests)}）与 ${fmtTokens(collabTokens)} tokens（${fmtPercent(collabTokens, totalTokens)}），账本仍按各自执行源独立分账。`,
+      });
     }
 
     // 最活跃模型(按输出 tokens)
@@ -116,6 +130,34 @@ export function InsightCard({
           <span className="tabular-nums">{fmtNumber(summary.requests)} 次请求</span>
           <span className="size-0.5 rounded-full bg-border" aria-hidden />
           <span className="tabular-nums">{fmtNumber(summary.sessions)} 个会话</span>
+          {(summary.collabSessions ?? 0) > 0 && (
+            <Hint
+              openDelay={180}
+              className="w-[260px]"
+              content={
+                <HintText title="多 Agent 协作会话归并">
+                  跨源外挂子会话已归并入主控根对话计数（避免重复虚高）。共含{" "}
+                  {fmtNumber(summary.collabSessions ?? 0)} 场协作，外挂承接{" "}
+                  {fmtNumber(summary.collabOffloadedRequests ?? 0)} 次调用 /{" "}
+                  {fmtTokens(summary.collabOffloadedTokens ?? 0)} tokens。
+                </HintText>
+              }
+            >
+              {onDrillCollab ? (
+                <button
+                  type="button"
+                  onClick={onDrillCollab}
+                  className="text-clay underline-offset-2 hover:underline tabular-nums"
+                >
+                  含 {fmtNumber(summary.collabSessions ?? 0)} 场协作
+                </button>
+              ) : (
+                <span className="text-muted-foreground tabular-nums">
+                  （含 {fmtNumber(summary.collabSessions ?? 0)} 场协作）
+                </span>
+              )}
+            </Hint>
+          )}
           {summary.cacheSavings > 0 && (
             <>
               <span className="size-0.5 rounded-full bg-border" aria-hidden />

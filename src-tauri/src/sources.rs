@@ -95,8 +95,13 @@ pub fn dsh_index_path(config_dir: &Path) -> PathBuf {
     config_dir.join("dsh-index.sqlite")
 }
 
+#[allow(dead_code)]
 pub fn dsh_sessions_root() -> PathBuf {
     crate::dsh::default_sessions_root()
+}
+
+pub fn dsh_sessions_roots() -> Vec<PathBuf> {
+    crate::dsh::default_sessions_roots()
 }
 
 pub fn claude_projects_root() -> PathBuf {

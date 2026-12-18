@@ -45,6 +45,28 @@ pub fn default_sessions_root() -> PathBuf {
     home.join(".dsh/sessions")
 }
 
+/// DSH 默认多根扫描目录：桌面会话 `~/.dsh/sessions` + Headless 外挂会话 `~/.dsh/sessions-headless`。
+/// 环境变量 `DSH_SESSIONS_PATH` 显式设置时仍优先只扫该路径（兼容隔离测试与自定义单根）。
+pub fn default_sessions_roots() -> Vec<PathBuf> {
+    if let Ok(p) = std::env::var("DSH_SESSIONS_PATH") {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            return vec![PathBuf::from(trimmed)];
+        }
+    }
+    let base = std::env::var("DSH_HOME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            dirs::home_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join(".dsh")
+        });
+    vec![base.join("sessions"), base.join("sessions-headless")]
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IndexStats {
@@ -86,6 +108,7 @@ struct SessionFile {
     format: &'static str,
     size: u64,
     mtime: i64,
+    is_headless: bool,
 }
 
 struct StoredFile {
@@ -190,7 +213,7 @@ struct ParsedSession {
 }
 
 pub struct DshIndexer {
-    root: PathBuf,
+    roots: Vec<PathBuf>,
     db_path: PathBuf,
     budget: Duration,
     /// 两次增量之间的最小间隔；运行期由界面刷新触发，避免同一轮刷新反复扫盘。
@@ -278,9 +301,14 @@ pub fn ensure_tables(conn: &Connection) -> Result<(), AppError> {
 }
 
 impl DshIndexer {
+    #[allow(dead_code)]
     pub fn new(root: PathBuf, db_path: PathBuf) -> Self {
+        Self::new_multi(vec![root], db_path)
+    }
+
+    pub fn new_multi(roots: Vec<PathBuf>, db_path: PathBuf) -> Self {
         DshIndexer {
-            root,
+            roots,
             db_path,
             budget: Duration::from_millis(DEFAULT_BUDGET_MS),
             min_interval: Duration::from_secs(2),
@@ -296,12 +324,25 @@ impl DshIndexer {
         self.data_version
     }
 
+    #[allow(dead_code)]
     pub fn root(&self) -> &Path {
-        &self.root
+        self.roots
+            .first()
+            .map(PathBuf::as_path)
+            .unwrap_or_else(|| Path::new("."))
+    }
+
+    #[allow(dead_code)]
+    pub fn roots(&self) -> &[PathBuf] {
+        &self.roots
     }
 
     pub fn db_path(&self) -> &Path {
         &self.db_path
+    }
+
+    fn any_root_exists(&self) -> bool {
+        self.roots.iter().any(|r| r.exists())
     }
 
     /// 只在调用时工作：扫描文件、按 (size, mtime) 增量解析。没有后台线程。
@@ -321,7 +362,7 @@ impl DshIndexer {
         let mut conn = self.open()?;
         self.init_schema(&mut conn)?;
         self.last_run = Some(Instant::now());
-        if !self.root.exists() {
+        if !self.any_root_exists() {
             let mut stats = self.stats_with(&conn)?;
             stats.available = false;
             self.last_stats = Some(stats.clone());
@@ -447,7 +488,7 @@ impl DshIndexer {
         let conn = self.open()?;
         ensure_tables(&conn)?;
         let mut stats = self.stats_with(&conn)?;
-        if !self.root.exists() {
+        if !self.any_root_exists() {
             stats.available = false;
         }
         Ok(stats)
@@ -522,62 +563,74 @@ impl DshIndexer {
 
     fn scan(&self) -> Result<Vec<SessionFile>, AppError> {
         let mut out = Vec::new();
-        let projects = fs::read_dir(&self.root).map_err(|e| {
-            AppError::Unavailable(format!("无法读取 DSH 会话目录 {}: {e}", self.root.display()))
-        })?;
-        for project in projects {
-            let project = match project {
+        for root in &self.roots {
+            if !root.exists() {
+                continue;
+            }
+            let is_headless = root
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.to_ascii_lowercase().contains("headless"))
+                .unwrap_or(false);
+            let projects = match fs::read_dir(root) {
                 Ok(p) => p,
                 Err(_) => continue,
             };
-            if !project.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                continue;
-            }
-            let sessions = match fs::read_dir(project.path()) {
-                Ok(s) => s,
-                Err(_) => continue,
-            };
-            for session in sessions {
-                let session = match session {
+            for project in projects {
+                let project = match project {
+                    Ok(p) => p,
+                    Err(_) => continue,
+                };
+                if !project.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                    continue;
+                }
+                let sessions = match fs::read_dir(project.path()) {
                     Ok(s) => s,
                     Err(_) => continue,
                 };
-                if !session.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                    continue;
-                }
-                let mut v4: Option<PathBuf> = None;
-                let mut v0: Option<PathBuf> = None;
-                let entries = match fs::read_dir(session.path()) {
-                    Ok(e) => e,
-                    Err(_) => continue,
-                };
-                for entry in entries.flatten() {
-                    let name = entry.file_name().to_string_lossy().to_string();
-                    if !name.starts_with("session") || !name.ends_with(".jsonl.zstd") {
+                for session in sessions {
+                    let session = match session {
+                        Ok(s) => s,
+                        Err(_) => continue,
+                    };
+                    if !session.file_type().map(|t| t.is_dir()).unwrap_or(false) {
                         continue;
                     }
-                    if name.contains(".v4.") {
-                        v4 = Some(entry.path());
-                    } else {
-                        v0 = Some(entry.path());
+                    let mut v4: Option<PathBuf> = None;
+                    let mut v0: Option<PathBuf> = None;
+                    let entries = match fs::read_dir(session.path()) {
+                        Ok(e) => e,
+                        Err(_) => continue,
+                    };
+                    for entry in entries.flatten() {
+                        let name = entry.file_name().to_string_lossy().to_string();
+                        if !name.starts_with("session") || !name.ends_with(".jsonl.zstd") {
+                            continue;
+                        }
+                        if name.contains(".v4.") {
+                            v4 = Some(entry.path());
+                        } else {
+                            v0 = Some(entry.path());
+                        }
                     }
+                    let (path, format) = match (v4, v0) {
+                        (Some(p), _) => (p, "v4"),
+                        (None, Some(p)) => (p, "v0"),
+                        _ => continue,
+                    };
+                    let meta = match fs::metadata(&path) {
+                        Ok(m) => m,
+                        Err(_) => continue,
+                    };
+                    out.push(SessionFile {
+                        dir_key: session.path().to_string_lossy().to_string(),
+                        path,
+                        format,
+                        size: meta.len(),
+                        mtime: mtime_ms(&meta),
+                        is_headless,
+                    });
                 }
-                let (path, format) = match (v4, v0) {
-                    (Some(p), _) => (p, "v4"),
-                    (None, Some(p)) => (p, "v0"),
-                    _ => continue,
-                };
-                let meta = match fs::metadata(&path) {
-                    Ok(m) => m,
-                    Err(_) => continue,
-                };
-                out.push(SessionFile {
-                    dir_key: session.path().to_string_lossy().to_string(),
-                    path,
-                    format,
-                    size: meta.len(),
-                    mtime: mtime_ms(&meta),
-                });
             }
         }
         out.sort_by(|a, b| a.dir_key.cmp(&b.dir_key));
@@ -612,7 +665,7 @@ impl DshIndexer {
     }
 
     fn index_file(&self, conn: &mut Connection, file: &SessionFile) -> Result<(), AppError> {
-        let parsed = parse_session_file(&file.path)?;
+        let parsed = parse_session_file(&file.path, file.is_headless)?;
         let tx = conn.transaction()?;
         // 同一会话的 v0/v4 可能先后出现：先按 session id 清掉旧行，再整体写入
         tx.execute("DELETE FROM dsh_model_usage WHERE session_id=?1", params![parsed.id])?;
@@ -774,7 +827,7 @@ fn stream_first_token_time(stream: &[Value]) -> Option<i64> {
 }
 
 /// 解析单个会话日志。流式逐帧解压 + 逐行；尾部未写完的帧只丢弃，不报错。
-fn parse_session_file(path: &Path) -> Result<ParsedSession, AppError> {
+fn parse_session_file(path: &Path, is_headless: bool) -> Result<ParsedSession, AppError> {
     let file = fs::File::open(path)
         .map_err(|e| AppError::Unavailable(format!("无法打开 DSH 日志 {}: {e}", path.display())))?;
     let decoder = zstd::stream::read::Decoder::new(BufReader::new(file))
@@ -1085,12 +1138,18 @@ fn parse_session_file(path: &Path) -> Result<ParsedSession, AppError> {
     } else {
         "interactive".to_string()
     };
+    let (worker_agent, fallback_worker_title) =
+        extract_headless_worker_meta(first_user.as_deref(), is_headless);
     let agent = if origin.as_deref() == Some("subagent") {
         "dsh-subagent".to_string()
+    } else if let Some(wa) = worker_agent {
+        wa
     } else {
         "dsh".to_string()
     };
     let title = title
+        .filter(|t| !is_placeholder_worker_title(t))
+        .or(fallback_worker_title)
         .or_else(|| first_user.map(|t| one_line(&t, 80)))
         .or(descriptor)
         .filter(|t| !t.trim().is_empty())
@@ -1253,6 +1312,131 @@ fn one_line(text: &str, max: usize) -> String {
     } else {
         flat.chars().take(max).collect::<String>() + "…"
     }
+}
+
+/// 判断是否为 `delegate_dsh.py` 旧版占位标题，或被 DSH fallback 长度截断的半截 `[worker:...` 标题。
+fn is_placeholder_worker_title(title: &str) -> bool {
+    let t = title.trim();
+    t == "请严格读取并执行任务书文件"
+        || t.starts_with("请严格读取并执行任务书文件 ")
+        || (t.starts_with("[worker:") && !t.ends_with(']'))
+}
+
+/// 已知固定 preset（长前缀优先，避免短名误匹配）。
+const KNOWN_WORKER_PRESETS: &[&str] = &[
+    "canvas-compile",
+    "canvas-deliver",
+    "canvas-assets",
+    "media-previs",
+    "card-expand",
+    "audit-bill",
+    "voice-act",
+    "precheck",
+    "research",
+    "skills",
+    "diag",
+];
+
+fn match_known_preset(s: &str) -> Option<&'static str> {
+    for &p in KNOWN_WORKER_PRESETS {
+        if s == p
+            || s.starts_with(&format!("{p}-"))
+            || s.starts_with(&format!("{p}·"))
+            || s.starts_with(&format!("{p}]"))
+        {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// 从首条用户消息提取 headless worker 的语义 `agent`（`dsh-worker:<preset>` / `dsh-worker`）
+/// 与可读兜底标题（`[worker:<preset_or_id>·<项目名>]`），兼顾新版前缀标签与历史任务书路径。
+fn extract_headless_worker_meta(
+    first_user: Option<&str>,
+    is_headless: bool,
+) -> (Option<String>, Option<String>) {
+    let text = first_user.unwrap_or("").trim();
+
+    // 1. 新格式：首句以 `[worker:<head>·<project>]` 或 `[worker:<head>]` 开头
+    if let Some(rest) = text.strip_prefix("[worker:") {
+        if let Some(end) = rest.find(']') {
+            let inner = &rest[..end];
+            let full_tag = format!("[worker:{inner}]");
+            let head = inner.split('·').next().unwrap_or(inner).trim();
+            let agent = match match_known_preset(head) {
+                Some(p) => format!("dsh-worker:{p}"),
+                None => "dsh-worker".to_string(),
+            };
+            return (Some(agent), Some(full_tag));
+        }
+    }
+
+    // 2. 历史格式：从首条消息里的反引号任务书路径提取 preset / task_id 与项目名
+    // 例：`...\01_视频项目\20261218-黑管儿天师后半重制\.state\dsh_logs\dsh-20261218-050612-voice-act-00d7b.task.md`
+    let mut preset_found: Option<&'static str> = None;
+    let mut fallback_title: Option<String> = None;
+    if let Some(bt1) = text.find('`') {
+        let after = &text[bt1 + 1..];
+        if let Some(bt2) = after.find('`') {
+            let task_path = &after[..bt2];
+            let normalized = task_path.replace('/', "\\");
+            let fname = normalized.rsplit('\\').next().unwrap_or("");
+            if let Some(stem) = fname.strip_suffix(".task.md") {
+                if let Some(after_dsh) = stem.strip_prefix("dsh-") {
+                    // 跳过 YYYYMMDD-HHMMSS-（共 16 字节）
+                    let bytes = after_dsh.as_bytes();
+                    let tail = if bytes.len() > 16
+                        && bytes[8] == b'-'
+                        && bytes[15] == b'-'
+                        && bytes[..8].iter().all(u8::is_ascii_digit)
+                        && bytes[9..15].iter().all(u8::is_ascii_digit)
+                    {
+                        &after_dsh[16..]
+                    } else {
+                        after_dsh
+                    };
+                    preset_found = match_known_preset(tail);
+                    let head = if let Some(p) = preset_found {
+                        p.to_string()
+                    } else {
+                        // 去掉尾部 5 位随机 hex（如 -ea544）
+                        if tail.len() > 6 && tail.as_bytes()[tail.len() - 6] == b'-'
+                            && tail[tail.len() - 5..]
+                                .bytes()
+                                .all(|b| b.is_ascii_hexdigit())
+                        {
+                            tail[..tail.len() - 6].to_string()
+                        } else {
+                            tail.to_string()
+                        }
+                    };
+                    let proj = normalized
+                        .split("\\01_视频项目\\")
+                        .nth(1)
+                        .and_then(|s| s.split('\\').next())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if !head.is_empty() {
+                        fallback_title = Some(match proj {
+                            Some(p) => format!("[worker:{head}·{p}]"),
+                            None => format!("[worker:{head}]"),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    if is_headless || preset_found.is_some() || fallback_title.is_some() {
+        let agent = match preset_found {
+            Some(p) => format!("dsh-worker:{p}"),
+            None => "dsh-worker".to_string(),
+        };
+        return (Some(agent), fallback_title);
+    }
+
+    (None, None)
 }
 
 #[cfg(test)]
@@ -1652,6 +1836,77 @@ mod tests {
             .unwrap();
         assert_eq!(status, "running");
         assert_eq!(err_type, None);
+
+        drop(conn);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scans_multi_roots_and_extracts_headless_worker_title_and_preset() {
+        let dir = temp_dir("headless-multi");
+        let desktop_sess = dir.join("sessions").join("proj").join("session-desk1");
+        let hl_old = dir.join("sessions-headless").join("proj").join("session-hl1");
+        let hl_new = dir.join("sessions-headless").join("proj").join("session-hl2");
+        fs::create_dir_all(&desktop_sess).unwrap();
+        fs::create_dir_all(&hl_old).unwrap();
+        fs::create_dir_all(&hl_new).unwrap();
+
+        let desk_lines = [
+            r#"{"type":"session","version":0,"id":"session-desk1","createdAt":1000,"cwd":"C:\\proj"}"#,
+            r#"{"type":"session/title","time":1001,"data":{"title":"Desktop Chat"}}"#,
+            r#"{"type":"step/start","time":1100,"data":{"turn":1,"step":1}}"#,
+            r#"{"type":"assistant/message","time":1200,"data":{"turn":1,"step":1,"message":{"source":{"provider":"workbuddy","model":"deepseek-v4.1-flash"}},"usage":{"inputTokens":10,"outputTokens":5}}}"#,
+        ]
+        .join("\n")
+            + "\n";
+        let old_lines = [
+            r#"{"type":"session","version":0,"id":"session-hl1","createdAt":2000,"cwd":"C:\\proj"}"#,
+            r#"{"type":"session/title","time":2001,"data":{"title":"请严格读取并执行任务书文件"}}"#,
+            r#"{"type":"user/message","time":2001,"data":{"content":[{"type":"text","text":"请严格读取并执行任务书文件 `C:\\ws\\01_视频项目\\20261218-黑管儿天师\\.state\\dsh_logs\\dsh-20261218-050612-voice-act-00d7b.task.md` 中的全部任务"}]}}"#,
+            r#"{"type":"step/start","time":2100,"data":{"turn":1,"step":1}}"#,
+            r#"{"type":"assistant/message","time":2200,"data":{"turn":1,"step":1,"message":{"source":{"provider":"workbuddy","model":"deepseek-v4.1-flash"}},"usage":{"inputTokens":20,"outputTokens":10}}}"#,
+        ]
+        .join("\n")
+            + "\n";
+        let new_lines = [
+            r#"{"type":"session","version":0,"id":"session-hl2","createdAt":3000,"cwd":"C:\\proj"}"#,
+            r#"{"type":"session/title","time":3001,"data":{"title":"[worker:canvas-assets·异人之"}}"#,
+            r#"{"type":"user/message","time":3001,"data":{"content":[{"type":"text","text":"[worker:canvas-assets·异人之下] 请严格读取并执行任务书文件 `C:\\x.task.md`"}]}}"#,
+            r#"{"type":"step/start","time":3100,"data":{"turn":1,"step":1}}"#,
+            r#"{"type":"assistant/message","time":3200,"data":{"turn":1,"step":1,"message":{"source":{"provider":"workbuddy","model":"deepseek-v4.1-flash"}},"usage":{"inputTokens":30,"outputTokens":15}}}"#,
+        ]
+        .join("\n")
+            + "\n";
+
+        fs::write(desktop_sess.join("session.jsonl.zstd"), zstd::stream::encode_all(desk_lines.as_bytes(), 3).unwrap()).unwrap();
+        fs::write(hl_old.join("session.jsonl.zstd"), zstd::stream::encode_all(old_lines.as_bytes(), 3).unwrap()).unwrap();
+        fs::write(hl_new.join("session.jsonl.zstd"), zstd::stream::encode_all(new_lines.as_bytes(), 3).unwrap()).unwrap();
+
+        let index_path = dir.join("index.sqlite");
+        let mut indexer = DshIndexer::new_multi(
+            vec![dir.join("sessions"), dir.join("sessions-headless")],
+            index_path.clone(),
+        );
+        let stats = indexer.ensure_fresh(true).unwrap();
+        assert_eq!(stats.sessions, 3);
+        assert_eq!(stats.requests, 3);
+
+        let conn = Connection::open(&index_path).unwrap();
+        let rows: Vec<(String, String, String)> = conn
+            .prepare("SELECT id, title, agent FROM dsh_session ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                ("desk1".into(), "Desktop Chat".into(), "dsh".into()),
+                ("hl1".into(), "[worker:voice-act·20261218-黑管儿天师]".into(), "dsh-worker:voice-act".into()),
+                ("hl2".into(), "[worker:canvas-assets·异人之下]".into(), "dsh-worker:canvas-assets".into()),
+            ]
+        );
 
         drop(conn);
         let _ = fs::remove_dir_all(&dir);

@@ -7,6 +7,7 @@
 //! - 需要重算时，二分定位 `[from, to]` 后**单遍扫描**一次算出全部 14 个面板（含逐请求峰谷/长上下文计价），
 //!   替代原先 15 个 SQLite 连接 × 31 遍全表扫描（17.8 CPU 秒 → ~20–40 ms）。
 
+use crate::delegations::{self, CrossAgentLink, DelegationSnapshot};
 use crate::error::AppError;
 use crate::pricing;
 use crate::sources::{SourceFilter, SourceId, SourceStatus};
@@ -17,6 +18,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 pub const PART_COUNT: usize = 8;
@@ -222,6 +224,8 @@ struct PartitionData {
     raw_session_agents: Vec<Option<String>>,
     /// root_session_idx -> 带前缀根会话 id，供实时运行态汇总子智能体吞吐到主对话
     root_session_ids: Vec<String>,
+    /// 带前缀根会话 id -> root_session_idx（供跨源父会话存在性 O(1) 守卫与会话键映射）
+    root_session_index: HashMap<String, u32>,
     rows: Vec<CompactModelRow>,
     /// 尚未落库的进行中请求（独立存放，专供 token_rate 在途估算与吐字吞吐，绝不污染历史统计）
     in_flight: Vec<InFlightRow>,
@@ -244,6 +248,7 @@ impl PartitionData {
             raw_session_ids: Vec::new(),
             raw_session_agents: Vec::new(),
             root_session_ids: Vec::new(),
+            root_session_index: HashMap::new(),
             rows: Vec::new(),
             in_flight: Vec::new(),
             active_tools: Vec::new(),
@@ -550,6 +555,7 @@ impl LocalTimeCache {
 #[derive(Clone, PartialEq, Eq)]
 struct DashboardCacheKey {
     versions: [u64; PART_COUNT],
+    delegation_version: u64,
     filter: SourceFilter,
     range: Range,
     pricing_stamp: Option<(SystemTime, u64)>,
@@ -575,6 +581,8 @@ pub struct AnalyticsEngine {
     hm_live: crate::hermes::HermesLiveSnapshot,
     /// ZCode 权威子智能体运行态快照（workflow 运行节点 + 未完成 assistant 消息）
     zc_live: crate::zcode_live::ZcodeLiveSnapshot,
+    /// 跨源多 Agent 委托拓扑只读快照（变更时零分区重载）
+    delegations: Arc<DelegationSnapshot>,
 }
 
 impl AnalyticsEngine {
@@ -597,6 +605,76 @@ impl AnalyticsEngine {
             ag_live: crate::antigravity::AgLiveSnapshot::default(),
             hm_live: crate::hermes::HermesLiveSnapshot::default(),
             zc_live: crate::zcode_live::ZcodeLiveSnapshot::default(),
+            delegations: Arc::new(DelegationSnapshot::default()),
+        }
+    }
+
+    /// 注入最新的跨源多 Agent 委托拓扑快照（纯内存指针替换，零磁盘写、零分区重载）。
+    pub fn set_delegations(&mut self, snap: Arc<DelegationSnapshot>) {
+        self.delegations = snap;
+    }
+
+    /// 按带前缀根会话键查询其在对应源分区中的全局唯一 `u64` 会话键（父会话存在性守卫）。
+    fn lookup_parent_sess_key(&self, parent_source: &str, parent_root_key: &str) -> Option<u64> {
+        let target_parts: &[PartId] = match parent_source {
+            "zcode" => &[PartId::ZcodeLive, PartId::ZcodeHistory],
+            "codex" => &[PartId::Codex],
+            "dsh" => &[PartId::Dsh],
+            "claude" => &[PartId::Claude],
+            "antigravity" => &[PartId::Antigravity],
+            "hermes" => &[PartId::Hermes],
+            "mimo" => &[PartId::Mimo],
+            _ => return None,
+        };
+        for &pid in target_parts {
+            let part = &self.partitions[pid as usize];
+            if let Some(&ridx) = part.root_session_index.get(parent_root_key) {
+                return Some(((pid.source_idx() as u64) << 32) | (ridx as u64));
+            }
+        }
+        None
+    }
+
+    /// 检查跨源父根会话是否存在于已加载分区（或可选的权威实时活跃集合）中。
+    fn parent_root_exists(
+        &self,
+        parent_source: &str,
+        parent_root_key: &str,
+        ag_live_roots: Option<&HashSet<String>>,
+    ) -> bool {
+        if self
+            .lookup_parent_sess_key(parent_source, parent_root_key)
+            .is_some()
+        {
+            return true;
+        }
+        if parent_source == "antigravity" {
+            if let Some(roots) = ag_live_roots {
+                return roots.contains(parent_root_key);
+            }
+        }
+        false
+    }
+
+    /// 仅在 `SourceFilter::All` 下将已登记且父会话存在的跨源子会话解析为父根会话键。
+    fn resolve_cross_root<'a>(
+        &'a self,
+        filter: SourceFilter,
+        raw_sid: &str,
+        own_root_sid: &str,
+        ag_live_roots: Option<&HashSet<String>>,
+    ) -> Option<&'a CrossAgentLink> {
+        if filter != SourceFilter::All || self.delegations.is_empty() {
+            return None;
+        }
+        let link = self
+            .delegations
+            .get_by_child(raw_sid)
+            .or_else(|| self.delegations.get_by_child(own_root_sid))?;
+        if self.parent_root_exists(&link.parent_source, &link.parent_root_key, ag_live_roots) {
+            Some(link)
+        } else {
+            None
         }
     }
 
@@ -713,6 +791,7 @@ impl AnalyticsEngine {
 
         let key = DashboardCacheKey {
             versions,
+            delegation_version: self.delegations.version,
             filter,
             range: *range,
             pricing_stamp,
@@ -782,6 +861,9 @@ impl AnalyticsEngine {
         // ---- 全局聚合器 ----
         let mut sum_requests = 0i64;
         let mut sum_sessions: HashSet<u64> = HashSet::new();
+        let mut collab_parent_keys: HashSet<u64> = HashSet::new();
+        let mut collab_offloaded_requests = 0i64;
+        let mut collab_offloaded_tokens = 0i64;
         let mut sum_input = 0i64;
         let mut sum_output = 0i64;
         let mut sum_reasoning = 0i64;
@@ -944,6 +1026,19 @@ impl AnalyticsEngine {
             let mut local_prov_trend: HashMap<(u32, u16), SeriesAcc> = HashMap::new();
 
             let src_key_hi = (src_idx as u64) << 32;
+            // 仅「全部」视图且存在跨源关联时，为当前分区预计算 root_session_idx -> 父会话 u64 键（热循环 O(1) 零分配）
+            let cross_parent_by_root: Vec<Option<u64>> =
+                if filter == SourceFilter::All && !self.delegations.is_empty() {
+                    part.root_session_ids
+                        .iter()
+                        .map(|rid| {
+                            let link = self.delegations.get_by_child(rid)?;
+                            self.lookup_parent_sess_key(&link.parent_source, &link.parent_root_key)
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
             let st_ref = &mut src_totals[src_idx];
 
             for r in rows {
@@ -1096,6 +1191,16 @@ impl AnalyticsEngine {
 
                 // --- 其余全部指标（completed && has_session，与 FROM_CLAUSE 一致）---
                 let sess_key = src_key_hi | (r.root_session_idx as u64);
+                let cross_parent_key = cross_parent_by_root
+                    .get(r.root_session_idx as usize)
+                    .copied()
+                    .flatten();
+                let effective_sess_key = cross_parent_key.unwrap_or(sess_key);
+                if let Some(pkey) = cross_parent_key {
+                    collab_parent_keys.insert(pkey);
+                    collab_offloaded_requests += calls;
+                    collab_offloaded_tokens += row_total_tokens;
+                }
                 let (sp_dur, sp_out) = match r.duration() {
                     Some(d) if d > 0 => (d, r.output_tokens),
                     _ => (0, 0),
@@ -1119,9 +1224,9 @@ impl AnalyticsEngine {
                     tb.source_ttft_cnt[src_idx] += 1;
                 }
 
-                // summary
+                // summary（全部视图下跨源子会话归并计入父根会话，防会话数虚高；账本流量仍严格按源独立）
                 sum_requests += calls;
-                sum_sessions.insert(sess_key);
+                sum_sessions.insert(effective_sess_key);
                 sum_input += r.input_tokens;
                 sum_output += r.output_tokens;
                 sum_reasoning += r.reasoning_tokens;
@@ -1234,7 +1339,7 @@ impl AnalyticsEngine {
                 // projects（cost_rows(..., PROJECT_DIR, join_session=true) 同样仅计 has_sess）
                 let pa = &mut local_projs[r.project_idx as usize];
                 pa.requests += calls;
-                pa.sessions.insert(sess_key);
+                pa.sessions.insert(effective_sess_key);
                 pa.input += r.input_tokens;
                 pa.output += r.output_tokens;
                 pa.cache_read += r.cache_read;
@@ -1431,6 +1536,9 @@ impl AnalyticsEngine {
             cache_savings_usd: sum_savings_usd,
             cache_savings_cny: sum_savings_cny_usd * rate,
             unpriced_models: unpriced_models.iter().cloned().collect(),
+            collab_sessions: collab_parent_keys.len() as i64,
+            collab_offloaded_requests,
+            collab_offloaded_tokens,
         };
 
         let bucket_str = |bidx: u32| -> &str {
@@ -2140,6 +2248,9 @@ impl AnalyticsEngine {
             cache_savings_usd: sum_savings_usd,
             cache_savings_cny: sum_savings_cny_usd * rate,
             unpriced_models: unpriced_models.into_iter().collect(),
+            collab_sessions: 0,
+            collab_offloaded_requests: 0,
+            collab_offloaded_tokens: 0,
         })
     }
 
@@ -2177,6 +2288,7 @@ impl AnalyticsEngine {
         }
 
         struct ThreadAcc {
+            source: String,
             agent: Option<String>,
             phase: ThreadPhase,
             tool_name: Option<String>,
@@ -2191,9 +2303,11 @@ impl AnalyticsEngine {
             subagents: HashMap<String, ThreadAcc>,
         }
 
+        #[allow(clippy::too_many_arguments)]
         fn upsert_thread(
             by_root: &mut HashMap<String, RootAcc>,
-            source: &str,
+            root_source: &str,
+            thread_source: &str,
             root_sid: String,
             raw_sid: String,
             is_subagent: bool,
@@ -2205,12 +2319,13 @@ impl AnalyticsEngine {
             strict: bool,
         ) {
             let root = by_root.entry(root_sid).or_insert_with(|| RootAcc {
-                source: source.to_string(),
+                source: root_source.to_string(),
                 main: None,
                 subagents: HashMap::new(),
             });
             let slot = if is_subagent {
                 root.subagents.entry(raw_sid).or_insert(ThreadAcc {
+                    source: thread_source.to_string(),
                     agent: None,
                     phase,
                     tool_name: None,
@@ -2220,6 +2335,7 @@ impl AnalyticsEngine {
                 })
             } else {
                 root.main.get_or_insert(ThreadAcc {
+                    source: thread_source.to_string(),
                     agent: None,
                     phase,
                     tool_name: None,
@@ -2250,6 +2366,15 @@ impl AnalyticsEngine {
                 .active
                 .iter()
                 .map(|s| format!("ag:{}", s.session_id))
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        let ag_live_roots: HashSet<String> = if ag_auth_available {
+            self.ag_live
+                .active
+                .iter()
+                .map(|s| format!("ag:{}", s.root_session_id))
                 .collect()
         } else {
             HashSet::new()
@@ -2327,13 +2452,28 @@ impl AnalyticsEngine {
             } else {
                 0.0
             };
+            let thread_source = part.part_id.source().as_str();
+            let (eff_root_sid, eff_root_source, eff_is_sub, eff_agent) =
+                if let Some(link) =
+                    self.resolve_cross_root(filter, &raw_sid, root_sid, Some(&ag_live_roots))
+                {
+                    (
+                        link.parent_root_key.clone(),
+                        link.parent_source.as_str(),
+                        true,
+                        link.role.clone().or(agent),
+                    )
+                } else {
+                    (root_sid.clone(), thread_source, inf.is_subagent, agent)
+                };
             upsert_thread(
                 &mut by_root,
-                part.part_id.source().as_str(),
-                root_sid.clone(),
+                eff_root_source,
+                thread_source,
+                eff_root_sid,
                 raw_sid,
-                inf.is_subagent,
-                agent,
+                eff_is_sub,
+                eff_agent,
                 ThreadPhase::Generating,
                 None,
                 thread_tps,
@@ -2386,13 +2526,28 @@ impl AnalyticsEngine {
                     .cloned()
                     .flatten();
                 let is_sub = tool.is_subagent || raw_sid != *root_sid;
+                let thread_source = part.part_id.source().as_str();
+                let (eff_root_sid, eff_root_source, eff_is_sub, eff_agent) =
+                    if let Some(link) =
+                        self.resolve_cross_root(filter, &raw_sid, root_sid, Some(&ag_live_roots))
+                    {
+                        (
+                            link.parent_root_key.clone(),
+                            link.parent_source.as_str(),
+                            true,
+                            link.role.clone().or(agent),
+                        )
+                    } else {
+                        (root_sid.clone(), thread_source, is_sub, agent)
+                    };
                 upsert_thread(
                     &mut by_root,
-                    part.part_id.source().as_str(),
-                    root_sid.clone(),
+                    eff_root_source,
+                    thread_source,
+                    eff_root_sid,
                     raw_sid,
-                    is_sub,
-                    agent,
+                    eff_is_sub,
+                    eff_agent,
                     ThreadPhase::Tool,
                     tool_name,
                     0.0,
@@ -2414,6 +2569,7 @@ impl AnalyticsEngine {
                 };
                 upsert_thread(
                     &mut by_root,
+                    SourceId::Antigravity.as_str(),
                     SourceId::Antigravity.as_str(),
                     root_sid,
                     raw_sid,
@@ -2448,6 +2604,7 @@ impl AnalyticsEngine {
                 upsert_thread(
                     &mut by_root,
                     SourceId::Hermes.as_str(),
+                    SourceId::Hermes.as_str(),
                     root_sid,
                     raw_sid,
                     s.is_subagent,
@@ -2474,6 +2631,7 @@ impl AnalyticsEngine {
                 }
                 upsert_thread(
                     &mut by_root,
+                    SourceId::Zcode.as_str(),
                     SourceId::Zcode.as_str(),
                     format!("zc:{}", s.root_session_id),
                     format!("zc:{}", s.session_id),
@@ -2527,8 +2685,22 @@ impl AnalyticsEngine {
                 if part.part_id == PartId::ZcodeLive && is_sub && zc_auth_available {
                     continue;
                 }
-                if let Some(root) = by_root.get(root_sid) {
-                    let already_present = if is_sub {
+                let thread_source = part.part_id.source().as_str();
+                let (eff_root_sid, eff_root_source, eff_is_sub, cross_role) =
+                    if let Some(link) =
+                        self.resolve_cross_root(filter, &raw_sid, root_sid, Some(&ag_live_roots))
+                    {
+                        (
+                            link.parent_root_key.clone(),
+                            link.parent_source.as_str(),
+                            true,
+                            link.role.clone(),
+                        )
+                    } else {
+                        (root_sid.clone(), thread_source, is_sub, None)
+                    };
+                if let Some(root) = by_root.get(&eff_root_sid) {
+                    let already_present = if eff_is_sub {
                         root.subagents.contains_key(&raw_sid)
                     } else {
                         root.main.is_some()
@@ -2537,17 +2709,19 @@ impl AnalyticsEngine {
                         continue;
                     }
                 }
-                let agent = part
-                    .raw_session_agents
-                    .get(r.raw_session_idx as usize)
-                    .cloned()
-                    .flatten();
+                let agent = cross_role.or_else(|| {
+                    part.raw_session_agents
+                        .get(r.raw_session_idx as usize)
+                        .cloned()
+                        .flatten()
+                });
                 upsert_thread(
                     &mut by_root,
-                    part.part_id.source().as_str(),
-                    root_sid.clone(),
+                    eff_root_source,
+                    thread_source,
+                    eff_root_sid,
                     raw_sid,
-                    is_sub,
+                    eff_is_sub,
                     agent,
                     ThreadPhase::Grace,
                     None,
@@ -2568,6 +2742,7 @@ impl AnalyticsEngine {
                 let mut subagent_tps: BTreeMap<String, f64> = BTreeMap::new();
                 let mut generating_subagents = 0i64;
                 let mut subagents: Vec<LiveSubagentStatus> = Vec::with_capacity(root.subagents.len());
+                let mut active_extra_sources: BTreeSet<(u8, String)> = BTreeSet::new();
 
                 for (sid, t) in root.subagents {
                     live_tps += t.live_tps;
@@ -2579,14 +2754,25 @@ impl AnalyticsEngine {
                     if t.live_tps > 0.0 || t.phase == ThreadPhase::Generating {
                         subagent_tps.insert(sid.clone(), t.live_tps);
                     }
+                    if t.source != root.source {
+                        active_extra_sources.insert((delegations::source_sort_rank(&t.source), t.source.clone()));
+                    }
                     subagents.push(LiveSubagentStatus {
                         session_id: sid,
+                        source: t.source,
                         agent: t.agent,
                         phase: t.phase.as_str().to_string(),
                         tool_name: t.tool_name,
                         live_tps: t.live_tps,
                         elapsed_ms: t.elapsed_ms,
                     });
+                }
+                let mut participant_sources: Vec<String> = Vec::new();
+                if main_running || subagents.iter().any(|s| s.source == root.source) {
+                    participant_sources.push(root.source.clone());
+                }
+                for (_, s) in active_extra_sources {
+                    participant_sources.push(s);
                 }
                 subagents.sort_by(|a, b| {
                     let rank = |p: &str| match p {
@@ -2619,6 +2805,7 @@ impl AnalyticsEngine {
                 LiveSessionStatus {
                     root_session_id,
                     source: root.source,
+                    participant_sources,
                     main_running,
                     active_subagents,
                     generating_subagents,
@@ -2734,11 +2921,23 @@ impl AnalyticsEngine {
             .map(|s| s.trim().to_lowercase())
             .filter(|s| !s.is_empty());
 
+        let collab_only = filters.collab_only.unwrap_or(false);
         let live_roots: HashSet<&str> = live_summary
             .sessions
             .iter()
             .map(|s| s.root_session_id.as_str())
             .collect();
+        let ag_live_roots: HashSet<String> = if filter.includes(SourceId::Antigravity)
+            && self.ag_live.available
+        {
+            self.ag_live
+                .active
+                .iter()
+                .map(|s| format!("ag:{}", s.root_session_id))
+                .collect()
+        } else {
+            HashSet::new()
+        };
 
         // root_session_id -> (is_live, last_active_started_at)
         let mut by_root: HashMap<String, (bool, i64)> = HashMap::new();
@@ -2927,13 +3126,24 @@ impl AnalyticsEngine {
                 if rid.is_empty() {
                     continue;
                 }
-                let is_live = local_live[ri] || live_roots.contains(rid.as_str());
-                let entry = by_root.entry(rid.clone()).or_insert((false, i64::MIN));
+                // 「全部」视图下把已挂载的跨源子会话归并到父根会话（同步贡献置顶与最近活动时间）
+                let eff_rid = self
+                    .resolve_cross_root(filter, rid, rid, Some(&ag_live_roots))
+                    .map(|l| l.parent_root_key.clone())
+                    .unwrap_or_else(|| rid.clone());
+                let is_live = local_live[ri]
+                    || live_roots.contains(rid.as_str())
+                    || live_roots.contains(eff_rid.as_str());
+                let entry = by_root.entry(eff_rid).or_insert((false, i64::MIN));
                 entry.0 |= is_live;
                 if last > entry.1 {
                     entry.1 = last;
                 }
             }
+        }
+
+        if collab_only {
+            by_root.retain(|rid, _| self.delegations.has_collab_for_session(rid));
         }
 
         let total = by_root.len() as i64;
@@ -4669,9 +4879,11 @@ fn load_partition(
         }
     }
     part.root_session_ids = vec![String::new(); sessions.root_ids.len() + extra_roots.len()];
+    part.root_session_index.reserve(part.root_session_ids.len());
     for (k, &idx) in sessions.root_ids.iter().chain(extra_roots.iter()) {
         if let Some(slot) = part.root_session_ids.get_mut(idx as usize) {
             *slot = k.clone();
+            part.root_session_index.insert(k.clone(), idx);
         }
     }
 
@@ -5960,5 +6172,165 @@ mod tests {
         });
         let live = engine.query_live_sessions(SourceFilter::Zcode, now);
         assert!(live.sessions.is_empty(), "{:?}", live.sessions);
+    }
+
+    #[test]
+    fn cross_agent_delegation_merges_sessions_and_live_without_mixing_ledger() {
+        let now = 1_797_543_500_000i64;
+        let mut engine = AnalyticsEngine::new();
+
+        // Antigravity 父会话（1 次已完成调用）
+        let mut ag = PartitionData::empty(PartId::Antigravity);
+        ag.models.push("gemini-4-neon".into());
+        ag.providers.push("ag:google-gemini".into());
+        ag.agents.push(Some("main".into()));
+        ag.projects.push(r"C:\ws\AI-video-gen".into());
+        ag.raw_session_ids.push("ag:root-1".into());
+        ag.raw_session_agents.push(Some("main".into()));
+        ag.root_session_ids.push("ag:root-1".into());
+        ag.root_session_index.insert("ag:root-1".into(), 0);
+        ag.rows.push(CompactModelRow {
+            started_at: now - 40_000,
+            duration_ms: 4_000,
+            ttft_ms: 1_000,
+            input_tokens: 1_000,
+            output_tokens: 200,
+            reasoning_tokens: 0,
+            cache_read: 800,
+            cache_write: 0,
+            call_count: 1,
+            raw_session_idx: 0,
+            root_session_idx: 0,
+            project_idx: 0,
+            error_idx: NO_ERROR_IDX,
+            model_idx: 0,
+            provider_idx: 0,
+            agent_idx: 0,
+            status: STATUS_COMPLETED,
+            flags: FLAG_HAS_SESSION | FLAG_HAS_DURATION | FLAG_HAS_TTFT | FLAG_HAS_OUTPUT,
+        });
+        engine.partitions[PartId::Antigravity as usize] = ag;
+
+        // DSH 外挂子会话（1 次已完成调用 + 1 条进行中在途请求）
+        let mut dsh = PartitionData::empty(PartId::Dsh);
+        dsh.models.push("deepseek-v4.1-flash".into());
+        dsh.providers.push("dsh:workbuddy".into());
+        dsh.agents.push(Some("dsh-worker:voice-act".into()));
+        dsh.projects.push(r"C:\ws\AI-video-gen".into());
+        dsh.raw_session_ids.push("dsh:w1".into());
+        dsh.raw_session_agents.push(Some("dsh-worker:voice-act".into()));
+        dsh.root_session_ids.push("dsh:w1".into());
+        dsh.root_session_index.insert("dsh:w1".into(), 0);
+        dsh.rows.push(CompactModelRow {
+            started_at: now - 25_000,
+            duration_ms: 2_000,
+            ttft_ms: 500,
+            input_tokens: 500,
+            output_tokens: 100,
+            reasoning_tokens: 0,
+            cache_read: 400,
+            cache_write: 0,
+            call_count: 1,
+            raw_session_idx: 0,
+            root_session_idx: 0,
+            project_idx: 0,
+            error_idx: NO_ERROR_IDX,
+            model_idx: 0,
+            provider_idx: 0,
+            agent_idx: 0,
+            status: STATUS_COMPLETED,
+            flags: FLAG_HAS_SESSION | FLAG_HAS_DURATION | FLAG_HAS_TTFT | FLAG_HAS_OUTPUT,
+        });
+        dsh.in_flight.push(InFlightRow {
+            started_at: now - 4_000,
+            raw_session_idx: 0,
+            root_session_idx: 0,
+            model_idx: 0,
+            provider_idx: 0,
+            is_subagent: false,
+        });
+        engine.partitions[PartId::Dsh as usize] = dsh;
+
+        // 注入跨源委托关系
+        let links = delegations::parse_delegations_jsonl(
+            r#"{"v":1,"createdAt":1797543460000,"framework":"dsh-worker","role":"dsh-worker:voice-act","taskLabel":"[worker:voice-act·demo]","parent":{"source":"antigravity","sessionId":"root-1"},"child":{"source":"dsh","sessionId":"w1"}}"#,
+        );
+        let mut by_child = HashMap::new();
+        let mut by_parent_root: HashMap<String, Vec<CrossAgentLink>> = HashMap::new();
+        for l in links {
+            by_parent_root
+                .entry(l.parent_root_key.clone())
+                .or_default()
+                .push(l.clone());
+            by_child.insert(l.child_key.clone(), l);
+        }
+        engine.set_delegations(Arc::new(DelegationSnapshot {
+            version: 2,
+            by_child,
+            by_parent_root,
+        }));
+
+        // 1) All 视图：会话归并成 1，collab 指标准确，但 source_totals 与 token_rate 严格按真实源分账
+        let cfg = PricingConfig::default();
+        let names = HashMap::new();
+        let range = Range::default();
+        let dash_all = engine.compute_dashboard_full(
+            &range,
+            SourceFilter::All,
+            &cfg,
+            &names,
+            Some(60),
+            now,
+            vec![],
+            vec![],
+        );
+        assert_eq!(dash_all.summary.requests, 2);
+        assert_eq!(dash_all.summary.sessions, 1);
+        assert_eq!(dash_all.summary.collab_sessions, 1);
+        assert_eq!(dash_all.summary.collab_offloaded_requests, 1);
+        assert_eq!(dash_all.summary.collab_offloaded_tokens, 600);
+        let dsh_tot = dash_all
+            .source_totals
+            .iter()
+            .find(|s| s.source == "dsh")
+            .unwrap();
+        let ag_tot = dash_all
+            .source_totals
+            .iter()
+            .find(|s| s.source == "antigravity")
+            .unwrap();
+        assert_eq!((dsh_tot.requests, dsh_tot.input_tokens + dsh_tot.output_tokens), (1, 600));
+        assert_eq!((ag_tot.requests, ag_tot.input_tokens + ag_tot.output_tokens), (1, 1200));
+
+        // token_rate 在途估算严格归 dsh，不串到 antigravity
+        let tr = dash_all.token_rate.as_ref().unwrap();
+        assert_eq!(tr.in_flight_by_source.len(), 1);
+        assert_eq!(tr.in_flight_by_source[0].source, "dsh");
+
+        // 2) LiveSessionStatus 跨源联动：DSH 在途挂进 ag:root-1 作为异源 subagent
+        let live_all = engine.query_live_sessions(SourceFilter::All, now);
+        assert_eq!(live_all.sessions.len(), 1);
+        let s = &live_all.sessions[0];
+        assert_eq!(s.root_session_id, "ag:root-1");
+        assert_eq!(s.source, "antigravity");
+        assert_eq!(s.active_subagents, 1);
+        assert_eq!(s.subagents[0].source, "dsh");
+        assert_eq!(s.subagents[0].agent.as_deref(), Some("dsh-worker:voice-act"));
+        assert_eq!(s.participant_sources, vec!["dsh".to_string()]);
+
+        // 3) 单源 Antigravity 视图：严格 0 混入 DSH
+        let dash_ag = engine.compute_dashboard_full(
+            &range,
+            SourceFilter::Antigravity,
+            &cfg,
+            &names,
+            Some(60),
+            now,
+            vec![],
+            vec![],
+        );
+        assert_eq!(dash_ag.summary.requests, 1);
+        assert_eq!(dash_ag.summary.sessions, 1);
+        assert_eq!(dash_ag.summary.collab_sessions, 0);
     }
 }

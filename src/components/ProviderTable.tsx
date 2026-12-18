@@ -27,7 +27,7 @@ import { ChevronDown, ChevronRight } from "lucide-react";
 import { Panel } from "./ui/panel";
 import { Segmented } from "./ui/segmented";
 import { StatBadge } from "./ui/stat-badge";
-import { SourceDot } from "./SourceBadge";
+import { SourceDot, SourceDotStack } from "./SourceBadge";
 import { barScale, HitRatePill, MiniBar, StackBar, TtftPill } from "./ui/data-viz";
 import { Hint } from "./ui/hint";
 import {
@@ -1283,18 +1283,10 @@ export function ProviderTable({
                           <SourceDot source={r.source} active className="shrink-0" />
                         )}
                         {showSourceDot && multiSourceBadgeCount > 1 && r.bySource && (
-                          <span className="inline-flex shrink-0 items-center -space-x-1" aria-hidden>
-                            {SOURCE_ORDER.filter((id) => (r.bySource?.[id] ?? 0) > 0)
-                              .slice(0, 3)
-                              .map((id) => (
-                                <SourceDot
-                                  key={id}
-                                  source={id}
-                                  active
-                                  className="ring-1 ring-card"
-                                />
-                              ))}
-                          </span>
+                          <SourceDotStack
+                            sources={SOURCE_ORDER.filter((id) => (r.bySource?.[id] ?? 0) > 0)}
+                            max={3}
+                          />
                         )}
 
                         {hasMergedPreAgg && r.preAggItems ? (

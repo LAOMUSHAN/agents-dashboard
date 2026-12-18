@@ -186,6 +186,15 @@ pub struct Summary {
     pub cache_savings_cny: f64,
     /// 出现过但没配置单价的模型列表
     pub unpriced_models: Vec<String>,
+    /// 区间内发生跨源多 Agent 协作的根会话数（仅「全部」视图非零）
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub collab_sessions: i64,
+    /// 区间内由跨源外挂/协作子智能体承接的请求数（仅「全部」视图非零）
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub collab_offloaded_requests: i64,
+    /// 区间内由跨源外挂/协作子智能体承接的 Token 数（input + output，仅「全部」视图非零）
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub collab_offloaded_tokens: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -495,6 +504,12 @@ pub struct RequestRow {
     pub error_message: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<StepToolSummary>,
+    /// 跨源委托角色（如 `dsh-worker:voice-act`），仅跨源子行填充
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation_role: Option<String>,
+    /// 跨源委托任务摘要标题（如 `[worker:voice-act·项目]`），仅跨源子行填充
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation_label: Option<String>,
 }
 
 /// 单个运行中子智能体的实时阶段详情
@@ -502,6 +517,8 @@ pub struct RequestRow {
 #[serde(rename_all = "camelCase")]
 pub struct LiveSubagentStatus {
     pub session_id: String,
+    /// 子智能体真实执行数据源（跨源协作时可与主对话 source 不同）
+    pub source: String,
     pub agent: Option<String>,
     /// "generating" | "tool" | "thinking" | "grace"
     pub phase: String,
@@ -516,6 +533,9 @@ pub struct LiveSubagentStatus {
 pub struct LiveSessionStatus {
     pub root_session_id: String,
     pub source: String,
+    /// 此刻正在活跃的参与源列表（主对话或跨源子智能体活跃时均包含，用于双点独立呼吸）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub participant_sources: Vec<String>,
     pub main_running: bool,
     /// 当前运行中的子智能体总数（含正在吐字、执行工具、思考等待与宽限期，按会话去重）
     pub active_subagents: i64,
@@ -567,6 +587,31 @@ pub struct RequestLogFilters {
     pub providers: Option<Vec<String>>,
     pub project: Option<String>,
     pub session_id: Option<String>,
+    /// true = 仅保留参与跨源多 Agent 协作的会话
+    #[serde(default)]
+    pub collab_only: Option<bool>,
+}
+
+/// 单源子视图（如「仅 DSH」）中跨源外挂会话的派发源溯源信息
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DelegationParentInfo {
+    pub source: String,
+    pub session_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub framework: Option<String>,
+}
+
+/// 单源父视图（如「仅 Antigravity」）中未计入统计的外部协作子会话计数
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DelegatedSourceCount {
+    pub source: String,
+    pub sessions: i64,
 }
 
 /// 请求日志分组 = 一个根会话及其子代理会话的全部请求
@@ -578,6 +623,15 @@ pub struct RequestGroup {
     pub title: Option<String>,
     pub project: String,
     pub requests: Vec<RequestRow>,
+    /// 参与跨源多 Agent 协作的完整有序源列表（主源在前，外部协作源在后；三态视图保持一致）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collab_sources: Vec<String>,
+    /// 若本组自身是跨源被派发会话（单源子视图或父会话未入库降级态），记录派发父对话信息
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated_from: Option<DelegationParentInfo>,
+    /// 单源父视图中派发出去的外部源计数（只读提示，0 混入本视图统计）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delegated_children: Vec<DelegatedSourceCount>,
 }
 
 #[derive(Debug, Serialize)]

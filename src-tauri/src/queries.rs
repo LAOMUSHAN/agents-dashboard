@@ -280,6 +280,9 @@ pub fn get_summary(conn: &Connection, range: &Range, pricing_path: &std::path::P
         cache_savings_usd,
         cache_savings_cny,
         unpriced_models,
+        collab_sessions: 0,
+        collab_offloaded_requests: 0,
+        collab_offloaded_tokens: 0,
     })
 }
 
@@ -1911,6 +1914,22 @@ pub fn get_request_log_filtered(
             root_conds.push(format!("LOWER(COALESCE({PROJECT_DIR}, '')) LIKE ?"));
             root_vals.push(SqlVal::Text(pat));
         }
+        if filters.collab_only.unwrap_or(false) {
+            let has_cal: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='cross_agent_links')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false);
+            if has_cal {
+                root_conds.push(format!(
+                    "({SESSION_KEY} IN (SELECT parent_root_key FROM cross_agent_links UNION SELECT child_key FROM cross_agent_links))"
+                ));
+            } else {
+                root_conds.push("1 = 0".into());
+            }
+        }
         if let Some(q) = filters
             .search
             .as_deref()
@@ -2198,6 +2217,9 @@ pub fn get_request_log_filtered(
                 title,
                 project: base_name(&dir),
                 requests: vec![],
+                collab_sources: vec![],
+                delegated_from: None,
+                delegated_children: vec![],
             }
         })
         .collect();
@@ -2257,6 +2279,8 @@ pub fn get_request_log_filtered(
             error_code: r.error_code,
             error_message: r.error_message,
             tools: vec![],
+            delegation_role: None,
+            delegation_label: None,
         };
         if let Some(&gi) = group_index.get(&r.root_id) {
             groups[gi].requests.push(request_row);
@@ -2265,6 +2289,8 @@ pub fn get_request_log_filtered(
 
     // 仅对本页会话回填逐步骤工具调用摘要（查 tool_usage_with_session，若旧连接无此视图则静默跳过）
     enrich_step_tools(conn, &mut groups);
+    // 仅对本页 ≤15 个会话回填跨源多 Agent 协作元数据（三态视图一致圆点 + 溯源/只读提示）
+    enrich_cross_agent_meta(conn, range, &mut groups);
 
     Ok(RequestLogResponse {
         groups,
@@ -2912,6 +2938,243 @@ fn enrich_step_tools(conn: &Connection, groups: &mut [RequestGroup]) {
                 });
                 g.requests[idxs[slot]].tools = list;
             }
+        }
+    }
+}
+
+/// 查底层会话表以获取单源子视图中跨源父会话的标题（主键点查，< 0.05 ms）。
+fn lookup_session_title_by_key(conn: &Connection, prefixed_key: &str) -> Option<String> {
+    let (table, raw_id) = if let Some(r) = prefixed_key.strip_prefix("ag:") {
+        ("antigravity_session", r)
+    } else if let Some(r) = prefixed_key.strip_prefix("dsh:") {
+        ("dsh_session", r)
+    } else if let Some(r) = prefixed_key.strip_prefix("zc:") {
+        ("zcode_live_session", r)
+    } else if let Some(r) = prefixed_key.strip_prefix("cc:") {
+        ("claude_session", r)
+    } else if let Some(r) = prefixed_key.strip_prefix("cx:") {
+        ("codex_session", r)
+    } else if let Some(r) = prefixed_key.strip_prefix("hm:") {
+        ("hermes_session", r)
+    } else if let Some(r) = prefixed_key.strip_prefix("mm:") {
+        ("mimo_session", r)
+    } else {
+        return None;
+    };
+    let sql = format!("SELECT title FROM {table} WHERE id = ?1 LIMIT 1");
+    conn.query_row(&sql, [raw_id], |r| r.get::<_, Option<String>>(0))
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// 为当前页请求日志分组与子行回填跨源多 Agent 协作元数据：
+/// - `collab_sources`：在「全部 / 仅 DSH / 仅 Antigravity」三态视图下保持一致的主+协有序圆点列表；
+/// - `delegated_from`：单源子视图（或降级独立态）记录派发父对话，驱动完整「由 <Source> 派发」跳转；
+/// - `delegated_children`：单源父视图统计未计入当前账本的外部子会话数，驱动只读「↗ N <Source>」跳转；
+/// - `RequestRow.delegation_role / delegation_label`：跨源子行携带语义角色与任务标题。
+fn enrich_cross_agent_meta(conn: &Connection, range: &Range, groups: &mut [RequestGroup]) {
+    use crate::delegations::source_sort_rank;
+    use rusqlite::types::Value as SqlVal;
+    use std::collections::BTreeSet;
+
+    if groups.is_empty() {
+        return;
+    }
+    let has_cal: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='cross_agent_links')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if !has_cal {
+        return;
+    }
+
+    let mut group_ids: Vec<String> = Vec::with_capacity(groups.len());
+    let mut all_sids: HashSet<String> = HashSet::new();
+    for g in groups.iter() {
+        group_ids.push(g.session_id.clone());
+        all_sids.insert(g.session_id.clone());
+        for r in &g.requests {
+            all_sids.insert(r.session_id.clone());
+        }
+    }
+
+    #[derive(Clone)]
+    struct LinkRow {
+        child_key: String,
+        child_source: String,
+        parent_source: String,
+        parent_root_key: String,
+        framework: Option<String>,
+        role: Option<String>,
+        task_label: Option<String>,
+        created_at: i64,
+    }
+
+    let sids_vec: Vec<String> = all_sids.into_iter().collect();
+    let ph = vec!["?"; sids_vec.len()].join(",");
+    let sql = format!(
+        "SELECT child_key, child_source, parent_source, parent_root_key,
+                framework, role, task_label, created_at
+         FROM cross_agent_links
+         WHERE child_key IN ({ph}) OR parent_root_key IN ({ph})"
+    );
+    let Ok(mut stmt) = conn.prepare(&sql) else {
+        return;
+    };
+    let mut vals: Vec<SqlVal> = sids_vec.iter().map(|s| SqlVal::Text(s.clone())).collect();
+    vals.extend(sids_vec.iter().map(|s| SqlVal::Text(s.clone())));
+    let Ok(mapped) = stmt.query_map(params_from_iter(vals.iter()), |r| {
+        Ok(LinkRow {
+            child_key: r.get(0)?,
+            child_source: r.get(1)?,
+            parent_source: r.get(2)?,
+            parent_root_key: r.get(3)?,
+            framework: r.get(4)?,
+            role: r.get(5)?,
+            task_label: r.get(6)?,
+            created_at: r.get::<_, Option<i64>>(7)?.unwrap_or(0),
+        })
+    }) else {
+        return;
+    };
+
+    let mut by_child: HashMap<String, LinkRow> = HashMap::new();
+    let mut by_parent_root: HashMap<String, Vec<LinkRow>> = HashMap::new();
+    for link in mapped.flatten() {
+        by_parent_root
+            .entry(link.parent_root_key.clone())
+            .or_default()
+            .push(link.clone());
+        by_child.insert(link.child_key.clone(), link);
+    }
+    if by_child.is_empty() && by_parent_root.is_empty() {
+        return;
+    }
+
+    // 查当前 TEMP TABLE session 里实际有哪些子会话（用于精确判断是否为单源父视图）
+    let child_keys_all: Vec<String> = by_parent_root
+        .values()
+        .flatten()
+        .map(|l| l.child_key.clone())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let mut present_in_view: HashSet<String> = HashSet::new();
+    if !child_keys_all.is_empty() {
+        let cph = vec!["?"; child_keys_all.len()].join(",");
+        if let Ok(mut st) = conn.prepare(&format!("SELECT id FROM session WHERE id IN ({cph})")) {
+            let cvals: Vec<SqlVal> = child_keys_all.iter().map(|s| SqlVal::Text(s.clone())).collect();
+            if let Ok(rows) = st.query_map(params_from_iter(cvals.iter()), |r| r.get::<_, String>(0)) {
+                for id in rows.flatten() {
+                    present_in_view.insert(id);
+                }
+            }
+        }
+    }
+
+    let mut parent_title_cache: HashMap<String, Option<String>> = HashMap::new();
+    let build_ordered_sources = |primary: &str, links: &[LinkRow]| -> Vec<String> {
+        let mut extras: BTreeSet<(u8, String)> = BTreeSet::new();
+        for l in links {
+            if l.child_source != primary {
+                extras.insert((source_sort_rank(&l.child_source), l.child_source.clone()));
+            }
+        }
+        if extras.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(1 + extras.len());
+        out.push(primary.to_string());
+        for (_, s) in extras {
+            out.push(s);
+        }
+        out
+    };
+
+    for g in groups.iter_mut() {
+        // 1. 给组内跨源子行填充角色与任务标题
+        for r in g.requests.iter_mut() {
+            if let Some(link) = by_child.get(&r.session_id) {
+                r.delegation_role = link.role.clone();
+                r.delegation_label = link.task_label.clone();
+            }
+        }
+
+        // 2. 情况 A：本组作为协作父根会话（全部视图 or 单源父视图如「仅 Antigravity」）
+        if let Some(children) = by_parent_root.get(&g.session_id) {
+            // 先按时间范围过滤相关子会话（有 created_at 时落在 [from-60s, to+60s] 内，未设范围全保留）
+            let in_range: Vec<&LinkRow> = children
+                .iter()
+                .filter(|c| {
+                    if c.created_at <= 0 {
+                        return true;
+                    }
+                    let ok_from = range.from.map_or(true, |f| c.created_at >= f - 60_000);
+                    let ok_to = range.to.map_or(true, |t| c.created_at <= t + 60_000);
+                    ok_from && ok_to
+                })
+                .collect();
+            let effective: Vec<LinkRow> = if in_range.is_empty() {
+                // 若组内请求里本身已有跨源行，以实际出现为准
+                children
+                    .iter()
+                    .filter(|c| g.requests.iter().any(|r| r.session_id == c.child_key))
+                    .cloned()
+                    .collect()
+            } else {
+                in_range.into_iter().cloned().collect()
+            };
+
+            if !effective.is_empty() {
+                g.collab_sources = build_ordered_sources(&g.source, &effective);
+
+                // 统计「不在当前视图 session 表中」的异源子会话（即单源父视图下的只读外部协作提示）
+                let mut hidden_by_src: HashMap<String, HashSet<String>> = HashMap::new();
+                for c in &effective {
+                    if c.child_source != g.source && !present_in_view.contains(&c.child_key) {
+                        hidden_by_src
+                            .entry(c.child_source.clone())
+                            .or_default()
+                            .insert(c.child_key.clone());
+                    }
+                }
+                if !hidden_by_src.is_empty() {
+                    let mut list: Vec<DelegatedSourceCount> = hidden_by_src
+                        .into_iter()
+                        .map(|(source, set)| DelegatedSourceCount {
+                            source,
+                            sessions: set.len() as i64,
+                        })
+                        .collect();
+                    list.sort_by_key(|x| source_sort_rank(&x.source));
+                    g.delegated_children = list;
+                }
+            }
+            continue;
+        }
+
+        // 3. 情况 B：本组自身是跨源被派发子会话（单源子视图如「仅 DSH」或父不在库降级态）
+        if let Some(link) = by_child.get(&g.session_id) {
+            if link.parent_source != link.child_source {
+                // 与父对话保持完全一致的多源圆点顺序（主源在前、协作源在后）
+                g.collab_sources = vec![link.parent_source.clone(), link.child_source.clone()];
+            }
+            let parent_title = parent_title_cache
+                .entry(link.parent_root_key.clone())
+                .or_insert_with(|| lookup_session_title_by_key(conn, &link.parent_root_key))
+                .clone();
+            g.delegated_from = Some(DelegationParentInfo {
+                source: link.parent_source.clone(),
+                session_id: link.parent_root_key.clone(),
+                title: parent_title,
+                role: link.role.clone(),
+                framework: link.framework.clone(),
+            });
         }
     }
 }

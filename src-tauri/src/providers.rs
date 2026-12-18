@@ -121,18 +121,45 @@ pub fn load_dsh_provider_names() -> HashMap<String, String> {
     for path in files {
         parse_dsh_provider_names(&path, &mut names);
     }
+    // 补充扫描 ~/.dsh/patches/*.yml（如 headless 专用 workbuddy-headless.yml），仅补全未定义项
+    let patches_dir = dsh_home_dir().join("patches");
+    if let Ok(entries) = std::fs::read_dir(&patches_dir) {
+        let mut patch_files: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && matches!(
+                        p.extension().and_then(|e| e.to_str()),
+                        Some("yml") | Some("yaml")
+                    )
+            })
+            .collect();
+        patch_files.sort();
+        for path in patch_files {
+            let mut extra = HashMap::new();
+            parse_dsh_provider_names(&path, &mut extra);
+            for (k, v) in extra {
+                names.entry(k).or_insert(v);
+            }
+        }
+    }
     names
+}
+
+fn dsh_home_dir() -> PathBuf {
+    if let Ok(p) = std::env::var("DSH_HOME") {
+        return PathBuf::from(p);
+    }
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    home.join(".dsh")
 }
 
 fn dsh_profiles_dir() -> PathBuf {
     if let Ok(p) = std::env::var("DSH_PROFILES_DIR") {
         return PathBuf::from(p);
     }
-    if let Ok(p) = std::env::var("DSH_HOME") {
-        return PathBuf::from(p).join("profiles");
-    }
-    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-    home.join(".dsh/profiles")
+    dsh_home_dir().join("profiles")
 }
 
 fn parse_dsh_provider_names(path: &PathBuf, out: &mut HashMap<String, String>) {
