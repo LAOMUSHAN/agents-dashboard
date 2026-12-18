@@ -102,6 +102,8 @@ export interface TrendSeriesValue {
   decodeTokensPerSec: number | null;
   /** 该桶内平均首字延迟(ms)；无 TTFT 数据时为 null */
   avgTtftMs: number | null;
+  /** 该桶内缓存命中率(0–100 百分比)；总 prompt 为 0 时为 null */
+  cacheHitRate?: number | null;
   /** 原始加权速度累计量，供前端日→周/月即时归并（零后端请求） */
   speedOutputTokens?: number;
   speedDurationMs?: number;
@@ -110,6 +112,9 @@ export interface TrendSeriesValue {
   /** 原始首字累计量，供前端日→周/月即时归并后重新加权平均 */
   ttftSumMs?: number;
   ttftCount?: number;
+  /** 原始缓存读与总 prompt 累计量，供前端日→周/月即时归并及模型同名聚合后重新加权计算命中率 */
+  cacheReadTokens?: number;
+  promptTokens?: number;
 }
 
 export interface TrendPoint {

@@ -649,6 +649,8 @@ struct BucketModelRow {
     model_id: String,
     input_tokens: i64,
     output_tokens: i64,
+    cache_read_tokens: i64,
+    cache_create_tokens: i64,
     speed_duration_ms: i64,
     speed_output_tokens: i64,
     /// 配对剔除后的 Σ(总耗时−TTFT) 与 Σ输出;TTFT 缺失或差值 ≤0 的行不参与
@@ -657,6 +659,14 @@ struct BucketModelRow {
     /// 首字累计量与有效条数
     ttft_sum_ms: i64,
     ttft_count: i64,
+}
+
+fn calc_hit_rate(cache_read: i64, prompt_tokens: i64) -> Option<f64> {
+    if prompt_tokens > 0 {
+        Some(((cache_read as f64 / prompt_tokens as f64) * 100.0).clamp(0.0, 100.0))
+    } else {
+        None
+    }
 }
 
 /// SQL 片段:配对剔除后累计总速度耗时与输出，避免无耗时行（如 Hermes 批量归档）的输出拉偏总速度。
@@ -700,6 +710,8 @@ fn bucket_model_rows(
                     mu.model_id AS modelId,
                     SUM(mu.input_tokens) AS inputTokens,
                     SUM(mu.output_tokens) AS outputTokens,
+                    SUM(mu.cache_read_input_tokens) AS cacheReadTokens,
+                    SUM(mu.cache_creation_input_tokens) AS cacheCreateTokens,
                     {SPEED_SUMS},
                     {DECODE_SUMS},
                     {TTFT_SUMS}
@@ -713,12 +725,14 @@ fn bucket_model_rows(
                 model_id: r.get(1)?,
                 input_tokens: r.get::<_, Option<i64>>(2)?.unwrap_or(0),
                 output_tokens: r.get::<_, Option<i64>>(3)?.unwrap_or(0),
-                speed_duration_ms: r.get::<_, Option<i64>>(4)?.unwrap_or(0),
-                speed_output_tokens: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
-                decode_duration_ms: r.get::<_, i64>(6)?,
-                decode_output_tokens: r.get::<_, i64>(7)?,
-                ttft_sum_ms: r.get::<_, Option<i64>>(8)?.unwrap_or(0),
-                ttft_count: r.get::<_, Option<i64>>(9)?.unwrap_or(0),
+                cache_read_tokens: r.get::<_, Option<i64>>(4)?.unwrap_or(0),
+                cache_create_tokens: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
+                speed_duration_ms: r.get::<_, Option<i64>>(6)?.unwrap_or(0),
+                speed_output_tokens: r.get::<_, Option<i64>>(7)?.unwrap_or(0),
+                decode_duration_ms: r.get::<_, i64>(8)?,
+                decode_output_tokens: r.get::<_, i64>(9)?,
+                ttft_sum_ms: r.get::<_, Option<i64>>(10)?.unwrap_or(0),
+                ttft_count: r.get::<_, Option<i64>>(11)?.unwrap_or(0),
             })
         },
     )?;
@@ -837,6 +851,7 @@ pub fn get_trend(
         if tokens > 0 {
             point.by_source.insert(r.source.clone(), tokens);
         }
+        let prompt_tokens = r.input_tokens + r.cache_create_tokens.max(0);
         point.sources.insert(
             r.source.clone(),
             TokenCost {
@@ -852,12 +867,15 @@ pub fn get_trend(
                 } else {
                     None
                 },
+                cache_hit_rate: calc_hit_rate(r.cache_read_tokens, prompt_tokens),
                 speed_output_tokens: r.speed_output_tokens,
                 speed_duration_ms: r.speed_duration_ms,
                 decode_output_tokens: r.decode_output_tokens,
                 decode_duration_ms: r.decode_duration_ms,
                 ttft_sum_ms: r.ttft_sum_ms,
                 ttft_count: r.ttft_count,
+                cache_read_tokens: r.cache_read_tokens,
+                prompt_tokens,
             },
         );
         let s = speed.entry(r.bucket.clone()).or_insert((0, 0, 0, 0));
@@ -942,6 +960,7 @@ pub fn get_trend_by_model(
             .cost
             .get(&format!("{}{}{}", r.bucket, KEY_SEP, r.model_id))
             .unwrap_or(&0.0);
+        let prompt_tokens = r.input_tokens + r.cache_create_tokens.max(0);
         models.insert(
             r.model_id.clone(),
             TokenCost {
@@ -957,12 +976,15 @@ pub fn get_trend_by_model(
                 } else {
                     None
                 },
+                cache_hit_rate: calc_hit_rate(r.cache_read_tokens, prompt_tokens),
                 speed_output_tokens: r.speed_output_tokens,
                 speed_duration_ms: r.speed_duration_ms,
                 decode_output_tokens: r.decode_output_tokens,
                 decode_duration_ms: r.decode_duration_ms,
                 ttft_sum_ms: r.ttft_sum_ms,
                 ttft_count: r.ttft_count,
+                cache_read_tokens: r.cache_read_tokens,
+                prompt_tokens,
             },
         );
     }
@@ -1078,6 +1100,9 @@ pub fn get_trend_by_provider(
         } else {
             None
         };
+        acc.cache_read_tokens += r.cache_read_tokens;
+        acc.prompt_tokens += r.input_tokens + r.cache_create_tokens.max(0);
+        acc.cache_hit_rate = calc_hit_rate(acc.cache_read_tokens, acc.prompt_tokens);
         let s = speed
             .entry(r.bucket.clone())
             .or_default()
@@ -3495,6 +3520,7 @@ pub fn get_monthly_trend(conn: &Connection, range: &Range, pricing_path: &std::p
         if tokens > 0 {
             point.by_source.insert(r.source.clone(), tokens);
         }
+        let prompt_tokens = r.input_tokens + r.cache_create_tokens.max(0);
         point.sources.insert(
             r.source.clone(),
             TokenCost {
@@ -3510,12 +3536,15 @@ pub fn get_monthly_trend(conn: &Connection, range: &Range, pricing_path: &std::p
                 } else {
                     None
                 },
+                cache_hit_rate: calc_hit_rate(r.cache_read_tokens, prompt_tokens),
                 speed_output_tokens: r.speed_output_tokens,
                 speed_duration_ms: r.speed_duration_ms,
                 decode_output_tokens: r.decode_output_tokens,
                 decode_duration_ms: r.decode_duration_ms,
                 ttft_sum_ms: r.ttft_sum_ms,
                 ttft_count: r.ttft_count,
+                cache_read_tokens: r.cache_read_tokens,
+                prompt_tokens,
             },
         );
         let s = speed.entry(r.bucket.clone()).or_insert((0, 0, 0, 0));
@@ -4173,12 +4202,41 @@ mod tests {
         let by_model = get_trend_by_model(&conn, &range, &path, None).unwrap();
         assert_eq!(by_model[0].models["deepseek"].avg_ttft_ms, Some(300));
         assert_eq!(by_model[0].models["deepseek"].ttft_count, 1);
+        assert_eq!(by_model[0].models["deepseek"].cache_hit_rate, Some(0.0));
+        assert_eq!(by_model[0].models["deepseek"].prompt_tokens, 200);
+        assert_eq!(claude_src.cache_hit_rate, Some(0.0));
+        assert_eq!(claude_src.prompt_tokens, 300);
+
+        // 验证带缓存读/写时的命中率口径 = cache_read / (input + cache_create) * 100
+        conn.execute_batch(
+            "INSERT INTO model_usage(
+                session_id, status, started_at, duration_ms, time_to_first_token_ms,
+                input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens,
+                model_id, provider_id, source
+             ) VALUES
+                ('s1','completed',1764403380000,1200,350,800,100,600,200,'claude-opus','cc:anthropic','claude'),
+                ('s1','completed',1764403440000,1100,250,1000,80,900,0,'deepseek','dsh:ds','dsh');",
+        )
+        .unwrap();
+        let trend2 = get_trend(&conn, &range, &path, None).unwrap();
+        // claude: cache_read = 0 + 600 = 600, prompt = (300 + 0) + (800 + 200) = 1300
+        let claude2 = &trend2[0].sources["claude"];
+        assert_eq!(claude2.cache_read_tokens, 600);
+        assert_eq!(claude2.prompt_tokens, 1300);
+        assert!((claude2.cache_hit_rate.unwrap() - (600.0 / 1300.0 * 100.0)).abs() < 1e-9);
+
+        let by_model2 = get_trend_by_model(&conn, &range, &path, None).unwrap();
+        // deepseek: cache_read = 0 + 900 = 900, prompt = 200 + 1000 = 1200 -> 75.0%
+        let ds2 = &by_model2[0].models["deepseek"];
+        assert_eq!(ds2.cache_read_tokens, 900);
+        assert_eq!(ds2.prompt_tokens, 1200);
+        assert!((ds2.cache_hit_rate.unwrap() - 75.0).abs() < 1e-9);
 
         let projects = get_project_stats(&conn, &range, &path).unwrap();
         assert_eq!(projects.len(), 1);
-        assert_eq!(projects[0].by_source.get("claude"), Some(&500));
+        assert_eq!(projects[0].by_source.get("claude"), Some(&1400));
         assert_eq!(projects[0].by_source.get("antigravity"), Some(&500));
-        assert_eq!(projects[0].by_source.get("dsh"), Some(&250));
+        assert_eq!(projects[0].by_source.get("dsh"), Some(&1330));
         assert_eq!(
             projects[0].by_source.values().sum::<i64>(),
             projects[0].input_tokens + projects[0].output_tokens

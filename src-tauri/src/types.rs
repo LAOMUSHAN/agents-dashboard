@@ -238,6 +238,8 @@ pub struct TokenCost {
     pub decode_tokens_per_sec: Option<f64>,
     /// 该桶内平均首字延迟(ms);无 TTFT 数据时为 None
     pub avg_ttft_ms: Option<i64>,
+    /// 该桶内缓存命中率(0–100 百分比),口径 = cache_read / (input + max(cache_create, 0)) * 100;总 prompt 为 0 时为 None
+    pub cache_hit_rate: Option<f64>,
     /// 原始加权速度累计量，供前端日→周/月即时归并
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub speed_output_tokens: i64,
@@ -252,6 +254,11 @@ pub struct TokenCost {
     pub ttft_sum_ms: i64,
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub ttft_count: i64,
+    /// 原始缓存读与总 prompt 累计量，供前端日→周/月即时归并及模型同名聚合后重新加权计算命中率
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub cache_read_tokens: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub prompt_tokens: i64,
 }
 
 /// 按模型拆分的趋势点;models 覆盖该桶内出现过的所有模型

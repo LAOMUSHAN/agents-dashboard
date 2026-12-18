@@ -14,7 +14,7 @@ import {
 import type { TrendGranularity, TrendSeriesValue } from "../../shared/types";
 import { dashboardKeys, dashboardViewKey } from "../data/dashboard";
 import type { DashboardRequest } from "../data/requests";
-import { fmtCostRaw, fmtSeconds, fmtShare, fmtSpeed, fmtTokens } from "../format";
+import { fmtCostRaw, fmtHitRatePct, fmtSeconds, fmtShare, fmtSpeed, fmtTokens } from "../format";
 import { useChartPalette } from "../hooks/useChartPalette";
 import { deriveSourceShade } from "../lib/fluidBarRenderer";
 import type { MergedModelVariant } from "../lib/modelNormalize";
@@ -40,7 +40,7 @@ import { Panel } from "./ui/panel";
 import { Segmented } from "./ui/segmented";
 import { cn } from "@/lib/utils";
 
-type Metric = "tokens" | "cost" | "speed" | "decodeSpeed" | "ttft";
+type Metric = "tokens" | "cost" | "speed" | "decodeSpeed" | "ttft" | "hitRate";
 export type TrendValue = TrendSeriesValue;
 export type TrendDatum = { bucket: string; values: Record<string, TrendValue> };
 
@@ -60,11 +60,6 @@ const BASE_METRICS: { value: Metric; label: string }[] = [
   { value: "cost", label: "费用" },
   { value: "speed", label: "总速度" },
   { value: "decodeSpeed", label: "解码速度" },
-];
-
-const METRICS_WITH_TTFT: { value: Metric; label: string }[] = [
-  ...BASE_METRICS,
-  { value: "ttft", label: "首字" },
 ];
 
 function fmtTinyShare(part: number, total: number): string {
@@ -126,6 +121,7 @@ export function TrendBarChart({
   transformPoints,
   extraActions,
   showTtft = false,
+  showHitRate = false,
   onDrillToLog,
 }: {
   title: string;
@@ -143,9 +139,16 @@ export function TrendBarChart({
   extraActions?: ReactNode;
   /** 是否在指标切换器中提供「首字」折线视图 */
   showTtft?: boolean;
+  /** 是否在指标切换器中提供「命中率」折线视图 */
+  showHitRate?: boolean;
   onDrillToLog?: (filter: RequestLogDrillFilter) => void;
 }) {
-  const metrics = showTtft ? METRICS_WITH_TTFT : BASE_METRICS;
+  const metrics = useMemo(() => {
+    const list = [...BASE_METRICS];
+    if (showTtft) list.push({ value: "ttft", label: "首字" });
+    if (showHitRate) list.push({ value: "hitRate", label: "命中率" });
+    return list;
+  }, [showTtft, showHitRate]);
   const theme = useResolvedTheme();
   const palette = useChartPalette();
   const [metric, setMetric] = useState<Metric>("tokens");
@@ -397,6 +400,7 @@ export function TrendBarChart({
     return { stackOrder: order, metricTotals: totals, metricGrand: grand };
   }, [series, activePoints, metric, isBar, topSet]);
 
+  const isHitRate = metric === "hitRate";
   const fmtV =
     metric === "cost"
       ? fmtCostRaw
@@ -404,8 +408,10 @@ export function TrendBarChart({
         ? fmtTokens
         : metric === "ttft"
           ? fmtSeconds
-          : fmtSpeed;
-  const lineUnit = metric === "ttft" ? "" : " tok/s";
+          : metric === "hitRate"
+            ? fmtHitRatePct
+            : fmtSpeed;
+  const lineUnit = metric === "ttft" || metric === "hitRate" ? "" : " tok/s";
 
   // 统一静态 Canvas 玻璃分段堆叠柱数据
   const { fluidItems, peakBucket, bucketRows } = useMemo(() => {
@@ -479,7 +485,7 @@ export function TrendBarChart({
     };
   }, [isBar, activePoints, stackOrder, metric, resolveLabel, colorMap, topSet, fmtV]);
 
-  // 速度折线数据
+  // 折线数据（总速度 / 解码速度 / 首字 / 命中率）
   const lineData = useMemo(() => {
     if (isBar) return [];
     return activePoints.map((p, idx) => {
@@ -495,6 +501,9 @@ export function TrendBarChart({
         if (metric === "ttft") {
           const tv = v.avgTtftMs;
           row[key] = tv != null && Number.isFinite(tv) && tv >= 0 ? tv : null;
+        } else if (metric === "hitRate") {
+          const hv = v.cacheHitRate;
+          row[key] = hv != null && Number.isFinite(hv) && hv >= 0 ? hv : null;
         } else {
           row[key] = metric === "speed" ? v.tokensPerSec : v.decodeTokensPerSec;
         }
@@ -503,30 +512,76 @@ export function TrendBarChart({
     });
   }, [isBar, activePoints, series, metric, topSet]);
 
-  const speedPeak = useMemo(() => {
-    if (isBar) return null;
-    let bestVal = 0;
+  const { speedPeak, hasLinePoints, hitRateOverall } = useMemo(() => {
+    if (isBar) {
+      return {
+        speedPeak: null as { value: number; series: string; bucket: string } | null,
+        hasLinePoints: false,
+        hitRateOverall: null as number | null,
+      };
+    }
+    let bestVal = -1;
     let bestSeries = "";
     let bestBucket = "";
+    let anyPoint = false;
     for (const row of lineData) {
       for (const name of series) {
         if (name === OTHER) continue;
         const v = row[name];
-        if (typeof v === "number" && Number.isFinite(v) && v > bestVal) {
-          bestVal = v;
-          bestSeries = resolveLabel(name);
-          bestBucket = String(row.tipLabel ?? "");
+        if (typeof v === "number" && Number.isFinite(v)) {
+          anyPoint = true;
+          if (v > bestVal) {
+            bestVal = v;
+            bestSeries = resolveLabel(name);
+            bestBucket = String(row.tipLabel ?? "");
+          }
         }
       }
     }
-    return bestVal > 0 ? { value: bestVal, series: bestSeries, bucket: bestBucket } : null;
-  }, [isBar, lineData, series, resolveLabel]);
+    let overall: number | null = null;
+    if (metric === "hitRate") {
+      let readSum = 0;
+      let promptSum = 0;
+      for (const p of activePoints) {
+        for (const v of Object.values(p.values)) {
+          if ((v.promptTokens ?? 0) > 0) {
+            readSum += v.cacheReadTokens ?? 0;
+            promptSum += v.promptTokens ?? 0;
+          }
+        }
+      }
+      if (promptSum > 0) {
+        overall = Math.min(100, Math.max(0, (readSum / promptSum) * 100));
+      }
+    }
+    return {
+      speedPeak: bestVal >= 0 ? { value: bestVal, series: bestSeries, bucket: bestBucket } : null,
+      hasLinePoints: anyPoint,
+      hitRateOverall: overall,
+    };
+  }, [isBar, lineData, series, resolveLabel, metric, activePoints]);
 
-  const singleVal = (key: string) => lineData.filter((r: any) => r[key] != null).length === 1;
-  const dotOf = (color: string, key: string, single: boolean): ((p: any) => any) => (p: any) => {
-    const v = p.payload?.[key];
-    return single && v != null ? <circle key={p.index} cx={p.cx} cy={p.cy} r={3} fill={color} stroke="none" /> : null;
-  };
+  // 孤立点可见性：左右相邻桶均为空时绘制圆点，避免低频模型断续出现时数据点隐身
+  const isolatedDotOf = (color: string, key: string, opacity: number, radius: number): ((p: any) => any) =>
+    (p: any) => {
+      const idx: number = p.index;
+      const v = lineData[idx]?.[key];
+      if (v == null || !Number.isFinite(p.cx) || !Number.isFinite(p.cy)) return null;
+      const prev = idx > 0 ? lineData[idx - 1]?.[key] : null;
+      const next = idx < lineData.length - 1 ? lineData[idx + 1]?.[key] : null;
+      if (prev != null || next != null) return null;
+      return (
+        <circle
+          key={`${key}-${idx}`}
+          cx={p.cx}
+          cy={p.cy}
+          r={radius}
+          fill={color}
+          fillOpacity={opacity}
+          stroke="none"
+        />
+      );
+    };
 
   const leadSeries = useMemo(() => {
     if (!isBar || stackOrder.length === 0) return null;
@@ -648,6 +703,16 @@ export function TrendBarChart({
     >
       {series.length === 0 ? (
         <div className="px-2 py-12 text-center text-[13px] text-muted-foreground">暂无数据</div>
+      ) : !isBar && !hasLinePoints ? (
+        <div className="px-2 py-12 text-center text-[13px] text-muted-foreground">
+          {metric === "decodeSpeed"
+            ? "该时间范围内暂无解码速度数据"
+            : metric === "ttft"
+              ? "该时间范围内暂无首字数据"
+              : metric === "hitRate"
+                ? "该时间范围内暂无命中率数据"
+                : "该时间范围内暂无速度数据"}
+        </div>
       ) : (
         <>
           <ChartMetricsStrip>
@@ -678,6 +743,9 @@ export function TrendBarChart({
                   label="统计系列"
                   value={`${series.filter((n) => n !== OTHER).length} 项`}
                 />
+                {isHitRate && hitRateOverall != null && (
+                  <ChartMetric label="区间均值" value={fmtHitRatePct(hitRateOverall)} />
+                )}
                 {speedPeak && (
                   <ChartMetric
                     label="单桶峰值"
@@ -916,7 +984,8 @@ export function TrendBarChart({
                       }))
                       .filter(
                         (e): e is { id: string; label: string; color: string; value: number } =>
-                          e.value != null && (metric === "ttft" ? e.value >= 0 : e.value > 0),
+                          e.value != null &&
+                          (metric === "ttft" || metric === "hitRate" ? e.value >= 0 : e.value > 0),
                       )
                       .sort((a, b) => b.value - a.value);
 
@@ -947,7 +1016,9 @@ export function TrendBarChart({
                     minTickGap={24}
                   />
                   <YAxis
-                    tickFormatter={(v) => fmtV(v)}
+                    domain={isHitRate ? [0, 100] : undefined}
+                    ticks={isHitRate ? [0, 25, 50, 75, 100] : undefined}
+                    tickFormatter={(v) => (isHitRate ? `${Math.round(v)}%` : fmtV(v))}
                     tick={{ fill: palette.tick, fontSize: 11 }}
                     tickLine={false}
                     axisLine={false}
@@ -974,6 +1045,7 @@ export function TrendBarChart({
                     if (name === OTHER) return null;
                     const color = colorOfName(name);
                     const dimmed = hoveredSeries != null && hoveredSeries !== name;
+                    const opacity = dimmed ? 0.2 : 0.95;
                     return (
                       <Line
                         key={name}
@@ -982,8 +1054,9 @@ export function TrendBarChart({
                         name={resolveLabel(name)}
                         stroke={color}
                         strokeWidth={hoveredSeries === name ? 2.4 : 1.6}
-                        strokeOpacity={dimmed ? 0.2 : 0.95}
-                        dot={dotOf(color, name, singleVal(name))}
+                        strokeOpacity={opacity}
+                        dot={isolatedDotOf(color, name, opacity, hoveredSeries === name ? 3.5 : 3)}
+                        activeDot={{ r: 3.5, fill: color, stroke: "var(--cds-bg-surface)", strokeWidth: 1.5 }}
                         isAnimationActive={false}
                       />
                     );
@@ -1003,7 +1076,13 @@ export function TrendBarChart({
                 const top = Math.max(8, Math.min(110, pinnedLine.y - 12));
                 const canDrill = Boolean(onDrillToLog && pinnedLine.entries.length > 0);
                 const speedTitle =
-                  metric === "decodeSpeed" ? "解码速度" : metric === "ttft" ? "首字" : "总速度";
+                  metric === "decodeSpeed"
+                    ? "解码速度"
+                    : metric === "ttft"
+                      ? "首字"
+                      : metric === "hitRate"
+                        ? "命中率"
+                        : "总速度";
                 return (
                   <>
                     <div
@@ -1067,7 +1146,7 @@ export function TrendBarChart({
                             </div>
                           ) : (
                             <div className="mt-2 border-t border-border/50 pt-2 text-[11px] text-muted-foreground">
-                              该时段无{metric === "ttft" ? "首字" : "速度"}数据
+                              该时段无{metric === "hitRate" ? "命中率" : metric === "ttft" ? "首字" : "速度"}数据
                             </div>
                           )}
                           {canDrill && (

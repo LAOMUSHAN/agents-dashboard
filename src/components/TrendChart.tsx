@@ -14,7 +14,7 @@ import type { MonthPoint, TrendGranularity, TrendPoint } from "../../shared/type
 import { api } from "../api";
 import { dashboardKeys, dashboardViewKey } from "../data/dashboard";
 import type { DashboardRequest } from "../data/requests";
-import { fmtCostRaw, fmtSeconds, fmtShare, fmtSpeed, fmtTokens } from "../format";
+import { fmtCostRaw, fmtHitRatePct, fmtSeconds, fmtShare, fmtSpeed, fmtTokens } from "../format";
 import { useChartPalette } from "../hooks/useChartPalette";
 import {
   SOURCE_ORDER,
@@ -44,7 +44,7 @@ import { Panel } from "./ui/panel";
 import { Segmented } from "./ui/segmented";
 import { cn } from "@/lib/utils";
 
-type View = "tokens" | "cost" | "speed" | "decodeSpeed" | "ttft";
+type View = "tokens" | "cost" | "speed" | "decodeSpeed" | "ttft" | "hitRate";
 
 const SEG = [
   { value: "tokens", label: "Token" },
@@ -52,6 +52,7 @@ const SEG = [
   { value: "speed", label: "总速度" },
   { value: "decodeSpeed", label: "解码速度" },
   { value: "ttft", label: "首字" },
+  { value: "hitRate", label: "命中率" },
 ] as const;
 
 type TrendRow = (TrendPoint | MonthPoint) & {
@@ -313,26 +314,45 @@ export function TrendChart({
   }, [data, activeGrain, view]);
 
   const isTtft = view === "ttft";
-  const lineName = view === "speed" ? "总速度" : view === "decodeSpeed" ? "解码速度" : "首字";
-  const fmtLineValue = (v: number) => (isTtft ? fmtSeconds(v) : `${fmtSpeed(v)} tok/s`);
+  const isHitRate = view === "hitRate";
+  const lineName =
+    view === "speed"
+      ? "总速度"
+      : view === "decodeSpeed"
+        ? "解码速度"
+        : view === "ttft"
+          ? "首字"
+          : "命中率";
+  const fmtLineValue = (v: number) =>
+    isHitRate ? fmtHitRatePct(v) : isTtft ? fmtSeconds(v) : `${fmtSpeed(v)} tok/s`;
 
-  // 按 Agent 拆分的折线数据与顶部摘要（总速度 / 解码速度 / 首字）
-  const { speedSources, speedRows, speedPeak, speedActiveBuckets } = useMemo(() => {
+  // 按 Agent 拆分的折线数据与顶部摘要（总速度 / 解码速度 / 首字 / 命中率）
+  const { speedSources, speedRows, speedPeak, speedActiveBuckets, hitRateOverall } = useMemo(() => {
     if (isBar) {
       return {
         speedSources: [] as string[],
         speedRows: [] as Array<Record<string, string | number | null>>,
         speedPeak: null as { value: number; source: string; label: string } | null,
         speedActiveBuckets: 0,
+        hitRateOverall: null as number | null,
       };
     }
 
     const lineKey =
-      view === "speed" ? "tokensPerSec" : view === "decodeSpeed" ? "decodeTokensPerSec" : "avgTtftMs";
+      view === "speed"
+        ? "tokensPerSec"
+        : view === "decodeSpeed"
+          ? "decodeTokensPerSec"
+          : view === "ttft"
+            ? "avgTtftMs"
+            : "cacheHitRate";
+    const allowZero = view === "ttft" || view === "hitRate";
     const valid = (v: number | null | undefined): v is number =>
-      v != null && Number.isFinite(v) && (view === "ttft" ? v >= 0 : v > 0);
+      v != null && Number.isFinite(v) && (allowZero ? v >= 0 : v > 0);
 
     const activeSet = new Set<string>();
+    let totalCacheRead = 0;
+    let totalPrompt = 0;
     for (const d of data) {
       if (!d.sources) continue;
       for (const [id, stat] of Object.entries(d.sources)) {
@@ -340,11 +360,15 @@ export function TrendChart({
         if (valid(v)) {
           activeSet.add(id);
         }
+        if (view === "hitRate" && (stat.promptTokens ?? 0) > 0) {
+          totalCacheRead += stat.cacheReadTokens ?? 0;
+          totalPrompt += stat.promptTokens ?? 0;
+        }
       }
     }
     const sources = orderSources(activeSet);
 
-    let bestVal = 0;
+    let bestVal = -1;
     let bestSource = "";
     let bestLabel = "";
     let activeCount = 0;
@@ -355,13 +379,13 @@ export function TrendChart({
         tickLabel: d.tickLabel,
         tipLabel: d.tipLabel,
       };
-      let bucketHasSpeed = false;
+      let bucketHasVal = false;
       for (const id of sources) {
         const raw = d.sources?.[id]?.[lineKey];
         const v = valid(raw) ? raw : null;
         row[id] = v;
         if (v != null) {
-          bucketHasSpeed = true;
+          bucketHasVal = true;
           if (v > bestVal) {
             bestVal = v;
             bestSource = id;
@@ -369,15 +393,19 @@ export function TrendChart({
           }
         }
       }
-      if (bucketHasSpeed) activeCount += 1;
+      if (bucketHasVal) activeCount += 1;
       return row;
     });
 
     return {
       speedSources: sources,
       speedRows: rows,
-      speedPeak: bestVal > 0 ? { value: bestVal, source: bestSource, label: bestLabel } : null,
+      speedPeak: bestVal >= 0 ? { value: bestVal, source: bestSource, label: bestLabel } : null,
       speedActiveBuckets: activeCount,
+      hitRateOverall:
+        view === "hitRate" && totalPrompt > 0
+          ? Math.min(100, Math.max(0, (totalCacheRead / totalPrompt) * 100))
+          : null,
     };
   }, [isBar, data, view]);
 
@@ -450,12 +478,17 @@ export function TrendChart({
               ? "该时间范围内暂无解码速度数据"
               : view === "ttft"
                 ? "该时间范围内暂无首字数据"
-                : "该时间范围内没有速度数据"}
+                : view === "hitRate"
+                  ? "该时间范围内暂无命中率数据"
+                  : "该时间范围内没有速度数据"}
           </div>
         ) : (
           <>
             <ChartMetricsStrip>
               <ChartMetric label="统计 Agent" value={`${speedSources.length} 项`} />
+              {isHitRate && hitRateOverall != null && (
+                <ChartMetric label="区间均值" value={fmtHitRatePct(hitRateOverall)} />
+              )}
               {speedPeak && (
                 <ChartMetric
                   label="单桶峰值"
@@ -492,7 +525,7 @@ export function TrendChart({
                       }))
                       .filter(
                         (e): e is { id: string; label: string; color: string; value: number } =>
-                          e.value != null && (isTtft ? e.value >= 0 : e.value > 0),
+                          e.value != null && (isTtft || isHitRate ? e.value >= 0 : e.value > 0),
                       )
                       .sort((a, b) => b.value - a.value);
 
@@ -523,7 +556,11 @@ export function TrendChart({
                     minTickGap={24}
                   />
                   <YAxis
-                    tickFormatter={(v) => (isTtft ? fmtSeconds(v) : fmtSpeed(v))}
+                    domain={isHitRate ? [0, 100] : undefined}
+                    ticks={isHitRate ? [0, 25, 50, 75, 100] : undefined}
+                    tickFormatter={(v) =>
+                      isHitRate ? `${Math.round(v)}%` : isTtft ? fmtSeconds(v) : fmtSpeed(v)
+                    }
                     tick={{ fill: palette.tick, fontSize: 11 }}
                     tickLine={false}
                     axisLine={false}
@@ -641,7 +678,7 @@ export function TrendChart({
                             </div>
                           ) : (
                             <div className="mt-2 border-t border-border/50 pt-2 text-[11px] text-muted-foreground">
-                              该时段无{isTtft ? "首字" : "速度"}数据
+                              该时段无{isHitRate ? "命中率" : isTtft ? "首字" : "速度"}数据
                             </div>
                           )}
                           {canDrill && (

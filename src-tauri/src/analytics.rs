@@ -1213,6 +1213,7 @@ impl AnalyticsEngine {
                     _ => (0, 0),
                 };
                 let ttft_opt = r.ttft();
+                let prompt_tok = r.input_tokens + r.cache_write.max(0);
 
                 // source_totals
                 st_ref.0 += r.input_tokens;
@@ -1223,6 +1224,8 @@ impl AnalyticsEngine {
                     tb.source_ttft_sum[src_idx] += t;
                     tb.source_ttft_cnt[src_idx] += 1;
                 }
+                tb.source_cache_read[src_idx] += r.cache_read;
+                tb.source_prompt_tokens[src_idx] += prompt_tok;
 
                 // summary（全部视图下跨源子会话归并计入父根会话，防会话数虚高；账本流量仍严格按源独立）
                 sum_requests += calls;
@@ -1273,6 +1276,8 @@ impl AnalyticsEngine {
                     mb.source_ttft_sum[src_idx] += t;
                     mb.source_ttft_cnt[src_idx] += 1;
                 }
+                mb.source_cache_read[src_idx] += r.cache_read;
+                mb.source_prompt_tokens[src_idx] += prompt_tok;
 
                 // model_trend
                 let mt = local_model_trend.entry((bucket_idx, r.model_idx)).or_default();
@@ -1286,6 +1291,8 @@ impl AnalyticsEngine {
                     mt.ttft_sum += t;
                     mt.ttft_cnt += 1;
                 }
+                mt.cache_read += r.cache_read;
+                mt.prompt_tokens += prompt_tok;
 
                 // provider_trend
                 let pt = local_prov_trend
@@ -1301,6 +1308,8 @@ impl AnalyticsEngine {
                     pt.ttft_sum += t;
                     pt.ttft_cnt += 1;
                 }
+                pt.cache_read += r.cache_read;
+                pt.prompt_tokens += prompt_tok;
 
                 // models
                 let ma = &mut local_models[r.model_idx as usize];
@@ -1581,12 +1590,18 @@ impl AnalyticsEngine {
                             Some(acc.source_decode_dur[s]),
                         ),
                         avg_ttft_ms: avg_round(acc.source_ttft_sum[s], acc.source_ttft_cnt[s]),
+                        cache_hit_rate: calc_hit_rate(
+                            acc.source_cache_read[s],
+                            acc.source_prompt_tokens[s],
+                        ),
                         speed_output_tokens: acc.source_speed_out[s],
                         speed_duration_ms: acc.source_speed_dur[s],
                         decode_output_tokens: acc.source_decode_out[s],
                         decode_duration_ms: acc.source_decode_dur[s],
                         ttft_sum_ms: acc.source_ttft_sum[s],
                         ttft_count: acc.source_ttft_cnt[s],
+                        cache_read_tokens: acc.source_cache_read[s],
+                        prompt_tokens: acc.source_prompt_tokens[s],
                     },
                 );
             }
@@ -1714,12 +1729,18 @@ impl AnalyticsEngine {
                             Some(acc.source_decode_dur[s]),
                         ),
                         avg_ttft_ms: avg_round(acc.source_ttft_sum[s], acc.source_ttft_cnt[s]),
+                        cache_hit_rate: calc_hit_rate(
+                            acc.source_cache_read[s],
+                            acc.source_prompt_tokens[s],
+                        ),
                         speed_output_tokens: acc.source_speed_out[s],
                         speed_duration_ms: acc.source_speed_dur[s],
                         decode_output_tokens: acc.source_decode_out[s],
                         decode_duration_ms: acc.source_decode_dur[s],
                         ttft_sum_ms: acc.source_ttft_sum[s],
                         ttft_count: acc.source_ttft_cnt[s],
+                        cache_read_tokens: acc.source_cache_read[s],
+                        prompt_tokens: acc.source_prompt_tokens[s],
                     },
                 );
             }
@@ -3606,6 +3627,8 @@ impl AnalyticsEngine {
                     tb.source_ttft_sum[src_idx] += t;
                     tb.source_ttft_cnt[src_idx] += 1;
                 }
+                tb.source_cache_read[src_idx] += r.cache_read;
+                tb.source_prompt_tokens[src_idx] += r.input_tokens + r.cache_write.max(0);
             }
         }
 
@@ -3640,12 +3663,18 @@ impl AnalyticsEngine {
                             Some(acc.source_decode_dur[s]),
                         ),
                         avg_ttft_ms: avg_round(acc.source_ttft_sum[s], acc.source_ttft_cnt[s]),
+                        cache_hit_rate: calc_hit_rate(
+                            acc.source_cache_read[s],
+                            acc.source_prompt_tokens[s],
+                        ),
                         speed_output_tokens: acc.source_speed_out[s],
                         speed_duration_ms: acc.source_speed_dur[s],
                         decode_output_tokens: acc.source_decode_out[s],
                         decode_duration_ms: acc.source_decode_dur[s],
                         ttft_sum_ms: acc.source_ttft_sum[s],
                         ttft_count: acc.source_ttft_cnt[s],
+                        cache_read_tokens: acc.source_cache_read[s],
+                        prompt_tokens: acc.source_prompt_tokens[s],
                     },
                 );
             }
@@ -3752,6 +3781,8 @@ impl AnalyticsEngine {
                     acc.ttft_sum += t;
                     acc.ttft_cnt += 1;
                 }
+                acc.cache_read += r.cache_read;
+                acc.prompt_tokens += r.input_tokens + r.cache_write.max(0);
             }
             for ((bidx, mi), acc) in local {
                 by_idx
@@ -3859,6 +3890,8 @@ impl AnalyticsEngine {
                     acc.ttft_sum += t;
                     acc.ttft_cnt += 1;
                 }
+                acc.cache_read += r.cache_read;
+                acc.prompt_tokens += r.input_tokens + r.cache_write.max(0);
             }
             for ((bidx, pri), acc) in local {
                 by_idx
@@ -4101,6 +4134,8 @@ struct TrendBucketAcc {
     source_decode_dur: [i64; 7],
     source_ttft_sum: [i64; 7],
     source_ttft_cnt: [i64; 7],
+    source_cache_read: [i64; 7],
+    source_prompt_tokens: [i64; 7],
 }
 
 #[derive(Default)]
@@ -4124,6 +4159,16 @@ struct MonthBucketAcc {
     source_decode_dur: [i64; 7],
     source_ttft_sum: [i64; 7],
     source_ttft_cnt: [i64; 7],
+    source_cache_read: [i64; 7],
+    source_prompt_tokens: [i64; 7],
+}
+
+fn calc_hit_rate(cache_read: i64, prompt_tokens: i64) -> Option<f64> {
+    if prompt_tokens > 0 {
+        Some(((cache_read as f64 / prompt_tokens as f64) * 100.0).clamp(0.0, 100.0))
+    } else {
+        None
+    }
 }
 
 #[derive(Default, Clone)]
@@ -4137,6 +4182,8 @@ struct SeriesAcc {
     decode_dur: i64,
     ttft_sum: i64,
     ttft_cnt: i64,
+    cache_read: i64,
+    prompt_tokens: i64,
 }
 
 impl SeriesAcc {
@@ -4150,6 +4197,8 @@ impl SeriesAcc {
         self.decode_dur += other.decode_dur;
         self.ttft_sum += other.ttft_sum;
         self.ttft_cnt += other.ttft_cnt;
+        self.cache_read += other.cache_read;
+        self.prompt_tokens += other.prompt_tokens;
     }
 
     fn into_token_cost(self) -> TokenCost {
@@ -4159,12 +4208,15 @@ impl SeriesAcc {
             tokens_per_sec: weighted_tokens_per_sec(self.speed_out, Some(self.speed_dur)),
             decode_tokens_per_sec: weighted_tokens_per_sec(self.decode_out, Some(self.decode_dur)),
             avg_ttft_ms: avg_round(self.ttft_sum, self.ttft_cnt),
+            cache_hit_rate: calc_hit_rate(self.cache_read, self.prompt_tokens),
             speed_output_tokens: self.speed_out,
             speed_duration_ms: self.speed_dur,
             decode_output_tokens: self.decode_out,
             decode_duration_ms: self.decode_dur,
             ttft_sum_ms: self.ttft_sum,
             ttft_count: self.ttft_cnt,
+            cache_read_tokens: self.cache_read,
+            prompt_tokens: self.prompt_tokens,
         }
     }
 }

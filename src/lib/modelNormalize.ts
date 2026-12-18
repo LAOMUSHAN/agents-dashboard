@@ -213,6 +213,10 @@ export function avgTtftFromSums(ttftSumMs: number, ttftCount: number): number | 
   return ttftCount > 0 ? Math.round(ttftSumMs / ttftCount) : null;
 }
 
+export function hitRateFromSums(cacheReadTokens: number, promptTokens: number): number | null {
+  return promptTokens > 0 ? Math.min(100, Math.max(0, (cacheReadTokens / promptTokens) * 100)) : null;
+}
+
 export function mergeTrendSeriesValue(target: TrendSeriesValue, add: TrendSeriesValue): void {
   target.tokens += add.tokens;
   target.cost += add.cost;
@@ -222,15 +226,20 @@ export function mergeTrendSeriesValue(target: TrendSeriesValue, add: TrendSeries
   const decDur = (target.decodeDurationMs ?? 0) + (add.decodeDurationMs ?? 0);
   const ttftSum = (target.ttftSumMs ?? 0) + (add.ttftSumMs ?? 0);
   const ttftCnt = (target.ttftCount ?? 0) + (add.ttftCount ?? 0);
+  const cacheRead = (target.cacheReadTokens ?? 0) + (add.cacheReadTokens ?? 0);
+  const promptTok = (target.promptTokens ?? 0) + (add.promptTokens ?? 0);
   target.speedOutputTokens = spOut;
   target.speedDurationMs = spDur;
   target.decodeOutputTokens = decOut;
   target.decodeDurationMs = decDur;
   target.ttftSumMs = ttftSum;
   target.ttftCount = ttftCnt;
+  target.cacheReadTokens = cacheRead;
+  target.promptTokens = promptTok;
   target.tokensPerSec = weightedSpeedFromSums(spOut, spDur);
   target.decodeTokensPerSec = weightedSpeedFromSums(decOut, decDur);
   target.avgTtftMs = avgTtftFromSums(ttftSum, ttftCnt);
+  target.cacheHitRate = hitRateFromSums(cacheRead, promptTok);
 }
 
 export interface MergedModelVariant {
@@ -294,12 +303,15 @@ export function aggregateModelTrendPoints(
           tokensPerSec: null,
           decodeTokensPerSec: null,
           avgTtftMs: null,
+          cacheHitRate: null,
           speedOutputTokens: 0,
           speedDurationMs: 0,
           decodeOutputTokens: 0,
           decodeDurationMs: 0,
           ttftSumMs: 0,
           ttftCount: 0,
+          cacheReadTokens: 0,
+          promptTokens: 0,
         };
         values[key] = cur;
       }

@@ -223,6 +223,16 @@ export function fmtHitRate(cacheRead: number, input: number, cacheWrite = 0): st
   return `${((cacheRead / total) * 100).toFixed(1)}%`;
 }
 
+/** 格式化 0–100 百分比口径的命中率（99.99% 附近向下保留两位，避免误四舍五入成 100.0%） */
+export function fmtHitRatePct(pct: number | null | undefined): string {
+  if (pct == null || !Number.isFinite(pct) || pct < 0) return "-";
+  const clamped = Math.min(100, pct);
+  if (clamped >= 99.99 && clamped < 100) {
+    return `${(Math.floor(clamped * 100) / 100).toFixed(2)}%`;
+  }
+  return `${clamped.toFixed(1)}%`;
+}
+
 const pad = (n: number) => String(n).padStart(2, "0");
 
 /** 趋势图分桶键 → 展示标签 */

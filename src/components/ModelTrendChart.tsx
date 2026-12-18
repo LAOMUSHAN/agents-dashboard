@@ -114,6 +114,7 @@ export function ModelTrendChart({
       fetchByGranularity={fetchByGranularity}
       transformPoints={transformPoints}
       showTtft
+      showHitRate
       onDrillToLog={onDrillToLog}
       extraActions={
         <Segmented value={grouping} options={GROUPING_OPTIONS} onChange={setGrouping} />

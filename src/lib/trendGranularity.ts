@@ -422,6 +422,10 @@ function weightedSpeed(outputTokens: number, durationMs: number): number | null 
   return durationMs > 0 ? outputTokens / (durationMs / 1000) : null;
 }
 
+function weightedHitRate(cacheReadTokens: number, promptTokens: number): number | null {
+  return promptTokens > 0 ? Math.min(100, Math.max(0, (cacheReadTokens / promptTokens) * 100)) : null;
+}
+
 function mergeSeriesValue(acc: TrendSeriesValue, add: TrendSeriesValue): void {
   acc.tokens += add.tokens;
   acc.cost += add.cost;
@@ -431,15 +435,20 @@ function mergeSeriesValue(acc: TrendSeriesValue, add: TrendSeriesValue): void {
   const decDur = (acc.decodeDurationMs ?? 0) + (add.decodeDurationMs ?? 0);
   const ttftSum = (acc.ttftSumMs ?? 0) + (add.ttftSumMs ?? 0);
   const ttftCnt = (acc.ttftCount ?? 0) + (add.ttftCount ?? 0);
+  const cacheRead = (acc.cacheReadTokens ?? 0) + (add.cacheReadTokens ?? 0);
+  const promptTok = (acc.promptTokens ?? 0) + (add.promptTokens ?? 0);
   acc.speedOutputTokens = spOut;
   acc.speedDurationMs = spDur;
   acc.decodeOutputTokens = decOut;
   acc.decodeDurationMs = decDur;
   acc.ttftSumMs = ttftSum;
   acc.ttftCount = ttftCnt;
+  acc.cacheReadTokens = cacheRead;
+  acc.promptTokens = promptTok;
   acc.tokensPerSec = weightedSpeed(spOut, spDur);
   acc.decodeTokensPerSec = weightedSpeed(decOut, decDur);
   acc.avgTtftMs = ttftCnt > 0 ? Math.round(ttftSum / ttftCnt) : null;
+  acc.cacheHitRate = weightedHitRate(cacheRead, promptTok);
 }
 
 /**
@@ -509,8 +518,11 @@ export function rollupTrendPoints(
             tokensPerSec: null,
             decodeTokensPerSec: null,
             avgTtftMs: null,
+            cacheHitRate: null,
             ttftSumMs: 0,
             ttftCount: 0,
+            cacheReadTokens: 0,
+            promptTokens: 0,
           };
           cur.sources![s] = sc;
         }
@@ -549,8 +561,11 @@ export function rollupTrendSeries(
           tokensPerSec: null,
           decodeTokensPerSec: null,
           avgTtftMs: null,
+          cacheHitRate: null,
           ttftSumMs: 0,
           ttftCount: 0,
+          cacheReadTokens: 0,
+          promptTokens: 0,
         };
         cur.values[name] = sv;
       }
