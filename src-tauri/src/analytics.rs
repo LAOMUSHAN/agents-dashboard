@@ -2344,13 +2344,16 @@ impl AnalyticsEngine {
                     strict: false,
                 })
             };
-            if phase > slot.phase {
+            let upgraded = phase > slot.phase;
+            if upgraded {
                 slot.phase = phase;
             }
             if slot.agent.is_none() && agent.is_some() {
                 slot.agent = agent;
             }
-            if tool_name.is_some() && (slot.tool_name.is_none() || phase >= ThreadPhase::Tool) {
+            if tool_name.is_some()
+                && (upgraded || (phase == slot.phase && slot.tool_name.is_none()))
+            {
                 slot.tool_name = tool_name;
             }
             slot.live_tps += live_tps;
@@ -2557,7 +2560,7 @@ impl AnalyticsEngine {
             }
         }
 
-        // Step C: Antigravity 权威运行态（覆盖未吐字/思考等首字/刚启动子智能体，10/10 零漏算）
+        // Step C: Antigravity 权威运行态（覆盖未吐字/思考等首字/后台命令等待/刚启动子智能体，10/10 零漏算）
         if ag_auth_available {
             for s in &self.ag_live.active {
                 let raw_sid = format!("ag:{}", s.session_id);
@@ -2567,6 +2570,16 @@ impl AnalyticsEngine {
                 } else {
                     0
                 };
+                let (phase, tool_name) = if s.background_task_count > 1 {
+                    (
+                        ThreadPhase::Tool,
+                        Some(format!("{} 个后台命令", s.background_task_count)),
+                    )
+                } else if s.background_task_count == 1 {
+                    (ThreadPhase::Tool, Some("后台命令".to_string()))
+                } else {
+                    (ThreadPhase::Thinking, None)
+                };
                 upsert_thread(
                     &mut by_root,
                     SourceId::Antigravity.as_str(),
@@ -2575,8 +2588,8 @@ impl AnalyticsEngine {
                     raw_sid,
                     s.is_subagent,
                     s.agent.clone(),
-                    ThreadPhase::Thinking,
-                    None,
+                    phase,
+                    tool_name,
                     0.0,
                     elapsed,
                     true,
@@ -5913,7 +5926,7 @@ mod tests {
             is_subagent: false,
         });
 
-        // 注入 Antigravity 权威快照：10 个子智能体 + 1 个主对话全 RUNNING，just-finished 已 IDLE
+        // 注入 Antigravity 权威快照：10 个子智能体 + 1 个主对话全 RUNNING + 2 个后台命令等待主对话，just-finished 已 IDLE
         let mut ag_active = Vec::new();
         for i in 1..=10 {
             ag_active.push(crate::antigravity::AgLiveSession {
@@ -5922,6 +5935,7 @@ mod tests {
                 is_subagent: true,
                 agent: Some(format!("analyst-{i}")),
                 last_activity_ms: now - 2_000,
+                background_task_count: 0,
             });
         }
         ag_active.push(crate::antigravity::AgLiveSession {
@@ -5930,6 +5944,24 @@ mod tests {
             is_subagent: false,
             agent: None,
             last_activity_ms: now - 5_000,
+            // 即使同时存在后台任务，也不应覆盖 active_tools 给出的具体工具名 `run_command`
+            background_task_count: 1,
+        });
+        ag_active.push(crate::antigravity::AgLiveSession {
+            session_id: "bg-cmd-single".into(),
+            root_session_id: "bg-cmd-single".into(),
+            is_subagent: false,
+            agent: None,
+            last_activity_ms: now - 12_000,
+            background_task_count: 1,
+        });
+        ag_active.push(crate::antigravity::AgLiveSession {
+            session_id: "bg-cmd-multi".into(),
+            root_session_id: "bg-cmd-multi".into(),
+            is_subagent: false,
+            agent: None,
+            last_activity_ms: now - 20_000,
+            background_task_count: 2,
         });
         engine.set_ag_live(crate::antigravity::AgLiveSnapshot {
             available: true,
@@ -5937,12 +5969,12 @@ mod tests {
             summaries_mtime_ms: now - 1_000,
         });
 
-        // 1) 请求日志运行态：全部 10 子 + 1 主，just-finished 立刻收口
+        // 1) 请求日志运行态：全部 10 子 + 3 主（含 2 个后台命令等待），just-finished 立刻收口
         let live = engine.query_live_sessions(SourceFilter::Antigravity, now);
-        assert_eq!(live.active_conversations, 2);
-        assert_eq!(live.main_active_count, 1);
+        assert_eq!(live.active_conversations, 4);
+        assert_eq!(live.main_active_count, 3);
         assert_eq!(live.subagent_active_count, 10);
-        assert_eq!(live.total_active_threads, 11);
+        assert_eq!(live.total_active_threads, 13);
         assert!(live.sessions.iter().all(|s| s.root_session_id != "ag:just-finished"));
 
         let swarm = live
@@ -5970,7 +6002,29 @@ mod tests {
         assert_eq!(tool_main.main_tool_name.as_deref(), Some("run_command"));
         assert!(!tool_main.is_grace);
 
-        // 2) 顶栏 Token 流速完全不受 active_tools / ag_live 污染：in_flight 严格只有 4 条
+        let bg_single = live
+            .sessions
+            .iter()
+            .find(|s| s.root_session_id == "ag:bg-cmd-single")
+            .unwrap();
+        assert!(bg_single.main_running);
+        assert_eq!(bg_single.main_phase, "tool");
+        assert_eq!(bg_single.main_tool_name.as_deref(), Some("后台命令"));
+        assert_eq!(bg_single.live_tps, 0.0);
+        assert!(!bg_single.is_grace);
+
+        let bg_multi = live
+            .sessions
+            .iter()
+            .find(|s| s.root_session_id == "ag:bg-cmd-multi")
+            .unwrap();
+        assert!(bg_multi.main_running);
+        assert_eq!(bg_multi.main_phase, "tool");
+        assert_eq!(bg_multi.main_tool_name.as_deref(), Some("2 个后台命令"));
+        assert_eq!(bg_multi.live_tps, 0.0);
+        assert!(!bg_multi.is_grace);
+
+        // 2) 顶栏 Token 流速完全不受 active_tools / ag_live 后台命令污染：in_flight 严格只有 4 条
         let rate = engine.compute_token_rate(SourceFilter::Antigravity, 30, now);
         assert_eq!(rate.in_flight_requests, 4);
     }
