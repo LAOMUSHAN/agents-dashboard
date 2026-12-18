@@ -202,31 +202,27 @@ export function HitRatePill({
   read,
   input,
   write = 0,
+  size = "md",
 }: {
   read: number;
   input: number;
   write?: number;
+  /** sm = 卡片明细行；md = 表格单元；lg = 卡片主数字 */
+  size?: PillSize;
 }) {
   const total = input + Math.max(write, 0);
   if (total <= 0) return <span className="text-[11px] text-muted-foreground">—</span>;
-  const rate = read / total;
-  // 接近 100% 时保留两位并向下取整，避免 99.99% 被四舍五入成 100.0% 而看不出未命中部分
-  const pct =
-    rate >= 0.9999
-      ? (Math.floor(rate * 10000) / 100).toFixed(2)
-      : (rate * 100).toFixed(1);
-  // 色阶按展示值判定，避免 89.96% 显示成 90.0% 却仍标黄
-  const shown = Number(pct);
-  const tone =
-    shown >= 90 ? "text-success bg-success/10" : shown >= 80 ? "text-warn bg-warn/10" : "text-danger bg-danger/10";
+  const pct = fmtHitPct(read / total);
+  const tone = TONE_CLASS[hitTone(Number(pct) / 100)];
   return (
     <span
       className={cn(
-        "inline-flex items-center gap-1 rounded-full px-1.5 py-px text-[11px] font-medium tabular-nums",
+        "inline-flex items-center gap-1 rounded-full font-medium tabular-nums",
+        PILL_SIZE[size],
         tone,
       )}
     >
-      <span className="size-1 rounded-full bg-current opacity-70" />
+      <span className={cn("rounded-full bg-current opacity-70", size === "lg" ? "size-1.5" : "size-1")} />
       {pct}%
     </span>
   );
@@ -239,29 +235,65 @@ export function HitRatePill({
 export function TtftPill({
   ms,
   label,
+  size = "md",
 }: {
   ms: number | null | undefined;
   label?: string;
+  /** sm = 卡片明细行；md = 表格单元；lg = 卡片主数字 */
+  size?: PillSize;
 }) {
   if (ms == null || !Number.isFinite(ms)) {
     return <span className="text-[11px] text-muted-foreground">—</span>;
   }
-  // 按展示的 0.1s 精度判定色阶，避免 5001ms 显示 5.0s 却标黄
-  const shownSec = Math.round((ms / 1000) * 10) / 10;
-  const tone =
-    shownSec <= 5
-      ? "text-success bg-success/10"
-      : shownSec <= 10
-        ? "text-warn bg-warn/10"
-        : "text-danger bg-danger/10";
   return (
     <span
       className={cn(
-        "inline-flex items-center rounded-full px-2 py-px text-[11px] font-medium tabular-nums",
-        tone,
+        "inline-flex items-center rounded-full font-medium tabular-nums",
+        PILL_SIZE[size],
+        size === "md" && "px-2",
+        TONE_CLASS[ttftTone(ms)],
       )}
     >
       {label ?? fmtSeconds(ms)}
     </span>
   );
+}
+
+export type PillSize = "sm" | "md" | "lg";
+export type StatusTone = "success" | "warn" | "danger";
+
+const PILL_SIZE: Record<PillSize, string> = {
+  sm: "px-1.5 py-0 text-[10.5px]",
+  md: "px-1.5 py-px text-[11px]",
+  lg: "px-2.5 py-0.5 text-[15px] font-semibold",
+};
+
+const TONE_CLASS: Record<StatusTone, string> = {
+  success: "text-success bg-success/10",
+  warn: "text-warn bg-warn/10",
+  danger: "text-danger bg-danger/10",
+};
+
+/** 状态色的 CSS 变量（微型条、圆点等非药丸场景用） */
+export const TONE_COLOR: Record<StatusTone, string> = {
+  success: "var(--color-success)",
+  warn: "var(--color-warn)",
+  danger: "var(--color-danger)",
+};
+
+/** 命中率展示值：接近 100% 时保留两位并向下取整，避免 99.99% 被四舍五入成 100.0% */
+export function fmtHitPct(rate: number): string {
+  return rate >= 0.9999 ? (Math.floor(rate * 10000) / 100).toFixed(2) : (rate * 100).toFixed(1);
+}
+
+/** 命中率色阶：≥90% 绿 / 80–90% 黄 / <80% 红，按展示值判定（89.96% 显示 90.0% 即标绿） */
+export function hitTone(rate: number): StatusTone {
+  const shown = Number(fmtHitPct(rate));
+  return shown >= 90 ? "success" : shown >= 80 ? "warn" : "danger";
+}
+
+/** 首字色阶：≤5s 绿 / 5–10s 黄 / >10s 红，按展示的 0.1s 精度判定 */
+export function ttftTone(ms: number): StatusTone {
+  const shownSec = Math.round((ms / 1000) * 10) / 10;
+  return shownSec <= 5 ? "success" : shownSec <= 10 ? "warn" : "danger";
 }

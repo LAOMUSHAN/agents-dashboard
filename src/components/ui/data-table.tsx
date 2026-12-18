@@ -36,17 +36,20 @@ export function EmptyDash({ className }: { className?: string }) {
 /**
  * 分币种费用单元：单币种单行显示；双币种（人民币 + 美元）自动紧凑双行右对齐堆叠，
  * 与同行的「耗时/首 tok」「速度/解码」行高完全齐平，避免横向撑宽或撞列。
+ * `primary` 指定双币种时排在上行（主色）的币种，默认人民币在前；请求日志按主智能体模型的计价币种传入。
  */
 export function SplitCost({
   usd,
   cny,
   singleCost,
   singleCurrency,
+  primary = "cny",
 }: {
   usd?: number;
   cny?: number;
   singleCost?: number;
   singleCurrency?: string | null;
+  primary?: "usd" | "cny";
 }) {
   if (singleCost !== undefined) {
     return <span>{fmtCostIn(singleCost, singleCurrency)}</span>;
@@ -55,10 +58,12 @@ export function SplitCost({
   const c = cny ?? 0;
   if (c === 0) return <span>{fmtAmount(u, "usd")}</span>;
   if (u === 0) return <span>{fmtAmount(c, "cny")}</span>;
+  const [top, bottom] =
+    primary === "usd" ? [fmtAmount(u, "usd"), fmtAmount(c, "cny")] : [fmtAmount(c, "cny"), fmtAmount(u, "usd")];
   return (
     <div className="flex flex-col items-end leading-tight tabular-nums">
-      <span>{fmtAmount(c, "cny")}</span>
-      <span className="text-[10.5px] text-muted-foreground">{fmtAmount(u, "usd")}</span>
+      <span>{top}</span>
+      <span className="text-[10.5px] text-muted-foreground">{bottom}</span>
     </div>
   );
 }

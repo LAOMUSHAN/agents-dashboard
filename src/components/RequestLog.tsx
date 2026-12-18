@@ -14,6 +14,7 @@ import type {
   LiveSubagentStatus,
   RequestGroup,
   RequestLogFilters,
+  RequestLogSortKey,
   RequestRow,
   SourceFilter,
   SourceId,
@@ -38,7 +39,7 @@ import { Segmented } from "./ui/segmented";
 import { SearchInput } from "./ui/search-input";
 import { SourceDot, SourceDotStack } from "./SourceBadge";
 import { StatusDot, type StatusKind } from "./ui/status-dot";
-import { HitRatePill, StackBar, TtftPill, Waterfall } from "./ui/data-viz";
+import { HitRatePill, StackBar, TtftPill } from "./ui/data-viz";
 import {
   OdometerTokens,
   ShimmerTitle,
@@ -49,6 +50,7 @@ import {
   EmptyDash,
   HIT_RATE_HINT,
   SPEED_HINT,
+  SortableTh,
   SplitCost,
   TABLE_BASE,
   TD_BASE,
@@ -61,6 +63,18 @@ import {
   TR_ROW,
 } from "./ui/data-table";
 import { useDebouncedValue } from "../hooks/useDebouncedValue";
+import {
+  BREAKDOWN_CARD_CLASS,
+  BreakdownCard,
+  bucketFill,
+  bucketSegmentColor,
+  type BreakdownBucket,
+  type BreakdownLive,
+  StatStrip,
+  type BreakdownMetric,
+  type BreakdownModelGroup,
+  type BucketTier,
+} from "./request-log/BreakdownCard";
 import { cn } from "@/lib/utils";
 
 /** 每页根会话数；滚动到底自动追加下一页 */
@@ -207,72 +221,6 @@ function modelBreakdown(requests: RequestRow[]): ModelBreakdown {
   };
 }
 
-function ModelUsageSection({
-  label,
-  models,
-  tone,
-  showSourceDots,
-}: {
-  label: string;
-  models: ModelUsage[];
-  tone: string;
-  showSourceDots: boolean;
-}) {
-  if (models.length === 0) return null;
-  const total = models.reduce((sum, m) => sum + m.tokens, 0);
-  return (
-    <div>
-      <div className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
-        <span className={cn("size-1.5 shrink-0 rounded-full", tone)} />
-        <span className="font-medium text-foreground/80">{label}</span>
-        <span className="ml-auto tabular-nums">{fmtTokens(total)}</span>
-      </div>
-      <div className="mt-1 space-y-1">
-        {models.map((m) => (
-          <div key={`${m.source}:${m.modelId}`} className="flex items-center justify-between gap-2.5">
-            <span className="flex min-w-0 items-center gap-1.5">
-              {showSourceDots && <SourceDot source={m.source} active showTitle={false} />}
-              <span className="min-w-0 break-all font-mono text-[10.5px] leading-snug text-foreground/90">
-                {m.modelId}
-              </span>
-            </span>
-            <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">
-              {fmtTokens(m.tokens)}
-            </span>
-          </div>
-        ))}
-      </div>
-    </div>
-  );
-}
-
-function ModelUsageCard({ main, sub }: { main: ModelUsage[]; sub: ModelUsage[] }) {
-  const uniqueSources = new Set([...main, ...sub].map((m) => m.source));
-  const showSourceDots = uniqueSources.size > 1;
-  return (
-    <div>
-      <div className="text-[10px] font-medium tracking-[0.04em] text-muted-foreground">模型用量</div>
-      <div className="mt-2 max-h-[300px] space-y-2.5 overflow-y-auto pr-1">
-        <ModelUsageSection label="主智能体" models={main} tone="bg-clay" showSourceDots={showSourceDots} />
-        <ModelUsageSection
-          label="子智能体"
-          models={sub}
-          tone="bg-muted-foreground/50"
-          showSourceDots={showSourceDots}
-        />
-      </div>
-      {main.length === 0 && sub.length === 0 && (
-        <div className="mt-2 text-[11px] text-muted-foreground">没有可展示的模型</div>
-      )}
-      {main.length + sub.length > 0 && (
-        <div className="mt-2 border-t border-border/50 pt-1.5 text-[9.5px] text-muted-foreground/70">
-          Token = 输入 + 输出
-        </div>
-      )}
-    </div>
-  );
-}
-
 interface SourceTokenShare {
   source: string;
   tokens: number;
@@ -294,107 +242,6 @@ function groupSourceBreakdown(g: RequestGroup): SourceTokenShare[] {
   };
   return [...map.values()].sort((a, b) => order(a.source) - order(b.source));
 }
-
-function MultiAgentTokensCard({
-  breakdown,
-  totalTokens,
-  cacheRead,
-  input,
-  output,
-  cacheCreate,
-}: {
-  breakdown: SourceTokenShare[];
-  totalTokens: number;
-  cacheRead: number;
-  input: number;
-  output: number;
-  cacheCreate: number;
-}) {
-  const promptTotal = input + cacheCreate;
-  const hitPct = promptTotal > 0 ? `${((cacheRead / promptTotal) * 100).toFixed(1)}%` : "—";
-  return (
-    <div>
-      <div className="text-[10px] font-medium tracking-[0.04em] text-muted-foreground">
-        多 Agent Token 拆解
-      </div>
-      <div className="mt-2 space-y-1.5 text-[11px]">
-        {breakdown.map((b) => {
-          const share = totalTokens > 0 ? `${Math.round((b.tokens / totalTokens) * 100)}%` : "0%";
-          return (
-            <div key={b.source} className="flex items-center justify-between gap-3">
-              <span className="flex min-w-0 items-center gap-1.5 text-foreground/90">
-                <SourceDot source={b.source} active showTitle={false} />
-                <span className="truncate font-medium">{sourceLabel(b.source)}</span>
-                <span className="shrink-0 text-[10px] text-muted-foreground tabular-nums">
-                  {fmtNumber(b.calls)} 步
-                </span>
-              </span>
-              <span className="shrink-0 font-mono tabular-nums">
-                {fmtTokens(b.tokens)}
-                <span className="ml-1.5 text-[10px] text-muted-foreground">{share}</span>
-              </span>
-            </div>
-          );
-        })}
-      </div>
-      <div className="mt-2 space-y-1 border-t border-border/50 pt-1.5 text-[10.5px]">
-        <CardRow label="缓存读 / 命中率" value={`${fmtTokens(cacheRead)} · ${hitPct}`} />
-        <CardRow label="未命中输入 / 输出" value={`${fmtTokens(Math.max(input - cacheRead, 0))} / ${fmtTokens(output)}`} />
-      </div>
-      <div className="mt-1.5 border-t border-border/50 pt-1 text-[9.5px] text-muted-foreground/70">
-        色条按各 Agent 占比分段 · 账本仍按各自执行源分账
-      </div>
-    </div>
-  );
-}
-
-function CardRow({
-  label,
-  dot,
-  value,
-  share,
-}: {
-  label: string;
-  dot?: string;
-  value: string;
-  share?: string;
-}) {
-  return (
-    <div className="flex items-baseline justify-between gap-3">
-      <span className="flex items-center gap-1.5 text-muted-foreground">
-        {dot && <span className={cn("size-1.5 shrink-0 rounded-full", dot)} aria-hidden />}
-        {label}
-      </span>
-      <span className="shrink-0 tabular-nums">
-        {value}
-        {share && <span className="ml-1.5 text-[10px] text-muted-foreground">{share}</span>}
-      </span>
-    </div>
-  );
-}
-
-type SpeedDurationCardData =
-  | {
-      kind: "request";
-      durationMs: number | null;
-      ttftMs: number | null;
-      maxMs: number;
-      status: string;
-      speed: number | null;
-      decode: number | null;
-      liveTps?: number | null;
-      elapsedMs?: number | null;
-    }
-  | {
-      kind: "session";
-      totalMs: number;
-      ttftSumMs: number;
-      ttftCount: number;
-      requests: number;
-      speed: number | null;
-      decode: number | null;
-      liveInfo?: LiveSessionStatus | null;
-    };
 
 function formatLivePhaseLabel(
   phase: LiveSessionStatus["mainPhase"] | LiveSubagentStatus["phase"] | undefined,
@@ -436,176 +283,80 @@ function subagentDisplayName(s: LiveSubagentStatus): string {
   return raw.length > 10 ? raw.slice(0, 8) : raw;
 }
 
+/** 并发子智能体实时卡：与列悬停卡同一骨架（小标题 + 主数字 + 指标格 + 按 Agent 分组的明细） */
 function SubagentsHintCard({ info }: { info: LiveSessionStatus }) {
   const list = info.subagents ?? [];
   const genCnt = info.generatingSubagents ?? list.filter((s) => s.phase === "generating").length;
   const toolCnt = list.filter((s) => s.phase === "tool").length;
-  const thinkCnt = list.filter((s) => s.phase === "thinking").length;
-  const graceCnt = list.filter((s) => s.phase === "grace").length;
-  const parts: string[] = [];
-  if (genCnt > 0) parts.push(`${genCnt} 吐字中`);
-  if (toolCnt > 0) parts.push(`${toolCnt} 执行工具`);
-  if (thinkCnt > 0) parts.push(`${thinkCnt} 思考等待`);
-  if (graceCnt > 0) parts.push(`${graceCnt} 间隙`);
-
-  return (
-    <div>
-      <div className="flex items-baseline justify-between gap-2">
-        <span className="text-[10px] font-medium tracking-[0.04em] text-muted-foreground">
-          并发子智能体 · {info.activeSubagents} 运行中
-        </span>
-        {info.liveTps > 5 && (
-          <span className="font-mono text-[10px] font-semibold text-clay tabular-nums">
-            ~{Math.round(info.liveTps)} tok/s
-          </span>
-        )}
-      </div>
-      {parts.length > 0 && (
-        <div className="mt-1 text-[10.5px] text-muted-foreground">{parts.join(" · ")}</div>
-      )}
-      {list.length > 0 && (
-        <div className="mt-2 max-h-[220px] space-y-1 overflow-y-auto border-t border-border/50 pt-1.5 pr-0.5 text-[11px]">
-          {list.map((sub) => {
-            const subSrc = sub.source ?? info.source;
-            const isCross = subSrc !== info.source;
-            const subColor = sourceColorVar(subSrc);
-            return (
-              <div key={sub.sessionId} className="flex items-center justify-between gap-2.5">
-                <span className="flex min-w-0 items-center gap-1.5">
-                  <span
-                    className={cn(
-                      "size-1.5 shrink-0 rounded-full",
-                      sub.phase === "generating" && "dot-live",
-                    )}
-                    style={{
-                      background:
-                        isCross || sub.phase === "generating"
-                          ? subColor
-                          : sub.phase === "tool"
-                            ? "var(--cds-text-secondary)"
-                            : "var(--cds-text-muted)",
-                    }}
-                    aria-hidden
-                  />
-                  <span className="min-w-0 truncate font-mono text-[10.5px] text-foreground/90">
-                    {isCross ? `${sourceLabel(subSrc)} · ` : ""}
-                    {subagentDisplayName(sub)}
-                  </span>
-                </span>
-                <span className="shrink-0 font-mono text-[10px] text-muted-foreground tabular-nums">
-                  {subagentPhaseText(sub)}
-                </span>
-              </div>
-            );
-          })}
-        </div>
-      )}
-    </div>
-  );
-}
-
-/** 合并后的耗时 + 首字 + 解码瀑布 + 实时吞吐详情卡（挂在「速度」与「首字」两列悬停） */
-function SpeedDurationCard({ data }: { data: SpeedDurationCardData }) {
-  const session = data.kind === "session";
-  const totalMs = session ? data.totalMs : data.durationMs;
-  const ttftMs = session ? (data.ttftCount > 0 ? data.ttftSumMs : null) : data.ttftMs;
-  const total = Math.max(totalMs ?? 0, 0);
-  const done = total > 0;
-  const ttft = !done || ttftMs == null ? null : Math.min(Math.max(ttftMs, 0), total);
-  const decode = ttft == null ? null : Math.max(total - ttft, 0);
-  const share = (v: number | null) => (v != null && total > 0 ? `${Math.round((v / total) * 100)}%` : "—");
-  const avgTtft = session && data.ttftCount > 0 ? data.ttftSumMs / data.ttftCount : null;
-
-  const liveBanner =
-    session && data.liveInfo ? (
-      <div className="mt-2 flex items-center justify-between gap-2 rounded-md bg-clay/12 px-2 py-1 text-[10.5px] text-clay">
-        <span className="min-w-0 truncate">
-          {data.liveInfo.isGrace
-            ? "工具间隙宽限"
-            : data.liveInfo.activeSubagents > 0
-              ? data.liveInfo.generatingSubagents > 0 &&
-                data.liveInfo.generatingSubagents < data.liveInfo.activeSubagents
-                ? `${data.liveInfo.activeSubagents} 子运行（${data.liveInfo.generatingSubagents} 吐字）`
-                : `实时吞吐（含 ${data.liveInfo.activeSubagents} 子）`
-              : data.liveInfo.mainPhase === "tool"
-                ? formatLivePhaseLabel("tool", data.liveInfo.mainToolName)
-                : "实时吞吐"}
-        </span>
-        <span className="shrink-0 font-mono font-semibold tabular-nums">
-          {data.liveInfo.liveTps > 5
-            ? `~${Math.round(data.liveInfo.liveTps)} tok/s`
-            : data.liveInfo.isGrace
-              ? "等待下一步"
-              : data.liveInfo.mainPhase === "tool"
-                ? "工具运行中"
-                : data.liveInfo.mainPhase === "waiting_subagents"
-                  ? `${data.liveInfo.activeSubagents} 子活跃`
-                  : "思考等待中"}
-        </span>
-      </div>
-    ) : !session && data.status === "running" ? (
-      <div className="mt-2 flex items-center justify-between gap-2 rounded-md bg-clay/12 px-2 py-1 text-[10.5px] text-clay">
-        <span>流式进行中</span>
-        <span className="font-mono font-semibold tabular-nums">
-          {data.liveTps && data.liveTps > 5
-            ? `~${Math.round(data.liveTps)} tok/s`
-            : data.elapsedMs != null
-              ? `已耗时 ${fmtElapsedCompact(data.elapsedMs)}`
-              : "思考中"}
-        </span>
-      </div>
-    ) : null;
-
-  const footer = !done
-    ? session
-      ? "该会话尚无已落库耗时数据"
-      : data.status === "running"
-        ? "步骤尚未落库，完成后写入精确耗时"
-        : "该请求没有耗时数据，无法拆分"
-    : ttft == null
-      ? session
-        ? "该会话缺少首字时间戳，无法拆分"
-        : "该请求缺少首字时间戳，无法拆分"
-      : session
-        ? `按 ${data.requests} 条请求汇总${data.ttftCount < data.requests ? ` · ${data.ttftCount} 条有首字时间戳` : ""}`
-        : `条长按 asinh 压缩 · 组内最长 ${fmtDuration(data.maxMs)}`;
+  const waitCnt = list.filter((s) => s.phase === "thinking" || s.phase === "grace").length;
+  const groups = new Map<string, LiveSubagentStatus[]>();
+  for (const sub of list) {
+    const src = sub.source ?? info.source;
+    const arr = groups.get(src) ?? [];
+    arr.push(sub);
+    groups.set(src, arr);
+  }
+  const order = (id: string) => (id === info.source ? -1 : SOURCE_ORDER.indexOf(id as SourceId) + 1 || 99);
+  const grouped = [...groups.entries()].sort((x, y) => order(x[0]) - order(y[0]));
 
   return (
     <div>
       <div className="text-[10px] font-medium tracking-[0.04em] text-muted-foreground">
-        {session ? `耗时与速度 · ${data.requests} 条请求` : "耗时与速度构成"}
+        并发子智能体{grouped.length > 1 ? " · 按 Agent 拆分" : ""}
       </div>
-      {liveBanner}
-      <Waterfall
-        durationMs={totalMs}
-        ttftMs={ttftMs}
-        maxMs={session ? Math.max(total, 1) : data.maxMs}
-        className="mt-2 h-1.5"
+      <div className="mt-1.5 flex items-center gap-1.5">
+        <span className="text-[20px] font-semibold leading-none tabular-nums">{info.activeSubagents}</span>
+        <span className="text-[11px] text-muted-foreground">个运行中</span>
+        {info.liveTps > 5 && (
+          <span className="ml-auto font-mono text-[11px] font-semibold text-clay tabular-nums">
+            ~{Math.round(info.liveTps)} tok/s
+          </span>
+        )}
+      </div>
+      <StatStrip
+        items={[
+          { label: "吐字中", value: String(genCnt) },
+          { label: "执行工具", value: String(toolCnt) },
+          { label: "思考 / 间隙", value: String(waitCnt) },
+        ]}
       />
-      <div className="mt-2.5 space-y-1 text-[11px]">
-        <CardRow label="总耗时" value={fmtDuration(totalMs)} />
-        <CardRow
-          label={session ? "首字累计" : "首字 (TTFT)"}
-          dot="bg-[var(--cds-gray-400)]"
-          value={fmtDuration(ttft)}
-          share={ttft == null ? undefined : share(ttft)}
-        />
-        {session && <CardRow label="平均首字" value={fmtDuration(avgTtft)} />}
-        <CardRow
-          label="解码阶段"
-          dot="bg-clay"
-          value={fmtDuration(decode)}
-          share={decode == null ? undefined : share(decode)}
-        />
-        <div className="border-t border-border/50 pt-1">
-          <CardRow
-            label="总速 / 解码"
-            value={`${fmtSpeed(data.speed)} / ${fmtSpeed(data.decode)}`}
-          />
+      {grouped.length > 0 && (
+        <div className="mt-2.5 max-h-[220px] space-y-2 overflow-y-auto pr-0.5">
+          {grouped.map(([src, subs]) => (
+            <div key={src}>
+              <div className="flex items-center justify-between pb-0.5 text-[10px] font-medium tracking-[0.04em] text-muted-foreground">
+                <span style={{ color: sourceMeta(src)?.textVar }}>{sourceLabel(src)}</span>
+                <span className="tabular-nums">{subs.length}</span>
+              </div>
+              <div className="space-y-0.5">
+                {subs.map((sub) => (
+                  <div key={sub.sessionId} className="flex items-center gap-2 py-[2px]">
+                    <span
+                      className={cn("inline-block size-2 shrink-0 rounded-[2px]", sub.phase === "generating" && "dot-live")}
+                      style={
+                        sub.phase === "generating"
+                          ? bucketFill("main", src)
+                          : sub.phase === "tool"
+                            ? bucketFill("sub", src)
+                            : { boxShadow: "inset 0 0 0 1px var(--cds-text-muted)" }
+                      }
+                      aria-hidden
+                    />
+                    <span className="min-w-0 flex-1 truncate font-mono text-[10.5px] text-foreground/90">
+                      {subagentDisplayName(sub)}
+                    </span>
+                    <span className="shrink-0 font-mono text-[10px] text-muted-foreground tabular-nums">
+                      {subagentPhaseText(sub)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ))}
         </div>
-      </div>
-      <div className="mt-2 border-t border-border/50 pt-1.5 text-[9.5px] leading-snug text-muted-foreground/70">
-        {footer}
+      )}
+      <div className="mt-2.5 border-t border-border/50 pt-1.5 text-[9.5px] leading-snug text-muted-foreground/75">
+        实心 = 吐字中 · 斜纹 = 执行工具 · 空心 = 思考或间隙
       </div>
     </div>
   );
@@ -702,6 +453,36 @@ function buildChildModelMeta(
   return null;
 }
 
+/** 一组请求里 Token 用量最多的模型（含其计价币种） */
+function dominantModel(rows: RequestRow[]): { modelId: string; tokens: number; cny: boolean } | null {
+  const byModel = new Map<string, { modelId: string; tokens: number; cny: boolean }>();
+  for (const r of rows) {
+    const cur = byModel.get(r.modelId) ?? { modelId: r.modelId, tokens: 0, cny: isCnyCurrency(r.currency) };
+    cur.tokens += r.inputTokens + r.outputTokens;
+    byModel.set(r.modelId, cur);
+  }
+  let best: { modelId: string; tokens: number; cny: boolean } | null = null;
+  for (const v of byModel.values()) if (!best || v.tokens > best.tokens) best = v;
+  return best;
+}
+
+/** 一组请求里 Token 用量最多的模型所用的计价币种；用于双币种费用单元的上行（主色）币种 */
+function dominantCurrency(rows: RequestRow[]): "usd" | "cny" | null {
+  const best = dominantModel(rows);
+  return best ? (best.cny ? "cny" : "usd") : null;
+}
+
+/** 会话行主模型：主智能体（非子行）用量最多的模型，没有主步骤时回退全组 */
+function groupPrimaryModel(g: RequestGroup) {
+  return dominantModel(g.requests.filter((r) => !isGroupChildRow(g, r))) ?? dominantModel(g.requests);
+}
+
+/** 会话行费用主币种：优先取主智能体（非子行）主力模型的币种，没有主步骤时回退全组 */
+function groupPrimaryCurrency(g: RequestGroup): "usd" | "cny" {
+  const best = groupPrimaryModel(g);
+  return best ? (best.cny ? "cny" : "usd") : "cny";
+}
+
 function groupStats(requests: RequestRow[]) {
   const calls = requests.reduce((s, r) => s + Math.max(1, r.callCount ?? 1), 0);
   const input = requests.reduce((s, r) => s + r.inputTokens, 0);
@@ -711,6 +492,11 @@ function groupStats(requests: RequestRow[]) {
   const costUsd = requests.reduce((s, r) => (isCnyCurrency(r.currency) ? s : s + r.cost), 0);
   const costCny = requests.reduce((s, r) => (isCnyCurrency(r.currency) ? s + r.cost * moneyRate() : s), 0);
   const errors = requests.reduce((s, r) => s + (r.status === "error" ? Math.max(1, r.callCount ?? 1) : 0), 0);
+  const running = requests.reduce((s, r) => s + (r.status === "running" ? Math.max(1, r.callCount ?? 1) : 0), 0);
+  const cancelled = requests.reduce(
+    (s, r) => s + (r.status === "cancelled" ? Math.max(1, r.callCount ?? 1) : 0),
+    0,
+  );
   const maxDuration = Math.max(...requests.map((r) => r.durationMs ?? 0), 1);
   const totalDuration = requests.reduce((s, r) => s + (r.durationMs ?? 0), 0);
 
@@ -738,6 +524,15 @@ function groupStats(requests: RequestRow[]) {
     }
   }
 
+  const modelUsage = modelBreakdown(requests);
+  const modelTokens = new Map<string, number>();
+  for (const m of [...modelUsage.main, ...modelUsage.sub]) {
+    modelTokens.set(m.modelId, (modelTokens.get(m.modelId) ?? 0) + m.tokens);
+  }
+  const models = [...modelTokens.entries()]
+    .map(([modelId, tokens]) => ({ modelId, tokens }))
+    .sort((a, b) => b.tokens - a.tokens);
+
   return {
     calls,
     input,
@@ -747,9 +542,12 @@ function groupStats(requests: RequestRow[]) {
     costUsd,
     costCny,
     errors,
+    running,
+    cancelled,
     maxDuration,
     totalDuration,
-    modelUsage: modelBreakdown(requests),
+    modelUsage,
+    models,
     speed: durationAll > 0 ? outputAll / (durationAll / 1000) : null,
     decode: decodeDuration > 0 ? decodeOutput / (decodeDuration / 1000) : null,
     ttft: ttftCount > 0 ? ttftSum / ttftCount : null,
@@ -850,6 +648,205 @@ function isGroupChildRow(g: RequestGroup, r: RequestRow): boolean {
   if (r.source !== g.source) return true;
   if (r.sessionId && r.sessionId !== g.sessionId) return true;
   return false;
+}
+
+/** 模型分组（模型用量卡）：按 Token 降序；超过 4 个时保留前 3 个，其余合并为「其他 N 个模型」 */
+function modelGroups(rows: RequestRow[]): BreakdownModelGroup[] {
+  const byModel = new Map<string, RequestRow[]>();
+  for (const r of rows) {
+    const list = byModel.get(r.modelId) ?? [];
+    list.push(r);
+    byModel.set(r.modelId, list);
+  }
+  const tokens = (list: RequestRow[]) => list.reduce((s, r) => s + r.inputTokens + r.outputTokens, 0);
+  const sorted = [...byModel.entries()].sort((a, b) => tokens(b[1]) - tokens(a[1]));
+  const head = sorted.length > 4 ? sorted.slice(0, 3) : sorted;
+  const groups: BreakdownModelGroup[] = head.map(([id, list]) => ({
+    key: id,
+    label: id,
+    title: id,
+    stats: groupStats(list),
+  }));
+  if (sorted.length > 4) {
+    const rest = sorted.slice(3);
+    groups.push({
+      key: "__other__",
+      label: `其他 ${rest.length} 个模型`,
+      title: rest.map(([id]) => id).join("\n"),
+      other: true,
+      stats: groupStats(rest.flatMap(([, list]) => list)),
+    });
+  }
+  return groups;
+}
+
+/** 会话行执行单元：主智能体（非子行）+ 子智能体按执行 Agent（数据源）归类，同源在前、其余按固定来源顺序 */
+function agentBuckets(g: RequestGroup, withModels = false): BreakdownBucket[] {
+  const mainRows: RequestRow[] = [];
+  const subRows = new Map<string, RequestRow[]>();
+  for (const r of g.requests) {
+    if (!isGroupChildRow(g, r)) {
+      mainRows.push(r);
+      continue;
+    }
+    const list = subRows.get(r.source) ?? [];
+    list.push(r);
+    subRows.set(r.source, list);
+  }
+  const order = (id: string) => (id === g.source ? -1 : SOURCE_ORDER.indexOf(id as SourceId) + 1 || 99);
+  const buckets: BreakdownBucket[] = [];
+  if (mainRows.length > 0) {
+    buckets.push({
+      key: "main",
+      tier: "main",
+      source: g.source,
+      tasks: 0,
+      stats: groupStats(mainRows),
+      models: withModels ? modelGroups(mainRows) : undefined,
+    });
+  }
+  for (const [src, rows] of [...subRows.entries()].sort((a, b) => order(a[0]) - order(b[0]))) {
+    buckets.push({
+      key: `sub:${src}`,
+      tier: "sub",
+      source: src,
+      tasks: new Set(rows.map((r) => r.sessionId || r.id)).size,
+      stats: groupStats(rows),
+      models: withModels ? modelGroups(rows) : undefined,
+    });
+  }
+  return buckets;
+}
+
+function sessionLiveBanner(info: LiveSessionStatus | null): BreakdownLive | null {
+  if (!info) return null;
+  const label = info.isGrace
+    ? "工具间隙宽限"
+    : info.activeSubagents > 0
+      ? info.generatingSubagents > 0 && info.generatingSubagents < info.activeSubagents
+        ? `${info.activeSubagents} 子运行（${info.generatingSubagents} 吐字）`
+        : `实时吞吐（含 ${info.activeSubagents} 子）`
+      : info.mainPhase === "tool"
+        ? formatLivePhaseLabel("tool", info.mainToolName)
+        : "实时吞吐";
+  const value =
+    info.liveTps > 5
+      ? `~${Math.round(info.liveTps)} tok/s`
+      : info.isGrace
+        ? "等待下一步"
+        : info.mainPhase === "tool"
+          ? "工具运行中"
+          : info.mainPhase === "waiting_subagents"
+            ? `${info.activeSubagents} 子活跃`
+            : "思考等待中";
+  return { label, value };
+}
+
+/**
+ * 会话行悬停卡：数据在卡片打开时才计算（Radix 只在打开时挂载内容），
+ * 避免每秒的运行态重渲染为每一行重复分桶。
+ */
+function GroupBreakdown({
+  g,
+  metric,
+  live,
+}: {
+  g: RequestGroup;
+  metric: BreakdownMetric;
+  live?: BreakdownLive | null;
+}) {
+  const subRows = g.requests.filter((r) => isGroupChildRow(g, r));
+  return (
+    <BreakdownCard
+      metric={metric}
+      total={groupStats(g.requests)}
+      buckets={agentBuckets(g, true)}
+      subTotal={subRows.length > 0 ? groupStats(subRows) : null}
+      primaryCurrency={groupPrimaryCurrency(g)}
+      scope="session"
+      live={live}
+    />
+  );
+}
+
+/** 子任务汇总行悬停卡：单一执行单元（子智能体） */
+function SubtaskBreakdown({
+  rows,
+  source,
+  metric,
+  live,
+}: {
+  rows: RequestRow[];
+  source: string;
+  metric: BreakdownMetric;
+  live?: BreakdownLive | null;
+}) {
+  const stats = groupStats(rows);
+  return (
+    <BreakdownCard
+      metric={metric}
+      total={stats}
+      buckets={[
+        { key: "only", tier: "sub", source, tasks: 1, stats, models: modelGroups(rows) },
+      ]}
+      primaryCurrency={dominantCurrency(rows) ?? "cny"}
+      scope="subtask"
+      live={live}
+    />
+  );
+}
+
+/** 单步行悬停卡：首字与速度取该请求的原始字段（进行中/失败行也保留已知值） */
+function RequestBreakdown({
+  r,
+  tier,
+  metric,
+  maxMs,
+  liveTps,
+  elapsedMs,
+}: {
+  r: RequestRow;
+  tier: BucketTier;
+  metric: BreakdownMetric;
+  maxMs: number;
+  liveTps?: number | null;
+  elapsedMs?: number | null;
+}) {
+  const base = groupStats([r]);
+  const ttft = r.timeToFirstTokenMs;
+  const stats = {
+    ...base,
+    totalDuration: Math.max(r.durationMs ?? 0, 0),
+    ttft,
+    ttftSum: ttft ?? 0,
+    ttftCount: ttft != null ? 1 : 0,
+    speed: r.tokensPerSec,
+    decode: r.decodeTokensPerSec,
+  };
+  const live: BreakdownLive | null =
+    r.status === "running"
+      ? {
+          label: "流式进行中",
+          value:
+            liveTps && liveTps > 5
+              ? `~${Math.round(liveTps)} tok/s`
+              : elapsedMs != null
+                ? `已耗时 ${fmtElapsedCompact(elapsedMs)}`
+                : "思考中",
+        }
+      : null;
+  return (
+    <BreakdownCard
+      metric={metric}
+      total={stats}
+      buckets={[{ key: "only", tier, source: r.source, tasks: tier === "sub" ? 1 : 0, stats }]}
+      primaryCurrency={isCnyCurrency(r.currency) ? "cny" : "usd"}
+      scope="request"
+      waterfallMaxMs={maxMs}
+      live={metric === "ttft" || metric === "speed" ? live : null}
+      status={r.status}
+    />
+  );
 }
 
 /** 清理 `[worker:preset·项目名]` 标签中与角色名重复的前缀，保留清晰任务说明 */
@@ -1113,6 +1110,31 @@ export function RequestLog({
     drillFilter?.collabOnly,
   ]);
 
+  // 列头排序：「对话」列 = 默认排序（运行中的对话在上、越早开始运行越靠上；未运行的按最后更新时间倒序），
+  // 点「对话」总是回到默认；点其他列名切换为该列倒序 → 正序 → 回到默认。排序在后端对全量会话计算，分页后依然准确。
+  const [sort, setSort] = useState<{ key: RequestLogSortKey | null; dir: "asc" | "desc" }>({
+    key: null,
+    dir: "desc",
+  });
+  const toggleSort = useCallback((key: RequestLogSortKey) => {
+    if (key === "updated") {
+      setSort({ key: null, dir: "desc" });
+      return;
+    }
+    setSort((cur) =>
+      cur.key !== key
+        ? { key, dir: "desc" }
+        : cur.dir === "desc"
+          ? { key, dir: "asc" }
+          : { key: null, dir: "desc" },
+    );
+  }, []);
+  const apiFilters = useMemo<RequestLogFilters>(
+    () => (sort.key ? { ...filters, sort: sort.key, sortDir: sort.dir } : filters),
+    [filters, sort],
+  );
+  const sortKey = sort.key ? `${sort.key}:${sort.dir}` : "default";
+
   const filterKey = JSON.stringify(filters);
   const scopeKey = `${effectiveSource}:${effectiveRange.from ?? ""}:${effectiveRange.to ?? ""}:${effectiveRange.lastHours ?? ""}:${filterKey}`;
 
@@ -1142,10 +1164,11 @@ export function RequestLog({
       effectiveRange.to ?? null,
       effectiveRange.lastHours ?? null,
       filterKey,
+      sortKey,
     ],
     initialPageParam: 1,
     queryFn: ({ pageParam }) =>
-      api.requests(effectiveRange, pageParam, PAGE_SIZE, effectiveSource, filters),
+      api.requests(effectiveRange, pageParam, PAGE_SIZE, effectiveSource, apiFilters),
     getNextPageParam: (lastPage) =>
       lastPage.page * lastPage.pageSize < lastPage.total ? lastPage.page + 1 : undefined,
     placeholderData: keepPreviousData,
@@ -1608,36 +1631,50 @@ export function RequestLog({
           </colgroup>
           <thead className={THEAD_STICKY}>
             <tr>
-              <th className={cn(TH_BASE, "text-left")}>对话</th>
-              <th className={cn(TH_BASE, "text-left")}>时间</th>
+              <SortableTh
+                col="updated"
+                activeCol={sort.key ?? "updated"}
+                dir="desc"
+                onSort={toggleSort}
+                align="left"
+                hint={
+                  <HintText title="默认排序">
+                    正在运行的对话在最上面，越早开始运行的越靠上；未在运行的对话按最后更新时间从新到旧排列。点击其他列名可按该列排序，点「对话」回到默认排序。
+                  </HintText>
+                }
+              >
+                对话
+              </SortableTh>
+              <SortableTh col="started" activeCol={sort.key ?? ("" as RequestLogSortKey)} dir={sort.dir} onSort={toggleSort} align="left">
+                时间
+              </SortableTh>
               <th className={cn(TH_BASE, "text-left")}>模型</th>
-              <th className={cn(TH_BASE, "text-center")}>
-                <Hint
-                  content={
-                    <HintText title="首字延迟 (TTFT)">
-                      会话行显示平均首字等待，子行显示该步首字等待；悬停任意「首字」或「速度」单元可看完整总耗时与解码瀑布。
-                    </HintText>
-                  }
-                >
-                  <span>首字</span>
-                </Hint>
-              </th>
-              <th className={cn(TH_BASE, "text-center")}>
-                <Hint content={HIT_RATE_HINT}>
-                  <span>命中率</span>
-                </Hint>
-              </th>
-              <th className={TH_NUM}>
-                <Hint content={TOKENS_HINT}>
-                  <span>Tokens</span>
-                </Hint>
-              </th>
-              <th className={TH_NUM}>
-                <Hint content={SPEED_HINT}>
-                  <span>速度</span>
-                </Hint>
-              </th>
-              <th className={TH_NUM}>费用</th>
+              <SortableTh
+                col="ttft"
+                activeCol={sort.key ?? ("" as RequestLogSortKey)}
+                dir={sort.dir}
+                onSort={toggleSort}
+                align="center"
+                hint={
+                  <HintText title="首字延迟 (TTFT)">
+                    会话行显示平均首字等待，子行显示该步首字等待；悬停任意「首字」或「速度」单元可看完整总耗时与解码瀑布。
+                  </HintText>
+                }
+              >
+                首字
+              </SortableTh>
+              <SortableTh col="hit" activeCol={sort.key ?? ("" as RequestLogSortKey)} dir={sort.dir} onSort={toggleSort} align="center" hint={HIT_RATE_HINT}>
+                命中率
+              </SortableTh>
+              <SortableTh col="tokens" activeCol={sort.key ?? ("" as RequestLogSortKey)} dir={sort.dir} onSort={toggleSort} hint={TOKENS_HINT}>
+                Tokens
+              </SortableTh>
+              <SortableTh col="speed" activeCol={sort.key ?? ("" as RequestLogSortKey)} dir={sort.dir} onSort={toggleSort} hint={SPEED_HINT}>
+                速度
+              </SortableTh>
+              <SortableTh col="cost" activeCol={sort.key ?? ("" as RequestLogSortKey)} dir={sort.dir} onSort={toggleSort}>
+                费用
+              </SortableTh>
             </tr>
           </thead>
           <tbody>
@@ -1658,6 +1695,10 @@ export function RequestLog({
               // 多 Agent 协作识别：无论处于「全部 / 仅 DSH / 仅 Antigravity」，参与协作的会话始终统一渲染叠放多源圆点
               const sourceBreakdown = groupSourceBreakdown(g);
               const hasVisibleMultiSource = sourceBreakdown.length > 1;
+              // 多源协作行的行内 Tokens 色条按执行单元分段（实心 = 主智能体，斜纹 = 子智能体），与悬停卡同一套视觉语法
+              const rowBuckets = hasVisibleMultiSource ? agentBuckets(g) : null;
+              // 模型列主芯片 = 主智能体用量最多的模型（与费用列主币种同源）
+              const primaryModel = groupPrimaryModel(g);
               const dotSources =
                 g.collabSources && g.collabSources.length > 1
                   ? g.collabSources
@@ -1672,13 +1713,18 @@ export function RequestLog({
                     ? [...new Set(g.requests.filter((r) => r.status === "running").map((r) => r.source))]
                     : [g.source]
                 : [];
-              const liveBorderStyle: CSSProperties | undefined = isLive
-                ? isMultiAgentRow
+              // 左侧运行态竖线严格跟随此刻真实在跑的参与源（activeSources），而非历史协作源（dotSources），
+              // 避免无跨源子智能体运行时蓝线等次源竖线常驻。
+              const liveBorderSources = [...new Set(activeSources.filter(Boolean))];
+              const liveBorderStyle: CSSProperties | undefined =
+                liveBorderSources.length > 0
                   ? {
-                      boxShadow: `inset 2px 0 0 ${sourceColorVar(dotSources[0])}, inset 4px 0 0 ${sourceColorVar(dotSources[1])}`,
+                      boxShadow: liveBorderSources
+                        .slice(0, 3)
+                        .map((src, idx) => `inset ${(idx + 1) * 2}px 0 0 ${sourceColorVar(src)}`)
+                        .join(", "),
                     }
-                  : { boxShadow: `inset 2px 0 0 ${srcColor}` }
-                : undefined;
+                  : undefined;
 
               const renderStepRow = (r: RequestRow, idx: number, nestedInSubtask: boolean) => {
                 const child = isGroupChildRow(g, r);
@@ -1702,6 +1748,7 @@ export function RequestLog({
                 const rKey = `r:${r.id}`;
                 const rDeltas = flyingDeltas[rKey];
                 const elapsedRunningMs = rowRunning ? Math.max(0, nowMs - r.startedAt) : null;
+                const stepTier: BucketTier = child || nestedInSubtask ? "sub" : "main";
 
                 return (
                   <tr
@@ -1884,21 +1931,16 @@ export function RequestLog({
                     <td className={cn(TD_BASE, "text-center")}>
                       <Hint
                         content={
-                          <SpeedDurationCard
-                            data={{
-                              kind: "request",
-                              durationMs: r.durationMs,
-                              ttftMs: r.timeToFirstTokenMs,
-                              maxMs: s.maxDuration,
-                              status: r.status,
-                              speed: r.tokensPerSec,
-                              decode: r.decodeTokensPerSec,
-                              liveTps: rowRunning ? childLiveTps : null,
-                              elapsedMs: elapsedRunningMs,
-                            }}
+                          <RequestBreakdown
+                            r={r}
+                            tier={stepTier}
+                            metric="ttft"
+                            maxMs={s.maxDuration}
+                            liveTps={rowRunning ? childLiveTps : null}
+                            elapsedMs={elapsedRunningMs}
                           />
                         }
-                        className="w-[224px]"
+                        className={BREAKDOWN_CARD_CLASS}
                         align="end"
                         openDelay={180}
                       >
@@ -1911,23 +1953,45 @@ export function RequestLog({
                       {rowRunning && r.inputTokens === 0 ? (
                         <EmptyDash className="text-[11px]" />
                       ) : (
-                        <HitRatePill
-                          read={r.cacheReadTokens}
-                          input={r.inputTokens}
-                          write={r.cacheCreateTokens}
-                        />
+                        <Hint
+                          content={
+                            <RequestBreakdown r={r} tier={stepTier} metric="hit" maxMs={s.maxDuration} />
+                          }
+                          className={BREAKDOWN_CARD_CLASS}
+                          align="end"
+                          openDelay={180}
+                        >
+                          <span className="flex w-full justify-center">
+                            <HitRatePill
+                              read={r.cacheReadTokens}
+                              input={r.inputTokens}
+                              write={r.cacheCreateTokens}
+                            />
+                          </span>
+                        </Hint>
                       )}
                     </td>
                     <td ref={setTokenCellRef(rKey)} className={TD_NUM}>
                       {rowRunning && tokenTotal === 0 ? (
                         <EmptyDash />
                       ) : (
-                        <OdometerTokens
-                          key={`${rKey}:${scopeKey}`}
-                          value={tokenTotal}
-                          accentColor={rowSrcColor}
-                          rollDelayMs={380}
-                        />
+                        <Hint
+                          content={
+                            <RequestBreakdown r={r} tier={stepTier} metric="tokens" maxMs={s.maxDuration} />
+                          }
+                          className={BREAKDOWN_CARD_CLASS}
+                          align="end"
+                          openDelay={180}
+                        >
+                          <span className="inline-flex justify-end">
+                            <OdometerTokens
+                              key={`${rKey}:${scopeKey}`}
+                              value={tokenTotal}
+                              accentColor={rowSrcColor}
+                              rollDelayMs={380}
+                            />
+                          </span>
+                        </Hint>
                       )}
                     </td>
                     <td
@@ -1936,21 +2000,16 @@ export function RequestLog({
                     >
                       <Hint
                         content={
-                          <SpeedDurationCard
-                            data={{
-                              kind: "request",
-                              durationMs: r.durationMs,
-                              ttftMs: r.timeToFirstTokenMs,
-                              maxMs: s.maxDuration,
-                              status: r.status,
-                              speed: r.tokensPerSec,
-                              decode: r.decodeTokensPerSec,
-                              liveTps: rowRunning ? childLiveTps : null,
-                              elapsedMs: elapsedRunningMs,
-                            }}
+                          <RequestBreakdown
+                            r={r}
+                            tier={stepTier}
+                            metric="speed"
+                            maxMs={s.maxDuration}
+                            liveTps={rowRunning ? childLiveTps : null}
+                            elapsedMs={elapsedRunningMs}
                           />
                         }
-                        className="w-[224px]"
+                        className={BREAKDOWN_CARD_CLASS}
                         align="end"
                         openDelay={160}
                       >
@@ -2109,7 +2168,7 @@ export function RequestLog({
                         )}
                         {activeSubCount > 0 && liveInfo && (
                           <Hint
-                            className="w-[268px]"
+                            className="w-[316px]"
                             openDelay={140}
                             content={<SubagentsHintCard info={liveInfo} />}
                           >
@@ -2122,9 +2181,15 @@ export function RequestLog({
                             </span>
                           </Hint>
                         )}
-                        <span className="shrink-0 rounded-full bg-accent px-1.5 py-px text-[10px] text-muted-foreground tabular-nums">
-                          {fmtNumber(s.calls)}
-                        </span>
+                        <Hint
+                          className={BREAKDOWN_CARD_CLASS}
+                          openDelay={160}
+                          content={<GroupBreakdown g={g} metric="calls" />}
+                        >
+                          <span className="shrink-0 rounded-full bg-accent px-1.5 py-px text-[10px] text-muted-foreground tabular-nums transition-colors hover:text-foreground">
+                            {fmtNumber(s.calls)}
+                          </span>
+                        </Hint>
                         {s.errors > 0 && (
                           <span className="inline-flex shrink-0 items-center gap-1 text-[10px] text-danger tabular-nums">
                             <StatusDot kind="error" />
@@ -2142,38 +2207,27 @@ export function RequestLog({
                     </td>
                     <td className={cn(TD_BASE, "max-w-0")}>
                       <div className="flex min-w-0 items-center gap-1">
-                        {s.modelUsage.primary && (
+                        {primaryModel && (
                           <Hint
-                            className="w-[260px]"
-                            openDelay={320}
-                            content={
-                              <HintText title="主智能体用量最多的模型">
-                                <span className="font-mono">{s.modelUsage.primary.modelId}</span>
-                                <span className="ml-1.5 tabular-nums text-muted-foreground">
-                                  {fmtTokens(s.modelUsage.primary.tokens)} Token
-                                </span>
-                              </HintText>
-                            }
+                            className={BREAKDOWN_CARD_CLASS}
+                            openDelay={200}
+                            content={<GroupBreakdown g={g} metric="model" />}
                           >
-                            <span className="inline-block max-w-full truncate rounded bg-accent/70 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
-                              {shortModelId(s.modelUsage.primary.modelId)}
+                            <span className="flex min-w-0 items-center gap-1">
+                              <span className="inline-block max-w-full truncate rounded bg-accent/70 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                                {shortModelId(primaryModel.modelId)}
+                              </span>
+                              {s.modelUsage.otherCount > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => e.stopPropagation()}
+                                  className="shrink-0 rounded px-1 py-0.5 text-[10px] font-medium text-muted-foreground tabular-nums transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-clay/40"
+                                  aria-label={`查看本次对话的全部 ${s.modelUsage.otherCount + 1} 个模型用量`}
+                                >
+                                  +{s.modelUsage.otherCount}
+                                </button>
+                              )}
                             </span>
-                          </Hint>
-                        )}
-                        {s.modelUsage.otherCount > 0 && (
-                          <Hint
-                            content={<ModelUsageCard main={s.modelUsage.main} sub={s.modelUsage.sub} />}
-                            className="w-[280px]"
-                            openDelay={160}
-                          >
-                            <button
-                              type="button"
-                              onClick={(e) => e.stopPropagation()}
-                              className="shrink-0 rounded px-1 py-0.5 text-[10px] font-medium text-muted-foreground tabular-nums transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-clay/40"
-                              aria-label={`查看本次对话的全部 ${s.modelUsage.otherCount + 1} 个模型用量`}
-                            >
-                              +{s.modelUsage.otherCount}
-                            </button>
                           </Hint>
                         )}
                       </div>
@@ -2181,20 +2235,9 @@ export function RequestLog({
                     <td className={cn(TD_BASE, "text-center")}>
                       <Hint
                         content={
-                          <SpeedDurationCard
-                            data={{
-                              kind: "session",
-                              totalMs: s.totalDuration,
-                              ttftSumMs: s.ttftSum,
-                              ttftCount: s.ttftCount,
-                              requests: s.calls,
-                              speed: s.speed,
-                              decode: s.decode,
-                              liveInfo,
-                            }}
-                          />
+                          <GroupBreakdown g={g} metric="ttft" live={sessionLiveBanner(liveInfo)} />
                         }
-                        className="w-[224px]"
+                        className={BREAKDOWN_CARD_CLASS}
                         align="end"
                         openDelay={180}
                       >
@@ -2204,43 +2247,24 @@ export function RequestLog({
                       </Hint>
                     </td>
                     <td className={cn(TD_BASE, "text-center")}>
-                      <HitRatePill read={s.cacheRead} input={s.input} write={s.cacheCreate} />
+                      <Hint
+                        className={BREAKDOWN_CARD_CLASS}
+                        align="end"
+                        openDelay={180}
+                        content={<GroupBreakdown g={g} metric="hit" />}
+                      >
+                        <span className="flex w-full justify-center">
+                          <HitRatePill read={s.cacheRead} input={s.input} write={s.cacheCreate} />
+                        </span>
+                      </Hint>
                     </td>
                     <td ref={setTokenCellRef(gKey)} className={TD_NUM}>
-                      {hasVisibleMultiSource ? (
-                        <Hint
-                          className="w-[264px]"
-                          align="end"
-                          openDelay={160}
-                          content={
-                            <MultiAgentTokensCard
-                              breakdown={sourceBreakdown}
-                              totalTokens={gTokens}
-                              cacheRead={s.cacheRead}
-                              input={s.input}
-                              output={s.output}
-                              cacheCreate={s.cacheCreate}
-                            />
-                          }
-                        >
-                          <div className="flex w-full flex-col items-end gap-1">
-                            <OdometerTokens
-                              key={`${gKey}:${scopeKey}`}
-                              value={gTokens}
-                              accentColor={srcColor}
-                              rollDelayMs={380}
-                            />
-                            <StackBar
-                              segments={sourceBreakdown.map((b) => ({
-                                value: b.tokens,
-                                color: sourceColorVar(b.source),
-                              }))}
-                              max={maxTotal}
-                              className="w-full"
-                            />
-                          </div>
-                        </Hint>
-                      ) : (
+                      <Hint
+                        className={BREAKDOWN_CARD_CLASS}
+                        align="end"
+                        openDelay={160}
+                        content={<GroupBreakdown g={g} metric="tokens" />}
+                      >
                         <div className="flex w-full flex-col items-end gap-1">
                           <OdometerTokens
                             key={`${gKey}:${scopeKey}`}
@@ -2249,16 +2273,24 @@ export function RequestLog({
                             rollDelayMs={380}
                           />
                           <StackBar
-                            segments={[
-                              { value: s.cacheRead, color: srcColor },
-                              { value: Math.max(s.input - s.cacheRead, 0), color: "var(--cds-gray-350)" },
-                              { value: s.output, color: "var(--cds-gray-500)" },
-                            ]}
+                            segments={
+                              rowBuckets
+                                ? rowBuckets.map((b) => ({
+                                    value: b.stats.input + b.stats.output,
+                                    color: bucketSegmentColor(b.tier, b.source),
+                                  }))
+                                : [
+                                    { value: s.cacheRead, color: srcColor },
+                                    { value: Math.max(s.input - s.cacheRead, 0), color: "var(--cds-gray-350)" },
+                                    { value: s.output, color: "var(--cds-gray-500)" },
+                                  ]
+                            }
                             max={maxTotal}
+                            showTitle={false}
                             className="w-full"
                           />
                         </div>
-                      )}
+                      </Hint>
                     </td>
                     <td
                       ref={setSpeedCellRef(gKey)}
@@ -2266,20 +2298,9 @@ export function RequestLog({
                     >
                       <Hint
                         content={
-                          <SpeedDurationCard
-                            data={{
-                              kind: "session",
-                              totalMs: s.totalDuration,
-                              ttftSumMs: s.ttftSum,
-                              ttftCount: s.ttftCount,
-                              requests: s.calls,
-                              speed: s.speed,
-                              decode: s.decode,
-                              liveInfo,
-                            }}
-                          />
+                          <GroupBreakdown g={g} metric="speed" live={sessionLiveBanner(liveInfo)} />
                         }
-                        className="w-[224px]"
+                        className={BREAKDOWN_CARD_CLASS}
                         align="end"
                         openDelay={160}
                       >
@@ -2309,7 +2330,16 @@ export function RequestLog({
                       ))}
                     </td>
                     <td className={TD_NUM}>
-                      <SplitCost usd={s.costUsd} cny={s.costCny} />
+                      <Hint
+                        className={BREAKDOWN_CARD_CLASS}
+                        align="end"
+                        openDelay={180}
+                        content={<GroupBreakdown g={g} metric="cost" />}
+                      >
+                        <span className="inline-flex justify-end">
+                          <SplitCost usd={s.costUsd} cny={s.costCny} primary={groupPrimaryCurrency(g)} />
+                        </span>
+                      </Hint>
                     </td>
                   </tr>
 
@@ -2336,6 +2366,8 @@ export function RequestLog({
                         : subHasRunningRow
                           ? "在途"
                           : null;
+                      const subLiveBanner: BreakdownLive | null =
+                        subIsLive && subLivePhaseText ? { label: "子智能体运行中", value: subLivePhaseText } : null;
 
                       return (
                         <Fragment key={item.key}>
@@ -2470,19 +2502,22 @@ export function RequestLog({
                             </td>
                             <td className={cn(TD_BASE, "max-w-0")}>
                               {item.stats.modelUsage.primary ? (
-                                <div className="flex min-w-0 items-center gap-1">
-                                  <span
-                                    className="inline-block max-w-full truncate rounded bg-accent/70 px-1.5 py-0.5 font-mono text-[10px] text-foreground/85"
-                                    title={item.stats.modelUsage.primary.modelId}
-                                  >
-                                    {shortModelId(item.stats.modelUsage.primary.modelId)}
-                                  </span>
-                                  {item.stats.modelUsage.otherCount > 0 && (
-                                    <span className="shrink-0 text-[10px] text-muted-foreground tabular-nums">
-                                      +{item.stats.modelUsage.otherCount}
+                                <Hint
+                                  content={<SubtaskBreakdown rows={item.rows} source={item.source} metric="model" />}
+                                  className={BREAKDOWN_CARD_CLASS}
+                                  openDelay={200}
+                                >
+                                  <div className="flex min-w-0 items-center gap-1">
+                                    <span className="inline-block max-w-full truncate rounded bg-accent/70 px-1.5 py-0.5 font-mono text-[10px] text-foreground/85">
+                                      {shortModelId(item.stats.modelUsage.primary.modelId)}
                                     </span>
-                                  )}
-                                </div>
+                                    {item.stats.modelUsage.otherCount > 0 && (
+                                      <span className="shrink-0 text-[10px] text-muted-foreground tabular-nums">
+                                        +{item.stats.modelUsage.otherCount}
+                                      </span>
+                                    )}
+                                  </div>
+                                </Hint>
                               ) : subLivePhaseText ? (
                                 <span
                                   className="font-mono text-[10px]"
@@ -2498,19 +2533,14 @@ export function RequestLog({
                               {item.rows.length > 0 ? (
                                 <Hint
                                   content={
-                                    <SpeedDurationCard
-                                      data={{
-                                        kind: "session",
-                                        totalMs: item.stats.totalDuration,
-                                        ttftSumMs: item.stats.ttftSum,
-                                        ttftCount: item.stats.ttftCount,
-                                        requests: item.stats.calls,
-                                        speed: item.stats.speed,
-                                        decode: item.stats.decode,
-                                      }}
+                                    <SubtaskBreakdown
+                                      rows={item.rows}
+                                      source={item.source}
+                                      metric="ttft"
+                                      live={subLiveBanner}
                                     />
                                   }
-                                  className="w-[224px]"
+                                  className={BREAKDOWN_CARD_CLASS}
                                   align="end"
                                   openDelay={180}
                                 >
@@ -2524,23 +2554,41 @@ export function RequestLog({
                             </td>
                             <td className={cn(TD_BASE, "text-center")}>
                               {item.rows.length > 0 ? (
-                                <HitRatePill
-                                  read={item.stats.cacheRead}
-                                  input={item.stats.input}
-                                  write={item.stats.cacheCreate}
-                                />
+                                <Hint
+                                  content={<SubtaskBreakdown rows={item.rows} source={item.source} metric="hit" />}
+                                  className={BREAKDOWN_CARD_CLASS}
+                                  align="end"
+                                  openDelay={180}
+                                >
+                                  <span className="flex w-full justify-center">
+                                    <HitRatePill
+                                      read={item.stats.cacheRead}
+                                      input={item.stats.input}
+                                      write={item.stats.cacheCreate}
+                                    />
+                                  </span>
+                                </Hint>
                               ) : (
                                 <EmptyDash className="text-[11px]" />
                               )}
                             </td>
                             <td ref={setTokenCellRef(subCellKey)} className={TD_NUM}>
                               {subTokens > 0 ? (
-                                <OdometerTokens
-                                  key={`${subCellKey}:${scopeKey}`}
-                                  value={subTokens}
-                                  accentColor={subColor}
-                                  rollDelayMs={380}
-                                />
+                                <Hint
+                                  content={<SubtaskBreakdown rows={item.rows} source={item.source} metric="tokens" />}
+                                  className={BREAKDOWN_CARD_CLASS}
+                                  align="end"
+                                  openDelay={180}
+                                >
+                                  <span className="inline-flex justify-end">
+                                    <OdometerTokens
+                                      key={`${subCellKey}:${scopeKey}`}
+                                      value={subTokens}
+                                      accentColor={subColor}
+                                      rollDelayMs={380}
+                                    />
+                                  </span>
+                                </Hint>
                               ) : (
                                 <EmptyDash />
                               )}
@@ -2552,19 +2600,14 @@ export function RequestLog({
                               {item.rows.length > 0 ? (
                                 <Hint
                                   content={
-                                    <SpeedDurationCard
-                                      data={{
-                                        kind: "session",
-                                        totalMs: item.stats.totalDuration,
-                                        ttftSumMs: item.stats.ttftSum,
-                                        ttftCount: item.stats.ttftCount,
-                                        requests: item.stats.calls,
-                                        speed: item.stats.speed,
-                                        decode: item.stats.decode,
-                                      }}
+                                    <SubtaskBreakdown
+                                      rows={item.rows}
+                                      source={item.source}
+                                      metric="speed"
+                                      live={subLiveBanner}
                                     />
                                   }
-                                  className="w-[224px]"
+                                  className={BREAKDOWN_CARD_CLASS}
                                   align="end"
                                   openDelay={160}
                                 >
@@ -2613,7 +2656,20 @@ export function RequestLog({
                             </td>
                             <td className={TD_NUM}>
                               {item.rows.length > 0 ? (
-                                <SplitCost usd={item.stats.costUsd} cny={item.stats.costCny} />
+                                <Hint
+                                  content={<SubtaskBreakdown rows={item.rows} source={item.source} metric="cost" />}
+                                  className={BREAKDOWN_CARD_CLASS}
+                                  align="end"
+                                  openDelay={180}
+                                >
+                                  <span className="inline-flex justify-end">
+                                    <SplitCost
+                                      usd={item.stats.costUsd}
+                                      cny={item.stats.costCny}
+                                      primary={dominantCurrency(item.rows) ?? "cny"}
+                                    />
+                                  </span>
+                                </Hint>
                               ) : (
                                 <EmptyDash />
                               )}

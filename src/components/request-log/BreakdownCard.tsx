@@ -1,0 +1,925 @@
+import { Fragment, type CSSProperties, type ReactNode } from "react";
+import { fmtAmount, fmtDuration, fmtNumber, fmtSeconds, fmtSpeed, fmtTokens, moneyRate } from "@/format";
+import { sourceColorVar, sourceLabel, sourceMeta } from "@/lib/sourceRegistry";
+import { cn } from "@/lib/utils";
+import { HitRatePill, TtftPill, Waterfall, fmtHitPct, hitTone, ttftTone, type StatusTone } from "../ui/data-viz";
+
+/* ==========================================================================
+   请求日志悬停卡（F1 · 焦点列矩阵）：七列共用同一张卡
+   ┌ 小标题 · 按 Agent 拆分                       ■ 主智能体 ▨ 子智能体 ┐
+   │ 大号主数字 + 单位                                          辅助值 │
+   │ 构成条 / 耗时瀑布                                                 │
+   │ 执行单元        请求  Tokens  首字  命中  速度  费用                │
+   │                       ━━━━━ ← 悬停列：表头亮线 + 整列提亮 + 第二行  │
+   │ 主智能体                                                          │
+   │ ■ Antigravity    145   42.84M  10.0s 94.8%  91.4  $17.04          │
+   │ 子智能体 · 2 个 Agent（多 Agent 时给出子合计）                     │
+   │  ▨ Antigravity    31    1.28M   8.9s 75.7%   101   $2.27          │
+   │  ▨ DSH           479   21.20M   2.1s 96.3%   128   ¥3.02          │
+   │ 合计             655   65.31M   4.1s 94.9%   104  $19.31          │
+   │ 统计条（发丝线分隔，无底色）                                       │
+   └ 口径脚注                                                          ┘
+   悬停「模型用量」时矩阵下钻到模型层：多模型的 Agent 下展开模型行（树形连线，
+   色块按用量递减透明度），超过 4 个模型折叠为「其他 N 个模型」。
+   视觉语法：实心 = 主智能体，同色斜纹 = 子智能体；颜色 = 执行 Agent 身份色。
+   ========================================================================== */
+
+export type BreakdownMetric = "calls" | "model" | "ttft" | "hit" | "tokens" | "speed" | "cost";
+export type CostCurrency = "usd" | "cny";
+export type BucketTier = "main" | "sub";
+
+export interface BreakdownModel {
+  modelId: string;
+  tokens: number;
+}
+
+/** groupStats 的结构子集：会话 / 子任务 / 单步三级都用它 */
+export interface BreakdownStats {
+  calls: number;
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheCreate: number;
+  costUsd: number;
+  costCny: number;
+  errors: number;
+  running: number;
+  cancelled: number;
+  totalDuration: number;
+  speed: number | null;
+  decode: number | null;
+  ttft: number | null;
+  ttftSum: number;
+  ttftCount: number;
+  models: BreakdownModel[];
+}
+
+/** 执行单元内某个模型（或折叠后的「其他 N 个模型」）的统计 */
+export interface BreakdownModelGroup {
+  key: string;
+  label: string;
+  /** 完整名称（折叠行为所含模型列表），用于原生悬停提示 */
+  title: string;
+  other?: boolean;
+  stats: BreakdownStats;
+}
+
+/** 执行单元：主智能体，或按执行 Agent（数据源）归类的子智能体 */
+export interface BreakdownBucket {
+  key: string;
+  tier: BucketTier;
+  source: string;
+  /** 子智能体会话数（主智能体恒为 0） */
+  tasks: number;
+  stats: BreakdownStats;
+  /** 仅「模型用量」卡需要：按用量降序的模型分组 */
+  models?: BreakdownModelGroup[];
+}
+
+export interface BreakdownLive {
+  label: string;
+  value: string;
+}
+
+/** 卡片宽度由内容自身决定（矩阵 500px / 单执行单元 292px；不透明底，避免表格内容透出），Hint 外壳不再限宽 */
+export const BREAKDOWN_CARD_CLASS = "w-auto max-w-none bg-popover backdrop-blur-none";
+
+/** 矩阵统一下钻到模型行，首列要放树形缩进后的模型全名 */
+const MATRIX_WIDTH = 540;
+const SINGLE_WIDTH = 292;
+
+/* -------------------------------- 视觉语法 -------------------------------- */
+
+const stripe = (color: string) =>
+  `repeating-linear-gradient(135deg, ${color} 0 1.6px, transparent 1.6px 3.4px)`;
+
+/** 色块 / 构成段的填充：主智能体实心，子智能体同色斜纹 */
+export function bucketFill(tier: BucketTier, source: string): CSSProperties {
+  const c = sourceColorVar(source);
+  return tier === "main" ? { background: c } : { backgroundImage: stripe(c), boxShadow: `inset 0 0 0 1px ${c}` };
+}
+
+/** 供 StackBar 这类只接受 background 字符串的组件使用 */
+export function bucketSegmentColor(tier: BucketTier, source: string): string {
+  const c = sourceColorVar(source);
+  return tier === "main" ? c : stripe(c);
+}
+
+/** 模型行色块深浅：按用量排名递减；折叠行最浅 */
+const MODEL_OPACITY = [1, 0.62, 0.4, 0.26];
+const modelOpacity = (index: number, other?: boolean) => (other ? 0.18 : (MODEL_OPACITY[index] ?? 0.2));
+
+function Swatch({ tier, source, opacity }: { tier: BucketTier; source: string; opacity?: number }) {
+  return (
+    <span
+      className="inline-block size-2 shrink-0 rounded-[2px]"
+      style={{ ...bucketFill(tier, source), opacity }}
+      aria-hidden
+    />
+  );
+}
+
+function Legend() {
+  const neutral = "var(--cds-text-secondary)";
+  return (
+    <span className="flex shrink-0 items-center gap-2.5 text-[9.5px] text-muted-foreground">
+      <span className="inline-flex items-center gap-1">
+        <span className="inline-block size-[7px] rounded-[2px]" style={{ background: neutral }} />
+        主智能体
+      </span>
+      <span className="inline-flex items-center gap-1">
+        <span
+          className="inline-block size-[7px] rounded-[2px]"
+          style={{ backgroundImage: stripe(neutral), boxShadow: `inset 0 0 0 1px ${neutral}` }}
+        />
+        子智能体
+      </span>
+    </span>
+  );
+}
+
+/** 构成条：组间 3px 缝、组内 1px 发丝缝，flex-grow 按值分配 */
+function CompositionBar({
+  groups,
+}: {
+  groups: { key: string; parts: { key: string; value: number; style: CSSProperties }[] }[];
+}) {
+  const shown = groups
+    .map((g) => ({ ...g, parts: g.parts.filter((p) => p.value > 0) }))
+    .filter((g) => g.parts.length > 0);
+  return (
+    <div className="mt-2.5 flex h-1.5 gap-[3px] overflow-hidden rounded-full bg-accent/60" aria-hidden>
+      {shown.map((g) => {
+        const sum = g.parts.reduce((s, p) => s + p.value, 0);
+        return (
+          <div key={g.key} className="flex h-full min-w-[2px] gap-px" style={{ flexGrow: sum, flexBasis: 0 }}>
+            {g.parts.map((p) => (
+              <div key={p.key} className="h-full min-w-[2px]" style={{ flexGrow: p.value, flexBasis: 0, ...p.style }} />
+            ))}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+/** 发丝线分隔的统计条（替代灰底指标格） */
+export function StatStrip({ items }: { items: { label: string; value: string; note?: string }[] }) {
+  if (items.length === 0) return null;
+  return (
+    <div className="mt-2.5 flex border-t border-border/50 pt-2">
+      {items.map((it, i) => (
+        <div key={it.label} className={cn("min-w-0 flex-1 px-2.5", i === 0 ? "pl-0" : "border-l border-border/50")}>
+          <div className="truncate text-[9.5px] text-muted-foreground">{it.label}</div>
+          <div className="mt-px flex items-baseline gap-1 text-[12px] font-semibold tabular-nums">
+            <span className="truncate">{it.value}</span>
+            {it.note && <span className="shrink-0 text-[9.5px] font-normal text-muted-foreground">{it.note}</span>}
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/* -------------------------------- 指标口径 -------------------------------- */
+
+const usdEq = (s: BreakdownStats) => s.costUsd + s.costCny / moneyRate();
+const promptTotal = (s: BreakdownStats) => s.input + Math.max(s.cacheCreate, 0);
+const hitRate = (s: BreakdownStats) => (promptTotal(s) > 0 ? s.cacheRead / promptTotal(s) : null);
+const pctText = (v: number) => `${Math.round(v * 100)}%`;
+const shareText = (v: number) => (v > 0 && v < 0.01 ? "<1%" : pctText(v));
+
+const TONE_TEXT: Record<StatusTone, string> = {
+  success: "text-success",
+  warn: "text-warn",
+  danger: "text-danger",
+};
+
+export function costText(s: Pick<BreakdownStats, "costUsd" | "costCny">, primary: CostCurrency): string {
+  const u = s.costUsd;
+  const c = s.costCny;
+  if (c === 0) return fmtAmount(u, "usd");
+  if (u === 0) return fmtAmount(c, "cny");
+  return primary === "usd"
+    ? `${fmtAmount(u, "usd")} · ${fmtAmount(c, "cny")}`
+    : `${fmtAmount(c, "cny")} · ${fmtAmount(u, "usd")}`;
+}
+
+const METRIC_TITLE: Record<BreakdownMetric, string> = {
+  calls: "请求数",
+  model: "模型用量",
+  ttft: "首字延迟",
+  hit: "缓存命中率",
+  tokens: "Tokens",
+  speed: "速度",
+  cost: "费用",
+};
+
+type ColKey = "calls" | "tokens" | "ttft" | "hit" | "speed" | "cost";
+
+/** 六个数据列等宽：悬停光带无论落在哪一列都一样宽 */
+const COL_W = 60;
+
+/**
+ * 悬停列「胶囊列头 + 发丝框」（W2）：列头为实心胶囊，下方整列用 1px 发丝框从首行圈到合计行、
+ * 圆角收口，底色只留极淡一层（样式见 styles.css 的 .band-col）。
+ * 数据列一律居中：胶囊、大字、小字共用一条中轴。
+ */
+const BAND_BODY = "band-col";
+
+const COLS: { key: ColKey; label: string; width: number }[] = [
+  { key: "calls", label: "请求", width: COL_W },
+  { key: "tokens", label: "Tokens", width: COL_W },
+  { key: "ttft", label: "首字", width: COL_W },
+  { key: "hit", label: "命中", width: COL_W },
+  { key: "speed", label: "速度", width: COL_W },
+  { key: "cost", label: "费用", width: COL_W },
+];
+
+const focusColumn = (m: BreakdownMetric): ColKey => (m === "model" ? "tokens" : m);
+
+const ADDITIVE: Partial<Record<ColKey, (s: BreakdownStats) => number>> = {
+  calls: (s) => s.calls,
+  tokens: (s) => s.input + s.output,
+  cost: usdEq,
+};
+
+/* -------------------------------- 矩阵 -------------------------------- */
+
+interface MatrixRow {
+  key: string;
+  kind: "agent" | "model";
+  tier: BucketTier;
+  source: string;
+  label: string;
+  title?: string;
+  meta?: string;
+  stats: BreakdownStats;
+  /** 子智能体缩进一级 */
+  nested: boolean;
+  /** 模型行：在本组中的序号 / 是否最后一行（决定树形连线收口） */
+  index?: number;
+  last?: boolean;
+  other?: boolean;
+  /** 单执行单元的模型矩阵：模型行不缩进、无树形连线 */
+  flat?: boolean;
+  /** Agent 行第二行小字（模型卡里只用一个模型时显示模型名） */
+  detail?: string;
+}
+
+interface MatrixSection {
+  key: string;
+  label?: string;
+  subtotal?: BreakdownStats | null;
+  rows: MatrixRow[];
+}
+
+function Matrix({
+  focus,
+  sections,
+  total,
+  primary,
+}: {
+  focus: ColKey;
+  sections: MatrixSection[];
+  total: BreakdownStats;
+  primary: CostCurrency;
+}) {
+  const lastIdx = COLS.length - 1;
+
+  const value = (key: ColKey, s: BreakdownStats): ReactNode => {
+    switch (key) {
+      case "calls":
+        return fmtNumber(s.calls);
+      case "tokens":
+        return fmtTokens(s.input + s.output);
+      case "ttft":
+        return s.ttft == null ? "—" : <span className={TONE_TEXT[ttftTone(s.ttft)]}>{fmtSeconds(s.ttft)}</span>;
+      case "hit": {
+        const r = hitRate(s);
+        return r == null ? "—" : <span className={TONE_TEXT[hitTone(r)]}>{fmtHitPct(r)}%</span>;
+      }
+      case "speed":
+        return fmtSpeed(s.speed);
+      case "cost": {
+        if (s.costUsd !== 0 && s.costCny !== 0) {
+          const [a, b] =
+            primary === "usd"
+              ? [fmtAmount(s.costUsd, "usd"), fmtAmount(s.costCny, "cny")]
+              : [fmtAmount(s.costCny, "cny"), fmtAmount(s.costUsd, "usd")];
+          return (
+            <>
+              {a}
+              <span className="block text-[9.5px] font-normal text-muted-foreground">{b}</span>
+            </>
+          );
+        }
+        return costText(s, primary);
+      }
+    }
+  };
+
+  const secondLine = (key: ColKey, s: BreakdownStats): string => {
+    const add = ADDITIVE[key];
+    if (add) {
+      const t = add(total);
+      return t > 0 ? shareText(add(s) / t) : "—";
+    }
+    if (key === "ttft") return `${fmtNumber(s.ttftCount)} 次`;
+    if (key === "hit") return fmtTokens(s.cacheRead);
+    return `解 ${fmtSpeed(s.decode)}`;
+  };
+
+  const cellPad = (_i: number) => "px-1.5";
+
+  const firstBodyKey = sections[0]?.label ? `sec:${sections[0].key}` : sections[0]?.rows[0]?.key;
+
+  const dataCells = (s: BreakdownStats, opts: { second: boolean; model?: boolean; first?: boolean }) =>
+    COLS.map((c, i) => {
+      const on = c.key === focus;
+      return (
+        <td
+          key={c.key}
+          className={cn(
+            "overflow-hidden text-center align-middle tabular-nums",
+            cellPad(i),
+            opts.model ? "py-0.5 text-[10.5px]" : "py-1 text-[11px]",
+            on
+              ? cn("text-foreground", BAND_BODY, opts.first && "band-top", opts.model ? "font-medium" : "font-semibold")
+              : "text-foreground/55",
+          )}
+        >
+          {value(c.key, s)}
+          {on && opts.second && (
+            <span className="block text-[9.5px] font-normal text-muted-foreground">{secondLine(c.key, s)}</span>
+          )}
+        </td>
+      );
+    });
+
+  const labelCell = (r: MatrixRow) => {
+    if (r.kind === "agent") {
+      const meta = sourceMeta(r.source);
+      return (
+        <td className="py-1 pr-1 align-middle">
+          <div className={cn("flex min-w-0 items-center gap-1.5", r.nested && "pl-2")}>
+            <Swatch tier={r.tier} source={r.source} />
+            <span
+              className="shrink-0 text-[11px] font-medium"
+              style={r.tier === "sub" ? { color: meta?.textVar } : { color: "var(--cds-text-primary)" }}
+            >
+              {r.label}
+            </span>
+            {r.meta && <span className="min-w-0 truncate text-[9.5px] text-muted-foreground">{r.meta}</span>}
+          </div>
+          {r.detail && (
+            <div
+              className={cn(
+                "mt-px truncate font-mono text-[9.5px] text-muted-foreground",
+                r.nested ? "pl-[22px]" : "pl-[14px]",
+              )}
+              title={r.detail}
+            >
+              {r.detail}
+            </div>
+          )}
+        </td>
+      );
+    }
+    return (
+      <td className="relative py-0.5 pr-1 align-middle">
+        {!r.flat && (
+          <>
+            <span
+              className={cn("absolute top-0 w-px bg-border", r.nested ? "left-[11.5px]" : "left-[3.5px]", r.last ? "h-1/2" : "bottom-0")}
+              aria-hidden
+            />
+            <span
+              className={cn("absolute top-1/2 h-px w-[6px] bg-border", r.nested ? "left-[11.5px]" : "left-[3.5px]")}
+              aria-hidden
+            />
+          </>
+        )}
+        <div className={cn("flex min-w-0 items-center gap-1.5", r.flat ? "py-0.5" : r.nested ? "pl-[22px]" : "pl-[14px]")}>
+          <Swatch tier={r.tier} source={r.source} opacity={modelOpacity(r.index ?? 0, r.other)} />
+          <span
+            className={cn(
+              "min-w-0 truncate text-[10.5px] text-foreground/75",
+              r.other ? "text-muted-foreground" : "font-mono",
+            )}
+            title={r.title}
+          >
+            {r.label}
+          </span>
+        </div>
+      </td>
+    );
+  };
+
+  return (
+    <table className="mt-3 w-full table-fixed border-separate border-spacing-0">
+      <colgroup>
+        <col />
+        {COLS.map((c) => (
+          <col key={c.key} style={{ width: c.width }} />
+        ))}
+      </colgroup>
+      <thead>
+        <tr>
+          <th className="py-1.5 pl-0 text-left text-[10px] font-medium tracking-[0.04em] text-muted-foreground">
+            执行单元
+          </th>
+          {COLS.map((c, i) => {
+            const on = c.key === focus;
+            return (
+              <th
+                key={c.key}
+                className={cn(
+                  "whitespace-nowrap py-1.5 text-center text-[10px] font-medium tracking-[0.04em]",
+                  on ? "px-0.5" : cellPad(i),
+                  on ? "text-foreground" : "text-muted-foreground",
+                )}
+              >
+                {on ? (
+                  <span className="inline-block rounded-full bg-foreground px-2 py-px font-semibold text-popover">
+                    {c.label}
+                  </span>
+                ) : (
+                  c.label
+                )}
+              </th>
+            );
+          })}
+        </tr>
+      </thead>
+      <tbody>
+        {sections.map((sec) => (
+          <Fragment key={sec.key}>
+            {sec.label &&
+              (sec.subtotal ? (
+                <tr>
+                  <td className="pb-0.5 pt-2 text-[10px] font-medium tracking-[0.04em] text-muted-foreground">{sec.label}</td>
+                  {COLS.map((c, i) => (
+                    <td
+                      key={c.key}
+                      className={cn(
+                        "pb-0.5 pt-2 text-center text-[10px] tabular-nums",
+                        cellPad(i),
+                        c.key === focus
+                          ? cn("font-medium text-foreground/75", BAND_BODY, firstBodyKey === `sec:${sec.key}` && "band-top")
+                          : "text-muted-foreground/80 [&>span]:opacity-70",
+                      )}
+                    >
+                      {value(c.key, sec.subtotal!)}
+                    </td>
+                  ))}
+                </tr>
+              ) : (
+                <tr>
+                  <td className="whitespace-nowrap pb-0.5 pt-2 text-[10px] font-medium tracking-[0.04em] text-muted-foreground">
+                    {sec.label}
+                  </td>
+                  {COLS.map((c) => (
+                    <td
+                      key={c.key}
+                      className={cn(c.key === focus && BAND_BODY, c.key === focus && firstBodyKey === `sec:${sec.key}` && "band-top")}
+                    />
+                  ))}
+                </tr>
+              ))}
+            {sec.rows.map((r) => (
+              <tr key={r.key} className="transition-colors hover:[&>td]:text-foreground">
+                {labelCell(r)}
+                {dataCells(r.stats, { second: true, model: r.kind === "model", first: r.key === firstBodyKey })}
+              </tr>
+            ))}
+          </Fragment>
+        ))}
+        <tr>
+          <td className="border-t border-border/50 pt-1.5 text-[11px] font-medium text-foreground/70">合计</td>
+          {COLS.map((c, i) => {
+            const on = c.key === focus;
+            return (
+              <td
+                key={c.key}
+                className={cn(
+                  "border-t border-border/50 pb-1.5 pt-1.5 text-center text-[11px] tabular-nums",
+                  cellPad(i),
+                  on ? cn("font-bold text-foreground", BAND_BODY, "band-bottom") : "font-medium text-foreground/70",
+                )}
+              >
+                {value(c.key, total)}
+              </td>
+            );
+          })}
+        </tr>
+      </tbody>
+    </table>
+  );
+}
+
+/* -------------------------------- 主组件 -------------------------------- */
+
+const shortModel = (id: string) => {
+  const slash = id.lastIndexOf("/");
+  return slash >= 0 && slash < id.length - 1 ? id.slice(slash + 1) : id;
+};
+
+export function BreakdownCard({
+  metric,
+  total,
+  buckets,
+  subTotal,
+  primaryCurrency,
+  scope,
+  waterfallMaxMs,
+  live,
+  status,
+}: {
+  metric: BreakdownMetric;
+  total: BreakdownStats;
+  /** 会话行 = 主智能体 + 按 Agent 归类的子智能体；单元 ≤ 1 时不出矩阵（模型卡多模型除外） */
+  buckets: BreakdownBucket[];
+  /** 全部子智能体合计（多个子 Agent 时显示在「子智能体」小标题行） */
+  subTotal?: BreakdownStats | null;
+  primaryCurrency: CostCurrency;
+  scope: "session" | "subtask" | "request";
+  /** 单步行：耗时瀑布按组内最长请求 asinh 缩放 */
+  waterfallMaxMs?: number;
+  live?: BreakdownLive | null;
+  /** 单步行的请求状态（决定缺数据时的脚注） */
+  status?: string;
+}) {
+  const multi = buckets.length > 1;
+  const isModel = metric === "model";
+  const single = buckets[0];
+  // 七张卡统一颗粒度：只要知道模型分组，就都下钻到模型行（不再只有模型卡展开）
+  const singleModels = !multi ? (single?.models ?? []) : [];
+  const showMatrix = multi || singleModels.length > 1;
+  const hasSub = buckets.some((b) => b.tier === "sub");
+  const hasMain = buckets.some((b) => b.tier === "main");
+  const focus = focusColumn(metric);
+  const totalTokens = total.input + total.output;
+  const bothCurrencies = total.costUsd !== 0 && total.costCny !== 0;
+  const isRequest = scope === "request";
+  const folded = buckets.some((b) => b.models?.some((m) => m.other));
+
+  /* ---------- 主数字 ---------- */
+  let hero: ReactNode;
+  let heroUnit = "";
+  let heroAux: ReactNode = null;
+  switch (metric) {
+    case "calls":
+      hero = fmtNumber(total.calls);
+      heroUnit = "次请求";
+      if (total.errors > 0) heroAux = <span className="text-danger">{fmtNumber(total.errors)} 失败</span>;
+      break;
+    case "model":
+      hero = String(total.models.length);
+      heroUnit = "个模型";
+      heroAux = `${fmtTokens(totalTokens)} Token`;
+      break;
+    case "tokens":
+      hero = fmtTokens(totalTokens);
+      heroUnit = "Token";
+      break;
+    case "ttft":
+      hero = <TtftPill ms={total.ttft} size="lg" />;
+      heroUnit = isRequest ? "首字" : "平均首字";
+      break;
+    case "hit":
+      hero = <HitRatePill read={total.cacheRead} input={total.input} write={total.cacheCreate} size="lg" />;
+      heroUnit = isRequest ? "本步命中" : "整体命中";
+      break;
+    case "speed":
+      hero = fmtSpeed(total.speed);
+      heroUnit = "tok/s 总速";
+      heroAux = `解码 ${fmtSpeed(total.decode)}`;
+      break;
+    case "cost": {
+      const usdFirst = primaryCurrency === "usd" ? total.costUsd !== 0 || total.costCny === 0 : total.costCny === 0;
+      hero = usdFirst ? fmtAmount(total.costUsd, "usd") : fmtAmount(total.costCny, "cny");
+      if (bothCurrencies) heroUnit = `+ ${usdFirst ? fmtAmount(total.costCny, "cny") : fmtAmount(total.costUsd, "usd")}`;
+      break;
+    }
+  }
+  const heroIsPill = metric === "ttft" || metric === "hit";
+
+  /* ---------- 构成条 / 瀑布 ---------- */
+  let bar: ReactNode = null;
+  const additive = ADDITIVE[focus];
+  if (isModel && showMatrix) {
+    bar = (
+      <CompositionBar
+        groups={buckets.map((b) => ({
+          key: b.key,
+          parts: (b.models && b.models.length > 0 ? b.models : [{ key: "all", label: "", title: "", stats: b.stats }]).map(
+            (m, i) => ({
+              key: m.key,
+              value: m.stats.input + m.stats.output,
+              style: { ...bucketFill(b.tier, b.source), opacity: modelOpacity(i, (m as BreakdownModelGroup).other) },
+            }),
+          ),
+        }))}
+      />
+    );
+  } else if (additive && multi) {
+    bar = (
+      <CompositionBar
+        groups={[
+          {
+            key: "all",
+            parts: buckets.map((b) => ({ key: b.key, value: additive(b.stats), style: bucketFill(b.tier, b.source) })),
+          },
+        ]}
+      />
+    );
+  } else if (metric === "tokens" || metric === "hit") {
+    const src = single?.source;
+    bar = (
+      <CompositionBar
+        groups={[
+          {
+            key: "all",
+            parts: [
+              {
+                key: "read",
+                value: total.cacheRead,
+                style: {
+                  background:
+                    metric === "hit" ? "var(--color-success)" : src ? sourceColorVar(src) : "var(--accent-brand)",
+                },
+              },
+              { key: "miss", value: Math.max(total.input - total.cacheRead, 0), style: { background: "var(--cds-gray-350)" } },
+              {
+                key: metric === "hit" ? "write" : "out",
+                value: metric === "hit" ? total.cacheCreate : total.output,
+                style: { background: "var(--cds-gray-500)" },
+              },
+            ],
+          },
+        ]}
+      />
+    );
+  } else if (metric === "ttft" || metric === "speed") {
+    const ttftForBar = isRequest ? total.ttft : total.ttftCount > 0 ? total.ttftSum : null;
+    bar = (
+      <Waterfall
+        durationMs={total.totalDuration}
+        ttftMs={ttftForBar}
+        maxMs={isRequest ? Math.max(waterfallMaxMs ?? 0, total.totalDuration, 1) : Math.max(total.totalDuration, 1)}
+        className="mt-2.5 h-1.5"
+      />
+    );
+  }
+
+  /* ---------- 矩阵分区 ---------- */
+  const sections: MatrixSection[] = [];
+  if (showMatrix) {
+    const agentMeta = (b: BreakdownBucket): string => {
+      const parts: string[] = [];
+      if (b.tier === "sub" && b.tasks > 0) parts.push(`${fmtNumber(b.tasks)} 任务`);
+      // 子智能体已有「N 任务」时不再追加模型数（下方模型行已经说明），避免首列被截断
+      if (b.models && b.models.length > 1 && !(b.tier === "sub" && b.tasks > 0)) {
+        parts.push(`${b.stats.models.length} 模型`);
+      }
+      return parts.join(" · ");
+    };
+    const rowsFor = (b: BreakdownBucket, nested: boolean): MatrixRow[] => {
+      const rows: MatrixRow[] = [
+        {
+          key: b.key,
+          kind: "agent",
+          tier: b.tier,
+          source: b.source,
+          label: sourceLabel(b.source),
+          meta: agentMeta(b),
+          detail: b.models?.length === 1 ? shortModel(b.models[0].label) : undefined,
+          stats: b.stats,
+          nested,
+        },
+      ];
+      if (b.models && b.models.length > 1) {
+        b.models.forEach((m, i) =>
+          rows.push({
+            key: `${b.key}:${m.key}`,
+            kind: "model",
+            tier: b.tier,
+            source: b.source,
+            label: m.other ? m.label : shortModel(m.label),
+            title: m.title,
+            stats: m.stats,
+            nested,
+            index: i,
+            last: i === b.models!.length - 1,
+            other: m.other,
+          }),
+        );
+      }
+      return rows;
+    };
+
+    if (multi) {
+      const mains = buckets.filter((b) => b.tier === "main");
+      const subs = buckets.filter((b) => b.tier === "sub");
+      const subAgents = new Set(subs.map((b) => b.source)).size;
+      if (mains.length > 0) {
+        sections.push({ key: "main", label: "主智能体", rows: mains.flatMap((b) => rowsFor(b, false)) });
+      }
+      if (subs.length > 0) {
+        sections.push({
+          key: "sub",
+          label: `子智能体 · ${subAgents} 个 Agent`,
+          subtotal: subs.length > 1 ? subTotal : null,
+          rows: subs.flatMap((b) => rowsFor(b, true)),
+        });
+      }
+    } else if (single) {
+      sections.push({
+        key: "models",
+        rows: singleModels.map((m, i) => ({
+          key: m.key,
+          kind: "model" as const,
+          tier: single.tier,
+          source: single.source,
+          label: m.other ? m.label : shortModel(m.label),
+          title: m.title,
+          stats: m.stats,
+          nested: false,
+          index: i,
+          other: m.other,
+          flat: true,
+        })),
+      });
+    }
+  }
+
+  /* ---------- 统计条 ---------- */
+  let cells: { label: string; value: string; note?: string }[] = [];
+  const decodeMs =
+    total.totalDuration > 0 && (isRequest ? total.ttft != null : total.ttftCount > 0)
+      ? Math.max(total.totalDuration - (isRequest ? (total.ttft ?? 0) : total.ttftSum), 0)
+      : null;
+  const ttftPart = isRequest ? total.ttft : total.ttftCount > 0 ? total.ttftSum : null;
+  const durShare = (v: number | null) =>
+    v != null && total.totalDuration > 0 ? pctText(Math.min(v / total.totalDuration, 1)) : undefined;
+  switch (metric) {
+    case "calls": {
+      const done = Math.max(total.calls - total.errors - total.cancelled - total.running, 0);
+      cells = [
+        { label: "完成", value: fmtNumber(done) },
+        { label: "失败 / 取消", value: `${fmtNumber(total.errors)} / ${fmtNumber(total.cancelled)}` },
+        { label: "进行中", value: fmtNumber(total.running) },
+      ];
+      break;
+    }
+    case "model":
+    case "tokens":
+      cells = [
+        { label: "缓存读", value: fmtTokens(total.cacheRead) },
+        { label: "未命中输入", value: fmtTokens(Math.max(total.input - total.cacheRead, 0)) },
+        { label: "输出", value: fmtTokens(total.output) },
+      ];
+      break;
+    case "hit":
+      cells = [
+        { label: "缓存读", value: fmtTokens(total.cacheRead) },
+        { label: "未命中输入", value: fmtTokens(Math.max(total.input - total.cacheRead, 0)) },
+        { label: "缓存写", value: fmtTokens(total.cacheCreate) },
+      ];
+      break;
+    case "ttft":
+      cells = [
+        { label: "总耗时", value: fmtDuration(total.totalDuration > 0 ? total.totalDuration : null) },
+        { label: isRequest ? "首字" : "首字累计", value: fmtDuration(ttftPart), note: durShare(ttftPart) },
+        { label: "解码阶段", value: fmtDuration(decodeMs), note: durShare(decodeMs) },
+      ];
+      break;
+    case "speed":
+      cells = [
+        { label: "总耗时", value: fmtDuration(total.totalDuration > 0 ? total.totalDuration : null) },
+        { label: "输出", value: fmtTokens(total.output) },
+        { label: isRequest ? "首字" : "平均首字", value: fmtDuration(total.ttft) },
+      ];
+      break;
+    case "cost":
+      if (bothCurrencies) {
+        const usdCell = { label: "美元计价部分", value: fmtAmount(total.costUsd, "usd") };
+        const cnyCell = { label: "人民币计价部分", value: fmtAmount(total.costCny, "cny") };
+        cells = primaryCurrency === "usd" ? [usdCell, cnyCell] : [cnyCell, usdCell];
+      }
+      break;
+  }
+
+  /* ---------- 脚注 ---------- */
+  let footer = "";
+  switch (metric) {
+    case "calls":
+      footer = multi ? "按 API 调用次数计 · 子智能体按执行 Agent 归类" : "按 API 调用次数计";
+      break;
+    case "model":
+      footer = showMatrix
+        ? `Token = 输入 + 输出 · 模型行深浅按用量递减${folded ? " · 超过 4 个模型折叠为「其他」" : ""}`
+        : "Token = 输入 + 输出";
+      break;
+    case "tokens":
+      footer = "输入（含缓存读）+ 输出";
+      break;
+    case "hit":
+      footer = "缓存读 ÷ 总 prompt（未缓存输入 + 缓存读 + 缓存写）";
+      break;
+    case "ttft":
+    case "speed":
+      if (total.totalDuration <= 0) {
+        footer = isRequest
+          ? status === "running"
+            ? "步骤尚未落库，完成后写入精确耗时"
+            : "该请求没有耗时数据，无法拆分"
+          : "尚无已落库耗时数据";
+      } else if (ttftPart == null) {
+        footer = isRequest ? "该请求缺少首字时间戳，无法拆分" : "缺少首字时间戳，无法拆分";
+      } else if (metric === "ttft") {
+        footer = isRequest
+          ? `≤5s 绿 / 5–10s 黄 / >10s 红 · 耗时条按组内最长 ${fmtDuration(waterfallMaxMs ?? null)} 压缩`
+          : `按 ${fmtNumber(total.calls)} 条请求${
+              total.ttftCount < total.calls ? ` · ${fmtNumber(total.ttftCount)} 条有首字` : ""
+            } · ≤5s 绿 / 5–10s 黄 / >10s 红`;
+      } else {
+        footer = "总速 = 输出 ÷ 耗时 · 解码 = 输出 ÷ (耗时 − 首字)";
+      }
+      break;
+    case "cost":
+      footer = bothCurrencies
+        ? `${primaryCurrency === "usd" ? "美元" : "人民币"}在前（主智能体计价币种）· 占比按 1 USD = ${moneyRate()} CNY 折算`
+        : "按各模型价格表币种计价";
+      break;
+  }
+
+  const eyebrowSuffix = multi
+    ? " · 按 Agent 拆分"
+    : showMatrix
+      ? " · 按模型拆分"
+      : scope === "subtask"
+        ? " · 子任务"
+        : isRequest
+          ? " · 本步"
+          : "";
+
+  return (
+    <div style={{ width: showMatrix ? MATRIX_WIDTH : SINGLE_WIDTH }}>
+      <div className="flex items-center justify-between gap-2">
+        <span className="truncate text-[10px] font-medium tracking-[0.04em] text-muted-foreground">
+          {METRIC_TITLE[metric]}
+          {eyebrowSuffix}
+        </span>
+        {multi && hasMain && hasSub && <Legend />}
+      </div>
+
+      <div className="mt-1.5 flex items-center gap-1.5">
+        {heroIsPill ? hero : <span className="text-[22px] font-semibold leading-none tabular-nums">{hero}</span>}
+        {heroUnit && <span className="text-[11px] text-muted-foreground tabular-nums">{heroUnit}</span>}
+        {heroAux && <span className="ml-auto text-[11px] text-foreground/75 tabular-nums">{heroAux}</span>}
+      </div>
+
+      {live && (
+        <div className="mt-2 flex items-center justify-between gap-2 rounded-md bg-clay/12 px-2 py-1 text-[10.5px] text-clay">
+          <span className="min-w-0 truncate">{live.label}</span>
+          <span className="shrink-0 font-mono font-semibold tabular-nums">{live.value}</span>
+        </div>
+      )}
+
+      {bar}
+
+      {showMatrix && <Matrix focus={focus} sections={sections} total={total} primary={primaryCurrency} />}
+
+      {!showMatrix && isModel && single && (
+        <div className="mt-2.5 space-y-1">
+          {(single.models && single.models.length > 0
+            ? single.models.map((m) => ({ id: m.label, tokens: m.stats.input + m.stats.output }))
+            : single.stats.models.map((m) => ({ id: m.modelId, tokens: m.tokens }))
+          ).map((m) => (
+            <div key={m.id} className="flex items-center justify-between gap-2.5">
+              <span className="min-w-0 truncate font-mono text-[10.5px] text-foreground/90" title={m.id}>
+                {m.id}
+              </span>
+              <span className="shrink-0 text-[11px] text-muted-foreground tabular-nums">{fmtTokens(m.tokens)}</span>
+            </div>
+          ))}
+        </div>
+      )}
+
+      <StatStrip items={cells} />
+
+      {footer && (
+        <div
+          className={cn(
+            "mt-2 text-[9.5px] leading-snug text-muted-foreground/75",
+            cells.length === 0 && "border-t border-border/50 pt-1.5",
+          )}
+        >
+          {footer}
+        </div>
+      )}
+    </div>
+  );
+}

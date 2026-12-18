@@ -597,6 +597,13 @@ pub struct RequestLogFilters {
     /// true = 仅保留参与跨源多 Agent 协作的会话
     #[serde(default)]
     pub collab_only: Option<bool>,
+    /// 排序键：缺省 = 运行中置顶（按进入运行态先后）+ 其余按最近活动倒序；
+    /// "updated" | "started" | "calls" | "tokens" | "ttft" | "hit" | "speed" | "cost"
+    #[serde(default)]
+    pub sort: Option<String>,
+    /// "asc" | "desc"（缺省 desc）
+    #[serde(default)]
+    pub sort_dir: Option<String>,
 }
 
 /// 单源子视图（如「仅 DSH」）中跨源外挂会话的派发源溯源信息

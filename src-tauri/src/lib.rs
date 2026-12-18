@@ -819,6 +819,7 @@ async fn get_requests(
                 page,
                 page_size,
                 now,
+                Some(&inner.pricing_path),
             );
             (live, page_ids)
         };

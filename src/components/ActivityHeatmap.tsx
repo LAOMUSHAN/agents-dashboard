@@ -440,12 +440,23 @@ function VolumeBar({
   bySource,
   theme,
   delay = 0,
+  base,
+  pinned,
+  onHover,
+  onPin,
+  onLeave,
 }: {
   value: number;
   max: number;
   bySource?: Record<string, number>;
   theme: ResolvedTheme;
   delay?: number;
+  /** 悬停 / 点击「分布」长条弹出当日全天卡片（与「按天」柱图同一张卡） */
+  base: TipBase;
+  pinned: boolean;
+  onHover: HoverFn;
+  onPin: PinFn;
+  onLeave: () => void;
 }) {
   // 与「用量明细 / 请求日志」同一套 barScale(asinh) 压缩；标尺取整个所选范围的最大日 Token
   const pct = value > 0 && max > 0 ? barScale(value, max) * 100 : 0;
@@ -453,9 +464,26 @@ function VolumeBar({
     pct > 0
       ? buildOklabCssGradient(bySource, theme, { alpha: 0.94, direction: "to right" })
       : null;
+  const track = (e: { currentTarget: HTMLElement }) => e.currentTarget.firstElementChild;
   return (
-    <div className="flex h-full items-center pr-1" aria-hidden>
-      <span className="relative block h-1.5 w-full overflow-hidden rounded-full bg-accent/70">
+    <button
+      type="button"
+      data-heat-cell
+      aria-label={`${base.label} ${base.time}，${fmtTokens(value)} Token`}
+      aria-pressed={pinned}
+      className="group/vol flex h-full w-full items-center rounded-sm pr-1 outline-none focus-visible:ring-2 focus-visible:ring-clay/50"
+      onMouseEnter={(e) => onHover(e, base, track(e))}
+      onMouseLeave={onLeave}
+      onFocus={(e) => onHover(e, base, track(e))}
+      onBlur={onLeave}
+      onClick={(e) => onPin(e, base, track(e))}
+    >
+      <span
+        className={cn(
+          "relative block h-1.5 w-full overflow-hidden rounded-full bg-accent/70 transition-[filter,box-shadow] duration-150 group-hover/vol:brightness-125",
+          pinned && "ring-2 ring-clay/70",
+        )}
+      >
         <span
           className={cn("heat-volume absolute inset-y-0 left-0 rounded-full", !bg && "bg-clay")}
           style={{
@@ -465,7 +493,7 @@ function VolumeBar({
           }}
         />
       </span>
-    </div>
+    </button>
   );
 }
 
@@ -1231,6 +1259,11 @@ export function ActivityHeatmap({
                             bySource={agg.daySources.get(key)}
                             theme={theme}
                             delay={rowIndex * 16}
+                            base={barTip(key, dayTotal)}
+                            pinned={pinned?.cellKey === `daybar|${key}`}
+                            onHover={onHover}
+                            onPin={onPin}
+                            onLeave={() => setHover(null)}
                           />
                           <span
                             className={cn(

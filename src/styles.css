@@ -98,6 +98,23 @@ body {
   );
 }
 
+/* 请求日志悬停卡：焦点列发丝框（W2 · 胶囊列头 + 发丝框） */
+.band-col {
+  --band-line: color-mix(in srgb, var(--cds-text-primary) 11%, transparent);
+  background: color-mix(in srgb, var(--cds-text-primary) 2.5%, transparent);
+  box-shadow: inset 1px 0 0 var(--band-line), inset -1px 0 0 var(--band-line);
+}
+.band-col.band-top {
+  border-top-left-radius: 8px;
+  border-top-right-radius: 8px;
+  box-shadow: inset 1px 0 0 var(--band-line), inset -1px 0 0 var(--band-line), inset 0 1px 0 var(--band-line);
+}
+.band-col.band-bottom {
+  border-bottom-left-radius: 8px;
+  border-bottom-right-radius: 8px;
+  box-shadow: inset 1px 0 0 var(--band-line), inset -1px 0 0 var(--band-line), inset 0 -1px 0 var(--band-line);
+}
+
 /* 活跃时段浮层弹入与热力图逐格显现 */
 @keyframes heat-tip-in {
   from { opacity: 0; transform: translateY(4px) scale(0.97); }

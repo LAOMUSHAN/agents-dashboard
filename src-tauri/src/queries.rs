@@ -2012,13 +2012,36 @@ pub fn get_request_log_filtered(
         order_vals.push(SqlVal::Integer(page_size));
         order_vals.push(SqlVal::Integer((page - 1) * page_size));
 
+        // 列头排序（全文搜索 / sessionId 精确查走此 SQL 路径；常规浏览由内存引擎排序）
+        let dir = if filters.sort_dir.as_deref() == Some("asc") { "ASC" } else { "DESC" };
+        let order_clause = match filters.sort.as_deref().map(str::trim) {
+            Some("updated") => format!("lastActive {dir}"),
+            Some("started") => format!("MIN(mu.started_at) {dir}, lastActive DESC"),
+            Some("calls") => format!("COUNT(*) {dir}, lastActive DESC"),
+            Some("tokens") => format!("SUM(mu.input_tokens + mu.output_tokens) {dir}, lastActive DESC"),
+            Some("ttft") => format!(
+                "AVG(CASE WHEN mu.status = 'completed' THEN mu.time_to_first_token_ms END) IS NULL, \
+                 AVG(CASE WHEN mu.status = 'completed' THEN mu.time_to_first_token_ms END) {dir}, lastActive DESC"
+            ),
+            Some("hit") => format!(
+                "CAST(SUM(mu.cache_read_input_tokens) AS REAL) / NULLIF(SUM(mu.input_tokens + COALESCE(mu.cache_creation_input_tokens, 0)), 0) IS NULL, \
+                 CAST(SUM(mu.cache_read_input_tokens) AS REAL) / NULLIF(SUM(mu.input_tokens + COALESCE(mu.cache_creation_input_tokens, 0)), 0) {dir}, lastActive DESC"
+            ),
+            Some("speed") => format!(
+                "SUM(CASE WHEN mu.status = 'completed' AND mu.duration_ms > 0 THEN mu.duration_ms END) IS NULL, \
+                 CAST(SUM(CASE WHEN mu.status = 'completed' AND mu.duration_ms > 0 THEN mu.output_tokens END) AS REAL) \
+                 / NULLIF(SUM(CASE WHEN mu.status = 'completed' AND mu.duration_ms > 0 THEN mu.duration_ms END), 0) {dir}, lastActive DESC"
+            ),
+            // 费用需逐模型计价，SQL 路径退回默认顺序
+            _ => "isLive DESC, lastActive DESC".to_string(),
+        };
         let mut page_stmt = conn.prepare(&format!(
             "SELECT {SESSION_KEY} AS rootId,
                     {live_order_expr} AS isLive,
                     MAX(mu.started_at) AS lastActive
              {FROM_CLAUSE} {root_where}
              GROUP BY {SESSION_KEY}
-             ORDER BY isLive DESC, lastActive DESC
+             ORDER BY {order_clause}
              LIMIT ? OFFSET ?"
         ))?;
         let root_ids: Vec<String> = page_stmt

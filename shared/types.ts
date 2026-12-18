@@ -396,7 +396,14 @@ export interface RequestLogFilters {
   sessionId?: string;
   /** true = 仅显示参与跨源多 Agent 协作的会话 */
   collabOnly?: boolean;
+  /** 列头排序键；缺省 = 运行中置顶（按进入运行态先后）+ 其余按最近活动倒序 */
+  sort?: RequestLogSortKey;
+  /** 缺省 desc */
+  sortDir?: "asc" | "desc";
 }
+
+/** 请求日志列头排序键：对话 = 最后更新时间、时间 = 开始时间，其余为各指标列 */
+export type RequestLogSortKey = "updated" | "started" | "calls" | "tokens" | "ttft" | "hit" | "speed" | "cost";
 
 /** 单源子视图中跨源被派发会话的派发源信息 */
 export interface DelegationParentInfo {

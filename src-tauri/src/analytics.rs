@@ -583,6 +583,9 @@ pub struct AnalyticsEngine {
     zc_live: crate::zcode_live::ZcodeLiveSnapshot,
     /// 跨源多 Agent 委托拓扑只读快照（变更时零分区重载）
     delegations: Arc<DelegationSnapshot>,
+    /// 请求日志默认排序用：根会话进入运行态的时刻（root -> (since, last_seen)）。
+    /// 运行中会话按进入运行态先后稳定排列，避免每来一条请求就把对话顺序打乱；离开运行态 90s 后清除。
+    live_since: HashMap<String, (i64, i64)>,
 }
 
 impl AnalyticsEngine {
@@ -606,6 +609,7 @@ impl AnalyticsEngine {
             hm_live: crate::hermes::HermesLiveSnapshot::default(),
             zc_live: crate::zcode_live::ZcodeLiveSnapshot::default(),
             delegations: Arc::new(DelegationSnapshot::default()),
+            live_since: HashMap::new(),
         }
     }
 
@@ -2886,7 +2890,7 @@ impl AnalyticsEngine {
     /// 仅当包含全文 search 或显式 session_id 时返回 None 交由 SQL 精准匹配。
     #[allow(clippy::too_many_arguments)]
     pub fn query_request_log_page_ids(
-        &self,
+        &mut self,
         range: &Range,
         filter: SourceFilter,
         filters: &RequestLogFilters,
@@ -2894,6 +2898,7 @@ impl AnalyticsEngine {
         page: i64,
         page_size: i64,
         now: i64,
+        pricing_path: Option<&Path>,
     ) -> Option<(i64, Vec<String>)> {
         if filters
             .search
@@ -2955,6 +2960,15 @@ impl AnalyticsEngine {
             .map(|s| s.trim().to_lowercase())
             .filter(|s| !s.is_empty());
 
+        let sort_key = RequestSortKey::parse(filters.sort.as_deref());
+        let sort_asc = filters.sort_dir.as_deref() == Some("asc");
+        let need_agg = sort_key.needs_agg();
+        let price_cfg = if sort_key == RequestSortKey::Cost {
+            pricing_path.map(pricing::load)
+        } else {
+            None
+        };
+
         let collab_only = filters.collab_only.unwrap_or(false);
         let live_roots: HashSet<&str> = live_summary
             .sessions
@@ -2973,8 +2987,8 @@ impl AnalyticsEngine {
             HashSet::new()
         };
 
-        // root_session_id -> (is_live, last_active_started_at)
-        let mut by_root: HashMap<String, (bool, i64)> = HashMap::new();
+        // root_session_id -> (is_live, last_active_started_at, 排序用聚合)
+        let mut by_root: HashMap<String, (bool, i64, ReqSortAgg)> = HashMap::new();
 
         for part in &self.partitions {
             if !filter.includes(part.part_id.source()) {
@@ -3151,6 +3165,67 @@ impl AnalyticsEngine {
                 }
             }
 
+            // 指标排序：按根会话聚合已结束请求（与列表/悬停卡同口径），仅在点击指标列排序时计算
+            let mut local_agg: Vec<ReqSortAgg> = Vec::new();
+            if need_agg {
+                local_agg = vec![ReqSortAgg::new(); n_roots];
+                let compiled: Vec<CompiledPrice> = match &price_cfg {
+                    Some(cfg) => part.models.iter().map(|m| CompiledPrice::compile(cfg, m)).collect(),
+                    None => Vec::new(),
+                };
+                for r in part.model_slice(range) {
+                    if !r.has_session() {
+                        continue;
+                    }
+                    let status_ok = match status_filter {
+                        Some("completed") => r.status == STATUS_COMPLETED,
+                        Some("error") => r.status == STATUS_ERROR,
+                        Some("cancelled") => r.status == STATUS_CANCELLED,
+                        _ => {
+                            r.status == STATUS_COMPLETED
+                                || r.status == STATUS_ERROR
+                                || r.status == STATUS_CANCELLED
+                        }
+                    };
+                    if !status_ok
+                        || !model_ok
+                            .get(r.model_idx as usize)
+                            .copied()
+                            .unwrap_or(exact_models.is_none() && model_pat.is_none())
+                        || !prov_ok
+                            .get(r.provider_idx as usize)
+                            .copied()
+                            .unwrap_or(exact_providers.is_none())
+                        || !proj_ok
+                            .get(r.project_idx as usize)
+                            .copied()
+                            .unwrap_or(proj_pat.is_none())
+                    {
+                        continue;
+                    }
+                    let ri = r.root_session_idx as usize;
+                    if ri >= n_roots {
+                        continue;
+                    }
+                    let cost = match compiled.get(r.model_idx as usize) {
+                        Some(cp) => {
+                            let minute = self.time_cache.resolve(r.started_at).minute_of_day;
+                            cp.eval(
+                                minute,
+                                r.input_tokens,
+                                r.output_tokens,
+                                r.cache_read,
+                                r.cache_write,
+                                r.call_count as i64,
+                            )
+                            .cost
+                        }
+                        None => 0.0,
+                    };
+                    local_agg[ri].add_row(r, cost);
+                }
+            }
+
             for ri in 0..n_roots {
                 let last = local_last[ri];
                 if last == i64::MIN {
@@ -3168,10 +3243,13 @@ impl AnalyticsEngine {
                 let is_live = local_live[ri]
                     || live_roots.contains(rid.as_str())
                     || live_roots.contains(eff_rid.as_str());
-                let entry = by_root.entry(eff_rid).or_insert((false, i64::MIN));
+                let entry = by_root.entry(eff_rid).or_insert((false, i64::MIN, ReqSortAgg::new()));
                 entry.0 |= is_live;
                 if last > entry.1 {
                     entry.1 = last;
+                }
+                if let Some(a) = local_agg.get(ri) {
+                    entry.2.merge(a);
                 }
             }
         }
@@ -3184,14 +3262,43 @@ impl AnalyticsEngine {
         if total == 0 {
             return Some((0, Vec::new()));
         }
-        let mut sorted: Vec<(String, bool, i64)> = by_root
+        // 进入运行态时刻：首次观测到运行中时以其最近活动时间入表，之后保持不变；离开运行态 90s 后清除
+        for (id, (live, last, _)) in &by_root {
+            if *live {
+                let e = self.live_since.entry(id.clone()).or_insert((*last.min(&now), now));
+                e.1 = now;
+            }
+        }
+        self.live_since.retain(|_, (_, seen)| now - *seen <= 90_000);
+
+        let mut sorted: Vec<(String, bool, i64, ReqSortAgg)> = by_root
             .into_iter()
-            .map(|(id, (live, last))| (id, live, last))
+            .map(|(id, (live, last, agg))| (id, live, last, agg))
             .collect();
-        sorted.sort_unstable_by(|a, b| {
-            b.1.cmp(&a.1)
-                .then_with(|| b.2.cmp(&a.2))
-                .then_with(|| a.0.cmp(&b.0))
+        let since = |id: &str| self.live_since.get(id).map(|v| v.0).unwrap_or(i64::MAX);
+        let dir = |o: std::cmp::Ordering| if sort_asc { o } else { o.reverse() };
+        sorted.sort_by(|a, b| {
+            let primary = match sort_key {
+                // 默认：运行中置顶（越早进入运行态越靠上），其余按最近活动倒序
+                RequestSortKey::Default => b.1.cmp(&a.1).then_with(|| {
+                    if a.1 && b.1 {
+                        since(&a.0).cmp(&since(&b.0))
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                }),
+                RequestSortKey::Updated => dir(a.2.cmp(&b.2)),
+                _ => {
+                    // 无值（如没有首字时间戳）的会话始终排在最后
+                    match (a.3.value(sort_key), b.3.value(sort_key)) {
+                        (Some(x), Some(y)) => dir(x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal)),
+                        (Some(_), None) => std::cmp::Ordering::Less,
+                        (None, Some(_)) => std::cmp::Ordering::Greater,
+                        (None, None) => std::cmp::Ordering::Equal,
+                    }
+                }
+            };
+            primary.then_with(|| b.2.cmp(&a.2)).then_with(|| a.0.cmp(&b.0))
         });
 
         let offset = ((page - 1).max(0) * page_size) as usize;
@@ -3200,7 +3307,7 @@ impl AnalyticsEngine {
             .into_iter()
             .skip(offset)
             .take(limit)
-            .map(|(id, _, _)| id)
+            .map(|(id, _, _, _)| id)
             .collect();
         Some((total, page_ids))
     }
@@ -3985,6 +4092,127 @@ fn bucket_index_of(rt: ResolvedTime, grain: TrendGranularity) -> u32 {
         TrendGranularity::Day => rt.day_idx,
         TrendGranularity::Week => rt.week_idx as u32,
         TrendGranularity::Month => rt.month_idx as u32,
+    }
+}
+
+/// 请求日志排序键（与前端 RequestLog 列头一一对应）
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RequestSortKey {
+    Default,
+    Updated,
+    Started,
+    Calls,
+    Tokens,
+    Ttft,
+    Hit,
+    Speed,
+    Cost,
+}
+
+impl RequestSortKey {
+    fn parse(s: Option<&str>) -> Self {
+        match s.map(str::trim) {
+            Some("updated") => Self::Updated,
+            Some("started") => Self::Started,
+            Some("calls") => Self::Calls,
+            Some("tokens") => Self::Tokens,
+            Some("ttft") => Self::Ttft,
+            Some("hit") => Self::Hit,
+            Some("speed") => Self::Speed,
+            Some("cost") => Self::Cost,
+            _ => Self::Default,
+        }
+    }
+
+    fn needs_agg(self) -> bool {
+        !matches!(self, Self::Default | Self::Updated)
+    }
+}
+
+/// 根会话排序聚合：口径与前端 groupStats 一致（速度/首字只计已完成请求）
+#[derive(Clone, Copy)]
+struct ReqSortAgg {
+    calls: i64,
+    tokens: i64,
+    input: i64,
+    read: i64,
+    write: i64,
+    out_done: i64,
+    dur_done: i64,
+    ttft_sum: i64,
+    ttft_n: i64,
+    first: i64,
+    cost: f64,
+}
+
+impl ReqSortAgg {
+    fn new() -> Self {
+        ReqSortAgg {
+            calls: 0,
+            tokens: 0,
+            input: 0,
+            read: 0,
+            write: 0,
+            out_done: 0,
+            dur_done: 0,
+            ttft_sum: 0,
+            ttft_n: 0,
+            first: i64::MAX,
+            cost: 0.0,
+        }
+    }
+
+    #[inline]
+    fn add_row(&mut self, r: &CompactModelRow, cost: f64) {
+        self.calls += (r.call_count as i64).max(1);
+        self.tokens += r.input_tokens + r.output_tokens;
+        self.input += r.input_tokens;
+        self.read += r.cache_read;
+        self.write += r.cache_write;
+        if r.started_at < self.first {
+            self.first = r.started_at;
+        }
+        self.cost += cost;
+        if r.status == STATUS_COMPLETED {
+            if r.flags & FLAG_HAS_DURATION != 0 && r.duration_ms > 0 {
+                self.out_done += r.output_tokens;
+                self.dur_done += r.duration_ms;
+            }
+            if r.flags & FLAG_HAS_TTFT != 0 {
+                self.ttft_sum += r.ttft_ms;
+                self.ttft_n += 1;
+            }
+        }
+    }
+
+    fn merge(&mut self, o: &ReqSortAgg) {
+        self.calls += o.calls;
+        self.tokens += o.tokens;
+        self.input += o.input;
+        self.read += o.read;
+        self.write += o.write;
+        self.out_done += o.out_done;
+        self.dur_done += o.dur_done;
+        self.ttft_sum += o.ttft_sum;
+        self.ttft_n += o.ttft_n;
+        self.first = self.first.min(o.first);
+        self.cost += o.cost;
+    }
+
+    fn value(&self, key: RequestSortKey) -> Option<f64> {
+        match key {
+            RequestSortKey::Started => (self.first != i64::MAX).then_some(self.first as f64),
+            RequestSortKey::Calls => Some(self.calls as f64),
+            RequestSortKey::Tokens => Some(self.tokens as f64),
+            RequestSortKey::Ttft => (self.ttft_n > 0).then(|| self.ttft_sum as f64 / self.ttft_n as f64),
+            RequestSortKey::Hit => {
+                let denom = self.input + self.write.max(0);
+                (denom > 0).then(|| self.read as f64 / denom as f64)
+            }
+            RequestSortKey::Speed => (self.dur_done > 0).then(|| self.out_done as f64 / (self.dur_done as f64 / 1000.0)),
+            RequestSortKey::Cost => Some(self.cost),
+            RequestSortKey::Default | RequestSortKey::Updated => None,
+        }
     }
 }
 
@@ -5762,7 +5990,7 @@ mod tests {
             ..Default::default()
         };
         let (tot, ids) = engine
-            .query_request_log_page_ids(&hour_range, SourceFilter::All, &f_models, &live, 1, 15, now)
+            .query_request_log_page_ids(&hour_range, SourceFilter::All, &f_models, &live, 1, 15, now, None)
             .unwrap();
         assert_eq!(tot, 2);
         assert_eq!(ids, vec!["zc:root-3", "zc:root-1"]);
@@ -5774,7 +6002,7 @@ mod tests {
             ..Default::default()
         };
         let (tot2, ids2) = engine
-            .query_request_log_page_ids(&hour_range, SourceFilter::All, &f_both, &live, 1, 15, now)
+            .query_request_log_page_ids(&hour_range, SourceFilter::All, &f_both, &live, 1, 15, now, None)
             .unwrap();
         assert_eq!(tot2, 1);
         assert_eq!(ids2, vec!["zc:root-1"]);
@@ -5793,6 +6021,7 @@ mod tests {
                 1,
                 15,
                 now,
+                None,
             )
             .unwrap();
         assert_eq!(tot3, 1);
@@ -5836,6 +6065,7 @@ mod tests {
             1,
             15,
             now,
+            None,
         );
         let t2 = std::time::Instant::now();
         let conn = crate::unified::open_index_query(&index_path, SourceFilter::All).unwrap();
