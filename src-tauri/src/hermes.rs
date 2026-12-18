@@ -324,7 +324,7 @@ impl HermesIndexer {
             self.init_schema(&mut conn, full)?;
             self.last_run = Some(Instant::now());
             let mut st = self.stats_with(&conn)?;
-            st.available = false;
+            st.available = st.requests > 0;
             self.last_stats = Some(st.clone());
             self.last_stamp = None;
             return Ok(st);
@@ -406,11 +406,23 @@ impl HermesIndexer {
 
         let tx = conn.transaction()?;
         if need_arch_rebuild {
-            tx.execute_batch(
-                "DELETE FROM hermes_archive_session;
-                 DELETE FROM hermes_archive_model_usage;
-                 DELETE FROM hermes_archive_tool_usage;",
-            )?;
+            if full {
+                tx.execute_batch(
+                    "DELETE FROM hermes_archive_session;
+                     DELETE FROM hermes_archive_model_usage;
+                     DELETE FROM hermes_archive_tool_usage;",
+                )?;
+            } else {
+                // 非显式 full 重建时仅按当前归档库内存在的 session_id 覆盖，保留历史上已索引过的归档会话
+                let mut del_am =
+                    tx.prepare("DELETE FROM hermes_archive_model_usage WHERE session_id = ?1")?;
+                let mut del_at =
+                    tx.prepare("DELETE FROM hermes_archive_tool_usage WHERE session_id = ?1")?;
+                for s in &arch_sessions {
+                    del_am.execute([&s.id])?;
+                    del_at.execute([&s.id])?;
+                }
+            }
             {
                 let mut stmt = tx.prepare(
                     "INSERT OR REPLACE INTO hermes_archive_session(id, parent_id, directory, title, task_type)
@@ -450,12 +462,24 @@ impl HermesIndexer {
             }
         }
 
-        // 重建合并表：先写高优先级实时库，再补入不重叠的静态归档行
-        tx.execute_batch(
-            "DELETE FROM hermes_session;
-             DELETE FROM hermes_model_usage;
-             DELETE FROM hermes_tool_usage;",
-        )?;
+        // 非显式 full 重建时仅替换实时库中当前存在的会话，避免实时 state.db 清理旧会话时蒸发历史总账
+        if full {
+            tx.execute_batch(
+                "DELETE FROM hermes_session;
+                 DELETE FROM hermes_model_usage;
+                 DELETE FROM hermes_tool_usage;",
+            )?;
+        } else {
+            let mut del_lm = tx.prepare("DELETE FROM hermes_model_usage WHERE session_id = ?1")?;
+            let mut del_lt =
+                tx.prepare("DELETE FROM hermes_tool_usage WHERE id >= ?1 AND id < ?2")?;
+            for s in &live_sessions {
+                del_lm.execute([&s.id])?;
+                let lo = format!("{}:", s.id);
+                let hi = format!("{};", s.id);
+                del_lt.execute(params![lo, hi])?;
+            }
+        }
         {
             let mut stmt = tx.prepare(
                 "INSERT OR REPLACE INTO hermes_session(id, parent_id, directory, title, task_type)
@@ -590,9 +614,8 @@ impl HermesIndexer {
             .optional()?
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
-        let any_src = self.source_dbs.iter().any(|p| p.exists());
         Ok(IndexStats {
-            available: any_src && requests > 0,
+            available: requests > 0,
             sessions,
             requests,
             tools,
@@ -1885,5 +1908,65 @@ mod tests {
         indexer.live_last_checked = None;
         let expired = indexer.poll_live_states_at(now + 61_000);
         assert!(expired.active.is_empty());
+    }
+
+    #[test]
+    fn retains_purged_live_session_on_incremental_sync() {
+        let dir = temp_dir("retain-purged");
+        let src = dir.join("state.db");
+        let idx = dir.join("index.sqlite");
+        {
+            let conn = Connection::open(&src).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sessions(
+                    id TEXT PRIMARY KEY, source TEXT, model TEXT, parent_session_id TEXT,
+                    started_at REAL, cwd TEXT, title TEXT, billing_provider TEXT,
+                    api_call_count INTEGER, input_tokens INTEGER, output_tokens INTEGER,
+                    cache_read_tokens INTEGER, cache_write_tokens INTEGER, reasoning_tokens INTEGER
+                 );
+                 CREATE TABLE messages(
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, role TEXT,
+                    content TEXT, tool_call_id TEXT, tool_calls TEXT, tool_name TEXT, timestamp REAL
+                 );
+                 INSERT INTO sessions VALUES('s1','cli','claude-opus-4-6',NULL,1700000000.0,'C:\\p','old','anthropic',1,100,20,0,0,0);
+                 INSERT INTO sessions VALUES('s2','cli','claude-opus-4-6',NULL,1700000100.0,'C:\\p','keep','anthropic',1,200,40,0,0,0);
+                 INSERT INTO messages(session_id,role,tool_name,timestamp) VALUES('s1','tool','bash',1700000005.0);
+                 INSERT INTO messages(session_id,role,tool_name,timestamp) VALUES('s2','tool','read',1700000105.0);",
+            )
+            .unwrap();
+        }
+
+        let mut indexer = HermesIndexer::new(vec![src.clone()], idx.clone());
+        indexer.min_interval = Duration::ZERO;
+        let st0 = indexer.ensure_fresh(true).unwrap();
+        assert_eq!((st0.sessions, st0.requests, st0.tools), (2, 2, 2));
+
+        // 上游实时库清理 s1，新增 s3
+        {
+            let conn = Connection::open(&src).unwrap();
+            conn.execute_batch(
+                "DELETE FROM sessions WHERE id='s1';
+                 DELETE FROM messages WHERE session_id='s1';
+                 INSERT INTO sessions VALUES('s3','cli','claude-opus-4-6',NULL,1700000200.0,'C:\\p','new','anthropic',1,300,60,0,0,0);
+                 INSERT INTO messages(session_id,role,tool_name,timestamp) VALUES('s3','tool','write',1700000205.0);",
+            )
+            .unwrap();
+        }
+        let t_future = std::time::SystemTime::now() + Duration::from_secs(5);
+        fs::File::options()
+            .write(true)
+            .open(&src)
+            .unwrap()
+            .set_modified(t_future)
+            .unwrap();
+
+        let st1 = indexer.ensure_fresh(false).unwrap();
+        assert_eq!(
+            (st1.sessions, st1.requests, st1.tools),
+            (3, 3, 3),
+            "被上游实时库清理的 s1 历史用量与工具必须完整保留"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

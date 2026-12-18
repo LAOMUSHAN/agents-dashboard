@@ -149,6 +149,8 @@ struct RolloutFile {
 struct StoredFile {
     size: u64,
     mtime: i64,
+    session_id: Option<String>,
+    skipped: bool,
 }
 
 struct SessionRow {
@@ -233,6 +235,17 @@ impl CodexIndexer {
         let has_data_root = self.codex_home.join("sessions").exists()
             || self.codex_home.join("archived_sessions").exists();
         if !has_data_root {
+            if self.db_path.exists() {
+                if let Ok(conn) = open_index_db(&self.db_path) {
+                    if ensure_tables(&conn).is_ok() {
+                        if let Ok(mut st) = query_stats(&conn, false, 0, false) {
+                            st.available = st.requests > 0;
+                            self.last_stats = Some(st.clone());
+                            return Ok(st);
+                        }
+                    }
+                }
+            }
             return Ok(IndexStats {
                 available: false,
                 sessions: 0,
@@ -292,25 +305,88 @@ impl CodexIndexer {
         let discovered = discover_rollout_files(&self.codex_home);
         let live_paths: HashSet<String> = discovered.iter().map(|f| f.canonical.clone()).collect();
 
-        // 找出已删除或已迁移（如 sessions -> archived_sessions 或 .jsonl -> .jsonl.zst）的旧路径
-        let removed: Vec<String> = stored
-            .keys()
-            .filter(|p| !live_paths.contains(*p))
-            .cloned()
-            .collect();
+        // 按文件名 stem tag（不含目录与 .jsonl/.jsonl.zst 后缀）建立当前磁盘索引，
+        // 严格区分“归档搬迁/重压缩”（须清理旧路径行防重复计数）与“上游过期删除”（永久保留历史用量）
+        let mut discovered_by_tag: HashMap<String, Vec<usize>> = HashMap::new();
+        for (idx, f) in discovered.iter().enumerate() {
+            let tag = file_stem_tag(&f.path);
+            if !tag.is_empty() {
+                discovered_by_tag.entry(tag).or_default().push(idx);
+            }
+        }
+
+        let mut relocations: Vec<(String, usize, Option<String>, bool)> = Vec::new();
+        let mut relocated_targets: HashSet<usize> = HashSet::new();
+        let mut migrated_old_paths: Vec<String> = Vec::new();
+        let mut expired_old_paths: Vec<String> = Vec::new();
+
+        for (old_path, sf) in &stored {
+            if live_paths.contains(old_path) {
+                continue;
+            }
+            let old_tag = file_stem_tag(Path::new(old_path));
+            let old_is_zst = old_path.ends_with(".jsonl.zst");
+            if let Some(cands) = discovered_by_tag.get(&old_tag) {
+                // 纯搬迁快路径（如 sessions/ -> archived_sessions/ 且 size/mtime/压缩格式未变）：
+                // 原地改绑 file_path，免重解析且零重复计数
+                let pure_target = (!full_rebuild)
+                    .then(|| {
+                        cands.iter().copied().find(|&idx| {
+                            let nf = &discovered[idx];
+                            !relocated_targets.contains(&idx)
+                                && !stored.contains_key(&nf.canonical)
+                                && nf.is_zst == old_is_zst
+                                && nf.size == sf.size
+                                && nf.mtime == sf.mtime
+                        })
+                    })
+                    .flatten();
+                if let Some(target_idx) = pure_target {
+                    relocated_targets.insert(target_idx);
+                    relocations.push((
+                        old_path.clone(),
+                        target_idx,
+                        sf.session_id.clone(),
+                        sf.skipped,
+                    ));
+                } else {
+                    // 搬迁同时发生内容变更或 .jsonl -> .jsonl.zst 重压缩：清掉旧路径用量行，由新路径重解析替代
+                    migrated_old_paths.push(old_path.clone());
+                }
+            } else {
+                // 上游删除/过期：仅清理 codex_files 旧路径追踪，保留 codex_model_usage / codex_tool_usage / codex_session 历史账本
+                expired_old_paths.push(old_path.clone());
+            }
+        }
 
         let mut dirty: Vec<RolloutFile> = discovered
-            .into_iter()
-            .filter(|f| match stored.get(&f.canonical) {
-                Some(s) => s.size != f.size || s.mtime != f.mtime,
-                None => true,
+            .iter()
+            .enumerate()
+            .filter(|(idx, f)| {
+                if relocated_targets.contains(idx) {
+                    return false;
+                }
+                match stored.get(&f.canonical) {
+                    Some(s) => s.size != f.size || s.mtime != f.mtime,
+                    None => true,
+                }
+            })
+            .map(|(_, f)| RolloutFile {
+                path: f.path.clone(),
+                canonical: f.canonical.clone(),
+                size: f.size,
+                mtime: f.mtime,
+                is_zst: f.is_zst,
             })
             .collect();
 
         let cur_state_stamp = compute_state_stamp(&self.codex_home);
         let state_changed = cur_state_stamp != self.last_state_stamp;
 
-        if dirty.is_empty() && removed.is_empty() && !full_rebuild && !state_changed {
+        let any_file_bookkeeping = !relocations.is_empty()
+            || !migrated_old_paths.is_empty()
+            || !expired_old_paths.is_empty();
+        if dirty.is_empty() && !any_file_bookkeeping && !full_rebuild && !state_changed {
             self.last_check = Some(Instant::now());
             if let Some(cached) = &self.last_stats {
                 return Ok(cached.clone());
@@ -373,7 +449,51 @@ impl CodexIndexer {
                 .transaction()
                 .map_err(|e| AppError::Unavailable(format!("开启 Codex 索引事务失败: {e}")))?;
 
-            if !removed.is_empty() {
+            // 1) 纯搬迁：原地更新 file_path 与 codex_files，免重解析且防重复计数
+            if !relocations.is_empty() {
+                let mut upd_m = tx
+                    .prepare("UPDATE codex_model_usage SET file_path = ?2 WHERE file_path = ?1")
+                    .map_err(db_err)?;
+                let mut upd_t = tx
+                    .prepare("UPDATE codex_tool_usage SET file_path = ?2 WHERE file_path = ?1")
+                    .map_err(db_err)?;
+                let mut del_f = tx
+                    .prepare("DELETE FROM codex_files WHERE path = ?1")
+                    .map_err(db_err)?;
+                let mut upsert_f = tx
+                    .prepare(
+                        "INSERT INTO codex_files(path, size, mtime, session_id, skipped)
+                         VALUES(?1, ?2, ?3, ?4, ?5)
+                         ON CONFLICT(path) DO UPDATE SET
+                           size = excluded.size,
+                           mtime = excluded.mtime,
+                           session_id = excluded.session_id,
+                           skipped = excluded.skipped",
+                    )
+                    .map_err(db_err)?;
+                for (old_path, target_idx, sid, skipped) in &relocations {
+                    let nf = &discovered[*target_idx];
+                    upd_m
+                        .execute(params![old_path, &nf.canonical])
+                        .map_err(db_err)?;
+                    upd_t
+                        .execute(params![old_path, &nf.canonical])
+                        .map_err(db_err)?;
+                    del_f.execute([old_path]).map_err(db_err)?;
+                    upsert_f
+                        .execute(params![
+                            &nf.canonical,
+                            nf.size as i64,
+                            nf.mtime,
+                            sid,
+                            if *skipped { 1i64 } else { 0i64 }
+                        ])
+                        .map_err(db_err)?;
+                }
+            }
+
+            // 2) 内容变动/重压缩的迁移旧路径：清理旧路径用量行，避免与新路径解析结果重复计数
+            if !migrated_old_paths.is_empty() {
                 let mut del_m = tx
                     .prepare("DELETE FROM codex_model_usage WHERE file_path = ?1")
                     .map_err(db_err)?;
@@ -383,9 +503,19 @@ impl CodexIndexer {
                 let mut del_f = tx
                     .prepare("DELETE FROM codex_files WHERE path = ?1")
                     .map_err(db_err)?;
-                for path in &removed {
+                for path in &migrated_old_paths {
                     del_m.execute([path]).map_err(db_err)?;
                     del_t.execute([path]).map_err(db_err)?;
+                    del_f.execute([path]).map_err(db_err)?;
+                }
+            }
+
+            // 3) 上游过期/删除的路径：仅清 codex_files 跟踪表，保留历史 model_usage/tool_usage/session
+            if !expired_old_paths.is_empty() {
+                let mut del_f = tx
+                    .prepare("DELETE FROM codex_files WHERE path = ?1")
+                    .map_err(db_err)?;
+                for path in &expired_old_paths {
                     del_f.execute([path]).map_err(db_err)?;
                 }
             }
@@ -530,11 +660,13 @@ impl CodexIndexer {
                 }
             }
 
-            // 清理已没有任何模型调用与文件引用的孤儿会话（避免已删文件残留空壳）
-            if !removed.is_empty() || !parsed.is_empty() {
+            // 清理既无活跃文件引用、又无任何保留用量/工具记录的空壳会话（绝不误删因上游清理保留的历史会话）
+            if !migrated_old_paths.is_empty() || !parsed.is_empty() {
                 tx.execute(
                     "DELETE FROM codex_session
-                      WHERE id NOT IN (SELECT DISTINCT session_id FROM codex_files WHERE skipped = 0 AND session_id IS NOT NULL)",
+                      WHERE id NOT IN (SELECT DISTINCT session_id FROM codex_files WHERE skipped = 0 AND session_id IS NOT NULL)
+                        AND id NOT IN (SELECT DISTINCT session_id FROM codex_model_usage)
+                        AND id NOT IN (SELECT DISTINCT session_id FROM codex_tool_usage)",
                     [],
                 )
                 .map_err(db_err)?;
@@ -570,7 +702,13 @@ impl CodexIndexer {
 
         self.last_check = Some(Instant::now());
         self.last_state_stamp = cur_state_stamp;
-        self.data_version += 1;
+        let data_mutated = full_rebuild
+            || !parsed.is_empty()
+            || !migrated_old_paths.is_empty()
+            || state_changed;
+        if data_mutated {
+            self.data_version += 1;
+        }
         let st = query_stats(&conn, true, parsed_count, full_rebuild)?;
         let mut cached = st.clone();
         cached.parsed_files = 0;
@@ -586,6 +724,16 @@ impl CodexIndexer {
         let has_data_root = self.codex_home.join("sessions").exists()
             || self.codex_home.join("archived_sessions").exists();
         if !has_data_root {
+            if self.db_path.exists() {
+                if let Ok(conn) = open_index_db(&self.db_path) {
+                    if ensure_tables(&conn).is_ok() {
+                        if let Ok(mut st) = query_stats(&conn, false, 0, false) {
+                            st.available = st.requests > 0;
+                            return Ok(st);
+                        }
+                    }
+                }
+            }
             return Ok(IndexStats {
                 available: false,
                 sessions: 0,
@@ -691,7 +839,7 @@ fn db_err(e: rusqlite::Error) -> AppError {
 
 fn load_stored_files(conn: &Connection) -> Result<HashMap<String, StoredFile>, AppError> {
     let mut stmt = conn
-        .prepare("SELECT path, size, mtime FROM codex_files")
+        .prepare("SELECT path, size, mtime, session_id, skipped FROM codex_files")
         .map_err(|e| AppError::Unavailable(format!("读取 codex_files 失败: {e}")))?;
     let rows = stmt
         .query_map([], |r| {
@@ -700,6 +848,8 @@ fn load_stored_files(conn: &Connection) -> Result<HashMap<String, StoredFile>, A
                 StoredFile {
                     size: r.get::<_, i64>(1)?.max(0) as u64,
                     mtime: r.get::<_, i64>(2)?,
+                    session_id: r.get::<_, Option<String>>(3)?,
+                    skipped: r.get::<_, i64>(4)? != 0,
                 },
             ))
         })
@@ -2295,6 +2445,73 @@ mod tests {
         assert!(models.iter().all(|m| !m.model_id.contains("gemini") && !m.model_id.contains("deepseek")));
         assert!(summary.decode_tokens_per_sec.is_some());
         assert!(ttft_rows > 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migration_dedupes_and_upstream_deletion_retains_history() {
+        let dir = temp_dir("mig-retain");
+        let sessions_dir = dir.join("sessions").join("2026").join("12").join("18");
+        let archived_dir = dir.join("archived_sessions");
+        fs::create_dir_all(&sessions_dir).unwrap();
+        fs::create_dir_all(&archived_dir).unwrap();
+
+        let lines = [
+            r#"{"timestamp":"2026-12-18T01:00:00.000Z","type":"session_meta","payload":{"id":"019b0000-0000-7000-8000-000000000001","cwd":"C:\\proj","model_provider":"openai"}}"#,
+            r#"{"timestamp":"2026-12-18T01:00:00.100Z","type":"turn_context","payload":{"model":"gpt-5.2-codex"}}"#,
+            r#"{"timestamp":"2026-12-18T01:00:00.200Z","type":"event_msg","payload":{"type":"task_started"}}"#,
+            r#"{"timestamp":"2026-12-18T01:00:01.000Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"call_1","arguments":"{}"}}"#,
+            r#"{"timestamp":"2026-12-18T01:00:01.500Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_1","output":"ok"}}"#,
+            r#"{"timestamp":"2026-12-18T01:00:02.000Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000,"cached_input_tokens":400,"output_tokens":200,"reasoning_output_tokens":50,"total_tokens":1200},"last_token_usage":{"input_tokens":1000,"cached_input_tokens":400,"output_tokens":200,"reasoning_output_tokens":50,"total_tokens":1200}}}}"#,
+        ]
+        .join("\n")
+            + "\n";
+
+        let active_path = sessions_dir.join("rollout-2026-12-18T01-00-00-019b0000.jsonl");
+        fs::write(&active_path, lines.as_bytes()).unwrap();
+
+        let index_db = dir.join("index.sqlite");
+        let mut indexer = CodexIndexer::new(dir.clone(), index_db.clone());
+        let st0 = indexer.ensure_fresh(true).unwrap();
+        assert_eq!(st0.files, 1);
+        assert_eq!(st0.sessions, 1);
+        assert_eq!(st0.requests, 1);
+        assert_eq!(st0.tools, 1);
+
+        // 1) 纯归档搬迁 sessions -> archived_sessions（size/mtime 不变）：免重解析且零重复计数
+        let archived_jsonl = archived_dir.join("rollout-2026-12-18T01-00-00-019b0000.jsonl");
+        fs::rename(&active_path, &archived_jsonl).unwrap();
+        indexer.last_check = None;
+        let st1 = indexer.ensure_fresh(false).unwrap();
+        assert_eq!(st1.parsed_files, 0, "纯搬迁应原地改绑 file_path 免重解析");
+        assert_eq!(st1.files, 1);
+        assert_eq!(st1.requests, 1);
+        assert_eq!(st1.tools, 1);
+
+        // 2) 归档重压缩 .jsonl -> .jsonl.zst：清理旧路径行再解析新路径，model/tool 均零重复
+        let archived_zst = archived_dir.join("rollout-2026-12-18T01-00-00-019b0000.jsonl.zst");
+        fs::write(
+            &archived_zst,
+            zstd::stream::encode_all(lines.as_bytes(), 3).unwrap(),
+        )
+        .unwrap();
+        fs::remove_file(&archived_jsonl).unwrap();
+        indexer.last_check = None;
+        let st2 = indexer.ensure_fresh(false).unwrap();
+        assert_eq!(st2.parsed_files, 1);
+        assert_eq!(st2.files, 1);
+        assert_eq!(st2.requests, 1);
+        assert_eq!(st2.tools, 1);
+
+        // 3) 上游删除 rollout 文件：仅清 codex_files，session/model_usage/tool_usage 全部保留
+        fs::remove_file(&archived_zst).unwrap();
+        indexer.last_check = None;
+        let st3 = indexer.ensure_fresh(false).unwrap();
+        assert_eq!(st3.files, 0);
+        assert_eq!(st3.sessions, 1, "历史会话不应被孤儿清理删除");
+        assert_eq!(st3.requests, 1, "历史模型用量必须保留");
+        assert_eq!(st3.tools, 1, "历史工具记录必须保留");
 
         let _ = fs::remove_dir_all(&dir);
     }

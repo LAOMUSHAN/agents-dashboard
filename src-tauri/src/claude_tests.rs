@@ -606,3 +606,54 @@ fn maps_api_error_to_error_row() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn retains_history_when_upstream_jsonl_deleted() {
+    let dir = temp_dir("retain-deleted");
+    let root = dir.join("projects");
+    let db = dir.join("index.sqlite");
+    let path = root.join("proj").join("sess-expire.jsonl");
+    write_lines(
+        &path,
+        &[
+            user("2026-11-01T18:00:00.000Z", "sess-expire", "hello"),
+            assistant(
+                "2026-11-01T18:00:01.000Z",
+                "sess-expire",
+                "msg_exp",
+                "req_exp",
+                "ref_exp",
+                0,
+                json!([{ "type": "text", "text": "world" }]),
+                None,
+            ),
+        ],
+    );
+
+    let mut indexer = ClaudeIndexer::new(root.clone(), db.clone());
+    indexer.min_interval = Duration::ZERO;
+    let st0 = indexer.ensure_fresh(true).unwrap();
+    assert_eq!(st0.files, 1);
+    assert_eq!(st0.sessions, 1);
+    assert_eq!(st0.requests, 1);
+
+    // 模拟 Claude Code cleanupPeriodDays 自动清理过期 JSONL
+    fs::remove_file(&path).unwrap();
+    let st1 = indexer.ensure_fresh(false).unwrap();
+    assert_eq!(st1.files, 0, "过期路径应从 claude_files 移除");
+    assert_eq!(st1.sessions, 1, "历史会话必须保留");
+    assert_eq!(st1.requests, 1, "历史请求用量必须保留");
+
+    let conn = Connection::open(&db).unwrap();
+    let (inp, out): (i64, i64) = conn
+        .query_row(
+            "SELECT input_tokens, output_tokens FROM claude_model_usage WHERE session_id='sess-expire'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((inp, out), (110, 50));
+
+    drop(conn);
+    let _ = fs::remove_dir_all(&dir);
+}

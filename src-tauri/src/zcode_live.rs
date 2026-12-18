@@ -97,6 +97,7 @@ impl ZcodeLiveIndexer {
             if !self.initialized || self.last_available || full {
                 let conn = self.open_index()?;
                 self.init_schema(&conn, false)?;
+                // 上游 db.sqlite 暂时缺失/迁出时绝不清空已镜像的历史总账，仅清空实时运行态快照
                 let had_rows: bool = conn
                     .query_row(
                         "SELECT EXISTS(SELECT 1 FROM zcode_live_model_usage)
@@ -106,23 +107,14 @@ impl ZcodeLiveIndexer {
                         |r| r.get(0),
                     )
                     .unwrap_or(false);
-                if had_rows {
-                    conn.execute_batch(
-                        "DELETE FROM zcode_live_session;
-                         DELETE FROM zcode_live_model_usage;
-                         DELETE FROM zcode_live_tool_usage;
-                         DELETE FROM zcode_live_meta WHERE key <> 'schema_version';",
-                    )?;
-                    self.data_version += 1;
-                }
                 self.initialized = true;
-                self.last_available = false;
+                self.last_available = had_rows;
                 self.last_stamp = None;
                 self.live_snapshot = ZcodeLiveSnapshot::default();
                 self.live_snapshot_ready = false;
             }
             self.last_run = Some(Instant::now());
-            return Ok(false);
+            return Ok(self.last_available);
         }
 
         let stamp = file_stamp(&self.zcode_path);
@@ -164,9 +156,10 @@ impl ZcodeLiveIndexer {
                 |r| r.get(0),
             )
             .optional()?;
-        let force_full = full || schema_rebuilt || prev_path.as_deref() != Some(canonical.as_str());
+        let force_full = full || schema_rebuilt;
+        let path_changed = prev_path.as_deref() != Some(canonical.as_str());
 
-        let changed = sync_all(&mut conn, &src, &canonical, &stamp, force_full)?;
+        let changed = sync_all(&mut conn, &src, &canonical, &stamp, force_full, path_changed)?;
         if changed {
             self.data_version += 1;
         }
@@ -291,6 +284,7 @@ fn sync_all(
     canonical: &str,
     stamp: &str,
     force_full: bool,
+    rescan_all: bool,
 ) -> Result<bool, AppError> {
     let mut any_changed = force_full;
 
@@ -330,6 +324,10 @@ fn sync_all(
     let prev_sess_upd = meta_i64(idx, "sess_updated")?;
     let prev_mu_rid = meta_i64(idx, "mu_rowid")?;
     let prev_tu_rid = meta_i64(idx, "tu_rowid")?;
+    // 记录上次见到的源库行数（而非与镜像总行数对比），允许镜像保留上游已被清理的历史行且不触发死循环重扫
+    let prev_src_sess_cnt = meta_opt_i64(idx, "src_sess_cnt")?.unwrap_or(mir_sess_cnt);
+    let prev_src_mu_cnt = meta_opt_i64(idx, "src_mu_cnt")?.unwrap_or(mir_mu_cnt);
+    let prev_src_tu_cnt = meta_opt_i64(idx, "src_tu_cnt")?.unwrap_or(mir_tu_cnt);
 
     let mu_running: Vec<String> = {
         let mut st = idx.prepare("SELECT id FROM zcode_live_model_usage WHERE status = 'running'")?;
@@ -343,30 +341,46 @@ fn sync_all(
     };
 
     let sess_dirty = force_full
+        || rescan_all
         || !has_sess_updated
-        || src_sess_cnt != mir_sess_cnt
+        || (mir_sess_cnt == 0 && src_sess_cnt > 0)
+        || src_sess_cnt != prev_src_sess_cnt
         || src_sess_max_rid != prev_sess_rid
         || src_sess_max_upd != prev_sess_upd;
-    let mu_tail_sig = if !force_full && src_mu_cnt == mir_mu_cnt && src_mu_max_rid == prev_mu_rid && mu_running.is_empty() {
+    let mu_tail_sig = if !force_full
+        && !rescan_all
+        && src_mu_cnt == prev_src_mu_cnt
+        && src_mu_max_rid == prev_mu_rid
+        && mu_running.is_empty()
+    {
         Some(mu_tail_signature(src, (src_mu_max_rid - TAIL_RECHECK_ROWS).max(0))?)
     } else {
         None
     };
     let prev_mu_tail = meta_str(idx, "mu_tail_sig")?;
     let mu_dirty = force_full
-        || src_mu_cnt != mir_mu_cnt
+        || rescan_all
+        || (mir_mu_cnt == 0 && src_mu_cnt > 0)
+        || src_mu_cnt != prev_src_mu_cnt
         || src_mu_max_rid != prev_mu_rid
         || !mu_running.is_empty()
         || mu_tail_sig.as_deref() != prev_mu_tail.as_deref();
 
-    let tu_tail_sig = if !force_full && src_tu_cnt == mir_tu_cnt && src_tu_max_rid == prev_tu_rid && tu_running.is_empty() {
+    let tu_tail_sig = if !force_full
+        && !rescan_all
+        && src_tu_cnt == prev_src_tu_cnt
+        && src_tu_max_rid == prev_tu_rid
+        && tu_running.is_empty()
+    {
         Some(tu_tail_signature(src, (src_tu_max_rid - TAIL_RECHECK_ROWS).max(0))?)
     } else {
         None
     };
     let prev_tu_tail = meta_str(idx, "tu_tail_sig")?;
     let tu_dirty = force_full
-        || src_tu_cnt != mir_tu_cnt
+        || rescan_all
+        || (mir_tu_cnt == 0 && src_tu_cnt > 0)
+        || src_tu_cnt != prev_src_tu_cnt
         || src_tu_max_rid != prev_tu_rid
         || !tu_running.is_empty()
         || tu_tail_sig.as_deref() != prev_tu_tail.as_deref();
@@ -378,73 +392,88 @@ fn sync_all(
 
     let tx = idx.transaction()?;
 
-    // 2. 同步 session
+    // 2. 同步 session（非显式 full 重建时仅做无损 INSERT OR REPLACE，保留上游已清理的历史会话）
     if sess_dirty {
-        let full_sess = force_full
-            || !has_sess_updated
-            || mir_sess_cnt == 0
-            || src_sess_cnt < mir_sess_cnt
-            || src_sess_max_rid < prev_sess_rid;
-        if full_sess {
+        if force_full {
             tx.execute("DELETE FROM zcode_live_session", [])?;
             copy_sessions(src, &tx, None)?;
         } else {
-            copy_sessions(src, &tx, Some((prev_sess_rid, prev_sess_upd)))?;
-            let after_cnt: i64 =
-                tx.query_row("SELECT COUNT(*) FROM zcode_live_session", [], |r| r.get(0))?;
-            if after_cnt != src_sess_cnt {
-                tx.execute("DELETE FROM zcode_live_session", [])?;
+            let full_upsert = rescan_all
+                || !has_sess_updated
+                || mir_sess_cnt == 0
+                || src_sess_cnt < prev_src_sess_cnt
+                || src_sess_max_rid < prev_sess_rid;
+            if full_upsert {
                 copy_sessions(src, &tx, None)?;
+            } else {
+                copy_sessions(src, &tx, Some((prev_sess_rid, prev_sess_upd)))?;
+                let after_cnt: i64 =
+                    tx.query_row("SELECT COUNT(*) FROM zcode_live_session", [], |r| r.get(0))?;
+                if after_cnt < src_sess_cnt {
+                    copy_sessions(src, &tx, None)?;
+                }
             }
         }
         any_changed = true;
     }
 
-    // 3. 同步 model_usage
+    // 3. 同步 model_usage（非显式 full 重建时无损合并，避免上游清理旧会话导致历史用量蒸发）
     if mu_dirty {
-        let full_mu = force_full
-            || mir_mu_cnt == 0
-            || src_mu_cnt < mir_mu_cnt
-            || src_mu_max_rid < prev_mu_rid;
-        if full_mu {
+        if force_full {
             tx.execute("DELETE FROM zcode_live_model_usage", [])?;
             copy_model_usage_since(src, &tx, 0)?;
         } else {
-            let floor = (prev_mu_rid - TAIL_RECHECK_ROWS).max(0);
-            copy_model_usage_since(src, &tx, floor)?;
-            if !mu_running.is_empty() {
-                refresh_running_model_usage(src, &tx, &mu_running)?;
-            }
-            let after_cnt: i64 =
-                tx.query_row("SELECT COUNT(*) FROM zcode_live_model_usage", [], |r| r.get(0))?;
-            if after_cnt != src_mu_cnt {
-                tx.execute("DELETE FROM zcode_live_model_usage", [])?;
+            let full_upsert = rescan_all
+                || mir_mu_cnt == 0
+                || src_mu_cnt < prev_src_mu_cnt
+                || src_mu_max_rid < prev_mu_rid;
+            if full_upsert {
                 copy_model_usage_since(src, &tx, 0)?;
+                if !mu_running.is_empty() {
+                    refresh_running_model_usage(src, &tx, &mu_running)?;
+                }
+            } else {
+                let floor = (prev_mu_rid - TAIL_RECHECK_ROWS).max(0);
+                copy_model_usage_since(src, &tx, floor)?;
+                if !mu_running.is_empty() {
+                    refresh_running_model_usage(src, &tx, &mu_running)?;
+                }
+                let after_cnt: i64 =
+                    tx.query_row("SELECT COUNT(*) FROM zcode_live_model_usage", [], |r| r.get(0))?;
+                if after_cnt < src_mu_cnt {
+                    copy_model_usage_since(src, &tx, 0)?;
+                }
             }
         }
         any_changed = true;
     }
 
-    // 4. 同步 tool_usage
+    // 4. 同步 tool_usage（同样无损合并，避免上游清理时删库）
     if tu_dirty {
-        let full_tu = force_full
-            || mir_tu_cnt == 0
-            || src_tu_cnt < mir_tu_cnt
-            || src_tu_max_rid < prev_tu_rid;
-        if full_tu {
+        if force_full {
             tx.execute("DELETE FROM zcode_live_tool_usage", [])?;
             copy_tool_usage_since(src, &tx, 0)?;
         } else {
-            let floor = (prev_tu_rid - TAIL_RECHECK_ROWS).max(0);
-            copy_tool_usage_since(src, &tx, floor)?;
-            if !tu_running.is_empty() {
-                refresh_running_tool_usage(src, &tx, &tu_running)?;
-            }
-            let after_cnt: i64 =
-                tx.query_row("SELECT COUNT(*) FROM zcode_live_tool_usage", [], |r| r.get(0))?;
-            if after_cnt != src_tu_cnt {
-                tx.execute("DELETE FROM zcode_live_tool_usage", [])?;
+            let full_upsert = rescan_all
+                || mir_tu_cnt == 0
+                || src_tu_cnt < prev_src_tu_cnt
+                || src_tu_max_rid < prev_tu_rid;
+            if full_upsert {
                 copy_tool_usage_since(src, &tx, 0)?;
+                if !tu_running.is_empty() {
+                    refresh_running_tool_usage(src, &tx, &tu_running)?;
+                }
+            } else {
+                let floor = (prev_tu_rid - TAIL_RECHECK_ROWS).max(0);
+                copy_tool_usage_since(src, &tx, floor)?;
+                if !tu_running.is_empty() {
+                    refresh_running_tool_usage(src, &tx, &tu_running)?;
+                }
+                let after_cnt: i64 =
+                    tx.query_row("SELECT COUNT(*) FROM zcode_live_tool_usage", [], |r| r.get(0))?;
+                if after_cnt < src_tu_cnt {
+                    copy_tool_usage_since(src, &tx, 0)?;
+                }
             }
         }
         any_changed = true;
@@ -461,6 +490,9 @@ fn sync_all(
         ("sess_updated", src_sess_max_upd.to_string()),
         ("mu_rowid", src_mu_max_rid.to_string()),
         ("tu_rowid", src_tu_max_rid.to_string()),
+        ("src_sess_cnt", src_sess_cnt.to_string()),
+        ("src_mu_cnt", src_mu_cnt.to_string()),
+        ("src_tu_cnt", src_tu_cnt.to_string()),
         ("mu_tail_sig", new_mu_tail),
         ("tu_tail_sig", new_tu_tail),
     ] {
@@ -749,15 +781,18 @@ fn table_has_col(conn: &Connection, table: &str, col: &str) -> bool {
     cols.contains(col)
 }
 
-fn meta_i64(conn: &Connection, key: &str) -> Result<i64, AppError> {
+fn meta_opt_i64(conn: &Connection, key: &str) -> Result<Option<i64>, AppError> {
     Ok(conn
         .query_row(
             "SELECT CAST(value AS INTEGER) FROM zcode_live_meta WHERE key = ?1",
             [key],
             |r| r.get(0),
         )
-        .optional()?
-        .unwrap_or(0))
+        .optional()?)
+}
+
+fn meta_i64(conn: &Connection, key: &str) -> Result<i64, AppError> {
+    Ok(meta_opt_i64(conn, key)?.unwrap_or(0))
 }
 
 fn meta_str(conn: &Connection, key: &str) -> Result<Option<String>, AppError> {
@@ -1082,5 +1117,100 @@ mod tests {
         assert!(snap.available);
         assert!(snap.workflow_active.is_empty());
         assert!(snap.inflight_subs.is_empty());
+    }
+
+    #[test]
+    fn retains_history_on_upstream_prune_and_missing_db() {
+        let dir = std::env::temp_dir().join(format!(
+            "zcode-live-retain-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let src_path = dir.join("zcode.sqlite");
+        let idx_path = dir.join("index.sqlite");
+
+        {
+            let src = Connection::open(&src_path).unwrap();
+            src.execute_batch(
+                "CREATE TABLE session(id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT, task_type TEXT, time_updated INTEGER);
+                 CREATE TABLE model_usage(
+                    id TEXT PRIMARY KEY, session_id TEXT, model_id TEXT, provider_id TEXT, agent TEXT, status TEXT,
+                    started_at INTEGER, duration_ms INTEGER, time_to_first_token_ms INTEGER,
+                    input_tokens INTEGER, output_tokens INTEGER, reasoning_tokens INTEGER,
+                    cache_read_input_tokens INTEGER, cache_creation_input_tokens INTEGER,
+                    retry_count INTEGER, cancelled_by_user INTEGER, context_exceeded INTEGER,
+                    error_type TEXT, error_code TEXT, error_message TEXT
+                 );
+                 CREATE TABLE tool_usage(session_id TEXT, tool_name TEXT, status TEXT, started_at INTEGER, duration_ms INTEGER);
+                 INSERT INTO session VALUES('s1', NULL, 'C:\\p', 'old', 'interactive', 1000);
+                 INSERT INTO session VALUES('s2', NULL, 'C:\\p', 'keep', 'interactive', 2000);
+                 INSERT INTO model_usage VALUES('m1','s1','deepseek','ds','main','completed',1000,500,100,100,20,0,0,0,0,0,0,NULL,NULL,NULL);
+                 INSERT INTO model_usage VALUES('m2','s2','deepseek','ds','main','completed',2000,500,100,200,40,0,0,0,0,0,0,NULL,NULL,NULL);
+                 INSERT INTO tool_usage VALUES('s1','read','completed',1000,10);
+                 INSERT INTO tool_usage VALUES('s2','read','completed',2000,10);",
+            )
+            .unwrap();
+        }
+
+        let mut indexer = ZcodeLiveIndexer::new(src_path.clone(), idx_path.clone());
+        indexer.min_interval = Duration::ZERO;
+        assert!(indexer.ensure_fresh(true).unwrap());
+
+        // 1) 上游删除 s1/m1/tu1，同时新增 s3/m3/tu3：镜像必须保留 s1 历史行并合并 s3
+        {
+            let src = Connection::open(&src_path).unwrap();
+            src.execute_batch(
+                "DELETE FROM session WHERE id='s1';
+                 DELETE FROM model_usage WHERE id='m1';
+                 DELETE FROM tool_usage WHERE session_id='s1';
+                 INSERT INTO session VALUES('s3', NULL, 'C:\\p', 'new', 'interactive', 3000);
+                 INSERT INTO model_usage VALUES('m3','s3','deepseek','ds','main','completed',3000,500,100,300,60,0,0,0,0,0,0,NULL,NULL,NULL);
+                 INSERT INTO tool_usage VALUES('s3','write','completed',3000,20);",
+            )
+            .unwrap();
+        }
+        // 确保源库指纹变化（mtime 至少前进）
+        let t_future = std::time::SystemTime::now() + Duration::from_secs(5);
+        fs::File::options()
+            .write(true)
+            .open(&src_path)
+            .unwrap()
+            .set_modified(t_future)
+            .unwrap();
+
+        assert!(indexer.ensure_fresh(false).unwrap());
+        let v_after_merge = indexer.data_version();
+        {
+            let idx = Connection::open(&idx_path).unwrap();
+            let s_cnt: i64 = idx
+                .query_row("SELECT COUNT(*) FROM zcode_live_session", [], |r| r.get(0))
+                .unwrap();
+            let m_cnt: i64 = idx
+                .query_row("SELECT COUNT(*) FROM zcode_live_model_usage", [], |r| r.get(0))
+                .unwrap();
+            let t_cnt: i64 = idx
+                .query_row("SELECT COUNT(*) FROM zcode_live_tool_usage", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!((s_cnt, m_cnt, t_cnt), (3, 3, 3), "上游清理后历史行必须保留且新行入库");
+        }
+
+        // 2) 再次空转：因 src_*_cnt 已记录为 2，不应触发反复重扫
+        indexer.last_stamp = None;
+        assert!(indexer.ensure_fresh(false).unwrap());
+        assert_eq!(indexer.data_version(), v_after_merge);
+
+        // 3) 源库暂时缺失：绝不清空 zcode_live_*，且保持 available=true
+        fs::remove_file(&src_path).unwrap();
+        assert!(indexer.ensure_fresh(false).unwrap());
+        let idx = Connection::open(&idx_path).unwrap();
+        let m_cnt: i64 = idx
+            .query_row("SELECT COUNT(*) FROM zcode_live_model_usage", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(m_cnt, 3, "源库消失时不得清空已镜像历史总账");
+
+        drop(idx);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

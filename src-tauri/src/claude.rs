@@ -90,7 +90,6 @@ struct StoredFile {
     mtime: i64,
     offset: i64,
     tail: String,
-    session_id: Option<String>,
     last_event_at: i64,
 }
 
@@ -211,7 +210,7 @@ impl ClaudeIndexer {
         self.last_run = Some(Instant::now());
         if !self.root.exists() {
             let mut stats = self.stats_with(&conn)?;
-            stats.available = false;
+            stats.available = stats.requests > 0;
             self.last_stats = Some(stats.clone());
             return Ok(stats);
         }
@@ -242,25 +241,30 @@ impl ClaudeIndexer {
             }
         }
 
-        // 文件被删除/改名：清掉它名下的会话行
+        // 仅移除 claude_files 中已不存在的路径追踪记录，保留 claude_session / model_usage / tool_usage 历史总账：
+        // Claude Code 默认按 cleanupPeriodDays 自动清理过期 JSONL，若联级删库会导致历史用量蒸发，
+        // 同时也能避免文件移动叠加 250ms 预算截断时误删会话。
         let present: HashSet<String> = files
             .iter()
             .map(|f| f.path.to_string_lossy().to_string())
             .collect();
-        let gone: Vec<(String, Option<String>)> = stored
+        let gone: Vec<String> = stored
             .drain()
             .filter(|(k, _)| !present.contains(k))
-            .map(|(k, v)| (k, v.session_id))
+            .map(|(k, _)| k)
             .collect();
         let had_gone = !gone.is_empty();
-        for (path, session_id) in gone {
-            if let Some(sid) = session_id {
-                delete_session_rows(&conn, &sid)?;
+        if had_gone {
+            let tx = conn.transaction()?;
+            let mut del_stmt = tx.prepare("DELETE FROM claude_files WHERE path=?1")?;
+            for path in &gone {
+                del_stmt.execute(params![path])?;
             }
-            conn.execute("DELETE FROM claude_files WHERE path=?1", params![path])?;
+            drop(del_stmt);
+            tx.commit()?;
         }
 
-        let mutated = parsed_files > 0 || had_gone || effective_full;
+        let mutated = parsed_files > 0 || effective_full;
         if mutated {
             conn.execute(
                 "INSERT INTO claude_meta(key,value) VALUES('last_indexed_at',?1)
@@ -270,7 +274,7 @@ impl ClaudeIndexer {
             self.data_version += 1;
         }
         self.last_error = if errors.is_empty() { None } else { Some(errors.join("；")) };
-        if !mutated && errors.is_empty() {
+        if !mutated && !had_gone && errors.is_empty() {
             if let Some(cached) = &self.last_stats {
                 let mut s = cached.clone();
                 s.parsed_files = 0;
@@ -298,7 +302,7 @@ impl ClaudeIndexer {
         ensure_tables(&conn)?;
         let mut stats = self.stats_with(&conn)?;
         if !self.root.exists() {
-            stats.available = false;
+            stats.available = stats.requests > 0;
         }
         Ok(stats)
     }
@@ -399,7 +403,7 @@ impl ClaudeIndexer {
 
     fn load_files(&self, conn: &Connection) -> Result<HashMap<String, StoredFile>, AppError> {
         let mut stmt = conn.prepare(
-            "SELECT path,size,mtime,offset,tail,session_id,last_event_at FROM claude_files",
+            "SELECT path,size,mtime,offset,tail,last_event_at FROM claude_files",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok((
@@ -409,8 +413,7 @@ impl ClaudeIndexer {
                     mtime: r.get::<_, i64>(2)?,
                     offset: r.get::<_, i64>(3)?,
                     tail: r.get::<_, String>(4)?,
-                    session_id: r.get::<_, Option<String>>(5)?,
-                    last_event_at: r.get::<_, i64>(6)?,
+                    last_event_at: r.get::<_, i64>(5)?,
                 },
             ))
         })?;

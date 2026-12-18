@@ -115,7 +115,6 @@ struct StoredFile {
     path: PathBuf,
     size: u64,
     mtime: i64,
-    session_id: Option<String>,
     /// 台账里登记了 session，但 dsh_session / dsh_model_usage 里没有行。
     /// 这类目录通常是早先被按 session_id 全局删除误伤的幸存副本，必须重索引。
     orphan: bool,
@@ -364,7 +363,7 @@ impl DshIndexer {
         self.last_run = Some(Instant::now());
         if !self.any_root_exists() {
             let mut stats = self.stats_with(&conn)?;
-            stats.available = false;
+            stats.available = stats.requests > 0;
             self.last_stats = Some(stats.clone());
             return Ok(stats);
         }
@@ -415,33 +414,26 @@ impl DshIndexer {
             }
         }
 
-        // 清理已消失的会话目录；只删除不在本次扫描里的目录，避免误删 v4 刚接管的数据。
-        // 一个会话可能被多个目录（v0/v4 或迁移副本）引用：只要还有别的目录指向同一个
-        // session_id，就不能按 id 全局删数据行，否则幸存目录的行会被一起抹掉。
+        // 仅清理 dsh_files 中已不存在的目录跟踪记录，绝不级联删 dsh_session / dsh_model_usage / dsh_tool_usage：
+        // 避免 dsh-purge / 上游清理导致历史用量蒸发，同时也消除目录迁移撞 250ms 预算时的误删竞态。
         let present: HashSet<String> = files.iter().map(|f| f.dir_key.clone()).collect();
-        let gone: Vec<(String, Option<String>)> = stored
+        let gone: Vec<String> = stored
             .drain()
             .filter(|(k, _)| !present.contains(k))
-            .map(|(k, v)| (k, v.session_id))
+            .map(|(k, _)| k)
             .collect();
         let had_gone = !gone.is_empty();
-        for (dir_key, session_id) in gone {
-            if let Some(sid) = session_id {
-                let still_referenced: bool = conn
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM dsh_files WHERE session_id=?1 AND dir<>?2)",
-                        params![sid, dir_key],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or(false);
-                if !still_referenced {
-                    delete_session_rows(&mut conn, &sid)?;
-                }
+        if had_gone {
+            let tx = conn.transaction()?;
+            let mut del_stmt = tx.prepare("DELETE FROM dsh_files WHERE dir=?1")?;
+            for dir_key in &gone {
+                del_stmt.execute(params![dir_key])?;
             }
-            conn.execute("DELETE FROM dsh_files WHERE dir=?1", params![dir_key])?;
+            drop(del_stmt);
+            tx.commit()?;
         }
 
-        let mutated = parsed_files > 0 || had_gone || effective_full;
+        let mutated = parsed_files > 0 || effective_full;
         if mutated {
             conn.execute(
                 "INSERT INTO meta(key,value) VALUES('last_indexed_at',?1)
@@ -455,7 +447,7 @@ impl DshIndexer {
         } else {
             Some(errors.join("；"))
         };
-        if !mutated && errors.is_empty() {
+        if !mutated && !had_gone && errors.is_empty() {
             if let Some(cached) = &self.last_stats {
                 let mut s = cached.clone();
                 s.parsed_files = 0;
@@ -489,7 +481,7 @@ impl DshIndexer {
         ensure_tables(&conn)?;
         let mut stats = self.stats_with(&conn)?;
         if !self.any_root_exists() {
-            stats.available = false;
+            stats.available = stats.requests > 0;
         }
         Ok(stats)
     }
@@ -640,7 +632,7 @@ impl DshIndexer {
     fn load_files(&self, conn: &Connection) -> Result<HashMap<String, StoredFile>, AppError> {
         // 左连接 dsh_session：台账有 session_id 但数据表无行 = 孤儿，需要重索引。
         let mut stmt = conn.prepare(
-            "SELECT f.dir,f.path,f.size,f.mtime,f.session_id,
+            "SELECT f.dir,f.path,f.size,f.mtime,
                     CASE WHEN f.session_id IS NOT NULL AND s.id IS NULL THEN 1 ELSE 0 END
              FROM dsh_files f LEFT JOIN dsh_session s ON s.id=f.session_id",
         )?;
@@ -651,8 +643,7 @@ impl DshIndexer {
                     path: PathBuf::from(r.get::<_, String>(1)?),
                     size: r.get::<_, i64>(2)? as u64,
                     mtime: r.get::<_, i64>(3)?,
-                    session_id: r.get::<_, Option<String>>(4)?,
-                    orphan: r.get::<_, i64>(5)? != 0,
+                    orphan: r.get::<_, i64>(4)? != 0,
                 },
             ))
         })?;
@@ -762,15 +753,6 @@ impl DshIndexer {
         tx.commit()?;
         Ok(())
     }
-}
-
-fn delete_session_rows(conn: &mut Connection, session_id: &str) -> Result<(), AppError> {
-    let tx = conn.transaction()?;
-    tx.execute("DELETE FROM dsh_model_usage WHERE session_id=?1", params![session_id])?;
-    tx.execute("DELETE FROM dsh_tool_usage WHERE session_id=?1", params![session_id])?;
-    tx.execute("DELETE FROM dsh_session WHERE id=?1", params![session_id])?;
-    tx.commit()?;
-    Ok(())
 }
 
 fn normalize_id(raw: &str) -> String {
@@ -1909,6 +1891,41 @@ mod tests {
         );
 
         drop(conn);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retains_history_when_session_dir_deleted() {
+        let dir = temp_dir("retain-deleted");
+        let sess = dir.join("sessions").join("proj").join("sess-1");
+        fs::create_dir_all(&sess).unwrap();
+        let frame = [
+            r#"{"type":"session","version":4,"id":"session-keep","createdAt":1000,"cwd":"C:\\proj"}"#,
+            r#"{"type":"step/start","time":1100,"data":{"turn":1,"step":1}}"#,
+            r#"{"type":"assistant/message","time":1500,"data":{"turn":1,"step":1,"message":{"source":{"provider":"p","model":"m"}},"usage":{"inputTokens":200,"outputTokens":40,"cacheReadTokens":80}}}"#,
+        ]
+        .join("\n")
+            + "\n";
+        fs::write(
+            sess.join("session.jsonl.zstd"),
+            zstd::stream::encode_all(frame.as_bytes(), 3).unwrap(),
+        )
+        .unwrap();
+
+        let index_path = dir.join("index.sqlite");
+        let mut indexer = DshIndexer::new(dir.join("sessions"), index_path.clone());
+        let st0 = indexer.ensure_fresh(true).unwrap();
+        assert_eq!(st0.files, 1);
+        assert_eq!(st0.sessions, 1);
+        assert_eq!(st0.requests, 1);
+
+        // 模拟 dsh-purge / 上游清理删除会话目录
+        fs::remove_dir_all(&sess).unwrap();
+        let st1 = indexer.force_refresh().unwrap();
+        assert_eq!(st1.files, 0, "已删除目录应从 dsh_files 清理");
+        assert_eq!(st1.sessions, 1, "历史会话必须保留");
+        assert_eq!(st1.requests, 1, "历史用量必须保留");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

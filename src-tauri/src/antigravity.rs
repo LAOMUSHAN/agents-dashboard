@@ -133,6 +133,7 @@ struct SummaryInfo {
 
 struct ConvFile {
     root_idx: usize,
+    is_archive: bool,
     session_id: String,
     path: PathBuf,
     canonical: String,
@@ -148,6 +149,7 @@ struct StoredFile {
     mtime: i64,
     wal_size: u64,
     wal_mtime: i64,
+    has_error: bool,
 }
 
 struct ModelRow {
@@ -625,7 +627,9 @@ impl AntigravityIndexer {
     /// 供主进程测试或按需查看：是否存在任一可用根目录。
     fn has_any_root(&self) -> bool {
         self.roots.iter().any(|r| {
-            r.join("conversations").exists() || r.join("conversation_summaries.db").exists()
+            r.join("conversations").exists()
+                || r.join("conversations_archive").exists()
+                || r.join("conversation_summaries.db").exists()
         })
     }
 
@@ -647,7 +651,7 @@ impl AntigravityIndexer {
 
         if !self.has_any_root() {
             let mut stats = self.stats_with(&conn)?;
-            stats.available = false;
+            stats.available = stats.requests > 0;
             self.last_stats = Some(stats.clone());
             return Ok(stats);
         }
@@ -666,20 +670,108 @@ impl AntigravityIndexer {
         let files = self.scan();
         let mut stored = self.load_files(&conn)?;
         let effective_full = full || stored.is_empty();
+        let present: HashSet<String> = files.iter().map(|f| f.canonical.clone()).collect();
+
+        // 纯归档搬迁快路径：同一 session_id 的 (size, mtime, wal_size, wal_mtime) 未变且先前无解析错误，
+        // 直接原地更新 antigravity_files.path，避免重复解析数百 MB 大库，也消除 250ms 预算竞态。
+        let mut relocated_files = 0usize;
+        if !effective_full {
+            let mut stored_by_sid: HashMap<String, Vec<String>> = HashMap::new();
+            for (path, sf) in &stored {
+                if !sf.has_error {
+                    if let Some(sid) = &sf.session_id {
+                        stored_by_sid
+                            .entry(sid.clone())
+                            .or_default()
+                            .push(path.clone());
+                    }
+                }
+            }
+            let mut relocations: Vec<(String, usize)> = Vec::new();
+            for (idx, f) in files.iter().enumerate() {
+                let exact_match = stored
+                    .get(&f.canonical)
+                    .map(|s| !s.has_error && stored_file_matches(s, f))
+                    .unwrap_or(false);
+                if exact_match {
+                    continue;
+                }
+                let matched_old = stored_by_sid.get(&f.session_id).and_then(|paths| {
+                    paths.iter().find(|old_path| {
+                        **old_path != f.canonical
+                            && !present.contains(old_path.as_str())
+                            && stored
+                                .get(old_path.as_str())
+                                .map(|s| !s.has_error && stored_file_matches(s, f))
+                                .unwrap_or(false)
+                    })
+                });
+                if let Some(old_path) = matched_old.cloned() {
+                    relocations.push((old_path, idx));
+                }
+            }
+            if !relocations.is_empty() {
+                let now = now_ms();
+                let tx = conn.transaction()?;
+                for (old_path, idx) in &relocations {
+                    let f = &files[*idx];
+                    tx.execute(
+                        "DELETE FROM antigravity_files WHERE path=?1",
+                        params![old_path],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO antigravity_files
+                         (path,session_id,size,mtime,wal_size,wal_mtime,indexed_at,last_error)
+                         VALUES(?1,?2,?3,?4,?5,?6,?7,NULL)
+                         ON CONFLICT(path) DO UPDATE SET
+                           session_id=excluded.session_id, size=excluded.size, mtime=excluded.mtime,
+                           wal_size=excluded.wal_size, wal_mtime=excluded.wal_mtime,
+                           indexed_at=excluded.indexed_at, last_error=NULL",
+                        params![
+                            f.canonical,
+                            f.session_id,
+                            f.size as i64,
+                            f.mtime,
+                            f.wal_size as i64,
+                            f.wal_mtime,
+                            now,
+                        ],
+                    )?;
+                }
+                tx.commit()?;
+                for (old_path, idx) in relocations {
+                    let f = &files[idx];
+                    stored.remove(&old_path);
+                    stored.insert(
+                        f.canonical.clone(),
+                        StoredFile {
+                            session_id: Some(f.session_id.clone()),
+                            size: f.size,
+                            mtime: f.mtime,
+                            wal_size: f.wal_size,
+                            wal_mtime: f.wal_mtime,
+                            has_error: false,
+                        },
+                    );
+                    relocated_files += 1;
+                }
+            }
+        }
+
         let has_dirty = effective_full
             || files.iter().any(|f| {
                 !stored
                     .get(&f.canonical)
-                    .map(|s| {
-                        s.size == f.size
-                            && s.mtime == f.mtime
-                            && s.wal_size == f.wal_size
-                            && s.wal_mtime == f.wal_mtime
-                    })
+                    .map(|s| !s.has_error && stored_file_matches(s, f))
                     .unwrap_or(false)
             });
         let summaries = if summaries_changed || has_dirty {
             self.load_all_summaries().0
+        } else {
+            HashMap::new()
+        };
+        let archive_catalog = if has_dirty {
+            self.load_archive_catalog_fallbacks()
         } else {
             HashMap::new()
         };
@@ -691,12 +783,7 @@ impl AntigravityIndexer {
         for f in &files {
             let unchanged = stored
                 .get(&f.canonical)
-                .map(|s| {
-                    s.size == f.size
-                        && s.mtime == f.mtime
-                        && s.wal_size == f.wal_size
-                        && s.wal_mtime == f.wal_mtime
-                })
+                .map(|s| !s.has_error && stored_file_matches(s, f))
                 .unwrap_or(false);
             if unchanged && !effective_full {
                 continue;
@@ -704,7 +791,9 @@ impl AntigravityIndexer {
             if !effective_full && parsed_files > 0 && started.elapsed() > self.budget {
                 break;
             }
-            let summary = summaries.get(&f.session_id);
+            let summary = summaries
+                .get(&f.session_id)
+                .or_else(|| archive_catalog.get(&f.session_id));
             match index_conversation_db(&mut conn, f, summary, &mut learned_models) {
                 Ok(()) => parsed_files += 1,
                 Err(e) => {
@@ -730,28 +819,23 @@ impl AntigravityIndexer {
             }
         }
 
-        // 清理已消失的会话库文件
-        let present: HashSet<&str> = files.iter().map(|f| f.canonical.as_str()).collect();
-        let gone: Vec<(String, Option<String>)> = stored
+        // 仅清理 antigravity_files 中已不存在的旧路径跟踪记录，绝不删除 antigravity_session/model_usage/tool_usage：
+        // 1) 若文件刚搬进 conversations_archive 且本轮在 250ms 预算处截断，历史用量不会闪断或丢失；
+        // 2) 若上游清理/删除了历史会话库，已入账的真实 Token 消耗永久保留在本地总账本中。
+        let gone: Vec<String> = stored
             .drain()
             .filter(|(k, _)| !present.contains(k.as_str()))
-            .map(|(k, v)| (k, v.session_id))
+            .map(|(k, _)| k)
             .collect();
         let had_gone = !gone.is_empty();
-        for (path, sid) in gone {
-            if let Some(sid) = sid {
-                let still_ref: bool = conn
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM antigravity_files WHERE session_id=?1 AND path<>?2)",
-                        params![sid, path],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or(false);
-                if !still_ref {
-                    delete_session_rows(&conn, &sid)?;
-                }
+        if had_gone {
+            let tx = conn.transaction()?;
+            let mut del_stmt = tx.prepare("DELETE FROM antigravity_files WHERE path=?1")?;
+            for path in &gone {
+                del_stmt.execute(params![path])?;
             }
-            conn.execute("DELETE FROM antigravity_files WHERE path=?1", params![path])?;
+            drop(del_stmt);
+            tx.commit()?;
         }
 
         // conversation_summaries.db 变化时，仅为字段确实有变化的旧会话刷新标题/目录/父会话关联；
@@ -762,7 +846,8 @@ impl AntigravityIndexer {
             0
         };
 
-        let mutated_data = parsed_files > 0 || had_gone || summaries_updated > 0 || effective_full;
+        let mutated_data = parsed_files > 0 || summaries_updated > 0 || effective_full;
+        let files_changed = relocated_files > 0 || had_gone;
         if summaries_changed || mutated_data {
             conn.execute(
                 "INSERT INTO antigravity_meta(key,value) VALUES('summaries_stamp',?1)
@@ -784,7 +869,7 @@ impl AntigravityIndexer {
         } else {
             Some(errors.join("；"))
         };
-        if !mutated_data && errors.is_empty() {
+        if !mutated_data && !files_changed && errors.is_empty() {
             if let Some(cached) = &self.last_stats {
                 let mut s = cached.clone();
                 s.parsed_files = 0;
@@ -812,7 +897,7 @@ impl AntigravityIndexer {
         ensure_tables(&conn)?;
         let mut stats = self.stats_with(&conn)?;
         if !self.has_any_root() {
-            stats.available = false;
+            stats.available = stats.requests > 0;
         }
         Ok(stats)
     }
@@ -986,63 +1071,139 @@ impl AntigravityIndexer {
         (map, stamps.join("|"))
     }
 
+    /// 从 `conversations_archive/.last-catalog-index.json` 读取归档会话的兜底元数据（仅作低优先级补充）。
+    fn load_archive_catalog_fallbacks(&self) -> HashMap<String, SummaryInfo> {
+        let mut map = HashMap::new();
+        for root in &self.roots {
+            let cat_path = root
+                .join("conversations_archive")
+                .join(".last-catalog-index.json");
+            let Ok(text) = fs::read_to_string(&cat_path) else {
+                continue;
+            };
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+                continue;
+            };
+            let Some(entries) = val.get("entries").and_then(|v| v.as_object()) else {
+                continue;
+            };
+            for (id, item) in entries {
+                if id.is_empty() {
+                    continue;
+                }
+                let raw_title = item
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                let title = if raw_title.is_empty() || raw_title == "Untitled Conversation" {
+                    String::new()
+                } else {
+                    raw_title.to_string()
+                };
+                let parent_id = item
+                    .get("parentId")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty() && *p != id.as_str())
+                    .map(str::to_string);
+                let is_sub = item
+                    .get("subagent")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if title.is_empty() && parent_id.is_none() && !is_sub {
+                    continue;
+                }
+                let lmt_ms = item
+                    .get("lastModifiedMs")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                let replace = map
+                    .get(id)
+                    .map(|cur: &SummaryInfo| lmt_ms >= cur.last_modified_ms)
+                    .unwrap_or(true);
+                if !replace {
+                    continue;
+                }
+                map.insert(
+                    id.clone(),
+                    SummaryInfo {
+                        title,
+                        preview: String::new(),
+                        directory: String::new(),
+                        agent_name: String::new(),
+                        parent_id,
+                        nesting_depth: i64::from(is_sub),
+                        last_modified_ms: lmt_ms,
+                    },
+                );
+            }
+        }
+        map
+    }
+
     fn scan(&self) -> Vec<ConvFile> {
         let mut out: Vec<ConvFile> = Vec::new();
         let mut seen_paths = HashSet::new();
         let mut by_session: HashMap<String, usize> = HashMap::new();
 
         for (root_idx, root) in self.roots.iter().enumerate() {
-            let conv_dir = root.join("conversations");
-            let Ok(entries) = fs::read_dir(&conv_dir) else {
-                continue;
-            };
-            let mut files: Vec<PathBuf> = entries
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.extension().map(|e| e == "db").unwrap_or(false))
-                .collect();
-            files.sort();
+            for (scan_dir, recursive, is_archive) in [
+                (root.join("conversations"), false, false),
+                (root.join("conversations_archive"), true, true),
+            ] {
+                let mut files: Vec<PathBuf> = Vec::new();
+                collect_db_files(&scan_dir, recursive, &mut files);
+                files.sort();
 
-            for path in files {
-                let Ok(meta) = fs::metadata(&path) else {
-                    continue;
-                };
-                if !meta.is_file() || meta.len() == 0 {
-                    continue;
-                }
-                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                    continue;
-                };
-                let session_id = stem.to_string();
-                let canonical = fs::canonicalize(&path)
-                    .unwrap_or_else(|_| path.clone())
-                    .to_string_lossy()
-                    .to_string();
-                if !seen_paths.insert(canonical.clone()) {
-                    continue;
-                }
-                let (wal_size, wal_mtime) = wal_stamp(&path);
-                let item = ConvFile {
-                    root_idx,
-                    session_id: session_id.clone(),
-                    path,
-                    canonical,
-                    size: meta.len(),
-                    mtime: mtime_ms(&meta),
-                    wal_size,
-                    wal_mtime,
-                };
-                // 多表面存在同一 session_id 时，保留更新时间更晚的那份
-                if let Some(&prev_idx) = by_session.get(&session_id) {
-                    let prev = &out[prev_idx];
-                    let cur_t = item.mtime.max(item.wal_mtime);
-                    let prev_t = prev.mtime.max(prev.wal_mtime);
-                    if cur_t > prev_t || (cur_t == prev_t && item.root_idx < prev.root_idx) {
-                        out[prev_idx] = item;
+                for path in files {
+                    let Ok(meta) = fs::metadata(&path) else {
+                        continue;
+                    };
+                    if !meta.is_file() || meta.len() == 0 {
+                        continue;
                     }
-                } else {
-                    by_session.insert(session_id, out.len());
-                    out.push(item);
+                    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                        continue;
+                    };
+                    let session_id = stem.to_string();
+                    let canonical = fs::canonicalize(&path)
+                        .unwrap_or_else(|_| path.clone())
+                        .to_string_lossy()
+                        .to_string();
+                    if !seen_paths.insert(canonical.clone()) {
+                        continue;
+                    }
+                    let (wal_size, wal_mtime) = wal_stamp(&path);
+                    let item = ConvFile {
+                        root_idx,
+                        is_archive,
+                        session_id: session_id.clone(),
+                        path,
+                        canonical,
+                        size: meta.len(),
+                        mtime: mtime_ms(&meta),
+                        wal_size,
+                        wal_mtime,
+                    };
+                    // 多处（活跃库 / 归档库 / 多批次 / 多表面）出现同一 session_id 时：
+                    // 更新时间更晚优先；时间相同时活跃 conversations/ 优先于归档，再按 root_idx 靠前优先
+                    if let Some(&prev_idx) = by_session.get(&session_id) {
+                        let prev = &out[prev_idx];
+                        let cur_t = item.mtime.max(item.wal_mtime);
+                        let prev_t = prev.mtime.max(prev.wal_mtime);
+                        let prefer_cur = cur_t > prev_t
+                            || (cur_t == prev_t && !item.is_archive && prev.is_archive)
+                            || (cur_t == prev_t
+                                && item.is_archive == prev.is_archive
+                                && item.root_idx < prev.root_idx);
+                        if prefer_cur {
+                            out[prev_idx] = item;
+                        }
+                    } else {
+                        by_session.insert(session_id, out.len());
+                        out.push(item);
+                    }
                 }
             }
         }
@@ -1057,7 +1218,7 @@ impl AntigravityIndexer {
 
     fn load_files(&self, conn: &Connection) -> Result<HashMap<String, StoredFile>, AppError> {
         let mut stmt = conn.prepare(
-            "SELECT path,session_id,size,mtime,wal_size,wal_mtime FROM antigravity_files",
+            "SELECT path,session_id,size,mtime,wal_size,wal_mtime,last_error IS NOT NULL FROM antigravity_files",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok((
@@ -1068,6 +1229,7 @@ impl AntigravityIndexer {
                     mtime: r.get(3)?,
                     wal_size: r.get::<_, i64>(4)? as u64,
                     wal_mtime: r.get(5)?,
+                    has_error: r.get::<_, i64>(6)? != 0,
                 },
             ))
         })?;
@@ -1077,6 +1239,34 @@ impl AntigravityIndexer {
             map.insert(k, v);
         }
         Ok(map)
+    }
+}
+
+fn stored_file_matches(s: &StoredFile, f: &ConvFile) -> bool {
+    s.size == f.size
+        && s.mtime == f.mtime
+        && s.wal_size == f.wal_size
+        && s.wal_mtime == f.wal_mtime
+}
+
+fn collect_db_files(dir: &Path, recursive: bool, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_dir() {
+            if recursive {
+                collect_db_files(&path, true, out);
+            }
+            continue;
+        }
+        if ft.is_file() && path.extension().map(|e| e == "db").unwrap_or(false) {
+            out.push(path);
+        }
     }
 }
 
@@ -1208,22 +1398,6 @@ fn open_source_ro(path: &Path) -> Result<Connection, AppError> {
     Ok(conn)
 }
 
-fn delete_session_rows(conn: &Connection, session_id: &str) -> Result<(), AppError> {
-    conn.execute(
-        "DELETE FROM antigravity_model_usage WHERE session_id=?1",
-        params![session_id],
-    )?;
-    conn.execute(
-        "DELETE FROM antigravity_tool_usage WHERE session_id=?1",
-        params![session_id],
-    )?;
-    conn.execute(
-        "DELETE FROM antigravity_session WHERE id=?1",
-        params![session_id],
-    )?;
-    Ok(())
-}
-
 fn refresh_sessions_from_summaries(
     conn: &mut Connection,
     summaries: &HashMap<String, SummaryInfo>,
@@ -1352,9 +1526,8 @@ fn index_conversation_db(
     let src = open_source_ro(&file.path)?;
     let tables = load_table_names(&src);
     if !tables.contains("steps") && !tables.contains("gen_metadata") {
-        // 空会话或非轨迹库：只登记文件避免下次重复扫描
+        // 空会话或非轨迹库：只登记文件避免下次重复扫描（不删已有历史行）
         let tx = conn.transaction()?;
-        delete_session_rows(&tx, &file.session_id)?;
         tx.execute(
             "INSERT INTO antigravity_files
              (path,session_id,size,mtime,wal_size,wal_mtime,indexed_at,last_error)
@@ -1640,7 +1813,7 @@ fn index_conversation_db(
         if let Some(tname) = tool_name {
             let start = exec_started_ms.or(created_ms).unwrap_or(file.mtime);
             let status_opt = map_step_status(s.status).or_else(|| {
-                if s.status == STATUS_RUNNING || s.status == STATUS_PENDING {
+                if !file.is_archive && (s.status == STATUS_RUNNING || s.status == STATUS_PENDING) {
                     let has_later_model = raw_steps[i + 1..].iter().any(|ns| {
                         ns.step_type == STEP_PLANNER_RESPONSE || ns.step_type == STEP_CHECKPOINT
                     });
@@ -1829,8 +2002,8 @@ fn index_conversation_db(
             && !is_error_step;
 
         if step_usages.is_empty() {
-            // 正在生成的模型步骤（status=8/2，尚未写入 usage）：仅对会话尾部 10 分钟内的新鲜步骤写 running
-            if is_in_flight_step {
+            // 正在生成的模型步骤（status=8/2，尚未写入 usage）：仅对活跃库中会话尾部 10 分钟内的新鲜步骤写 running
+            if !file.is_archive && is_in_flight_step {
                 let has_later_model_step = raw_steps[i + 1..].iter().any(|ns| {
                     ns.step_type == STEP_PLANNER_RESPONSE || ns.step_type == STEP_CHECKPOINT
                 });
@@ -2077,12 +2250,37 @@ fn index_conversation_db(
     };
 
     let tx = conn.transaction()?;
-    delete_session_rows(&tx, &file.session_id)?;
+    tx.execute(
+        "DELETE FROM antigravity_model_usage WHERE session_id=?1",
+        params![&file.session_id],
+    )?;
+    tx.execute(
+        "DELETE FROM antigravity_tool_usage WHERE session_id=?1",
+        params![&file.session_id],
+    )?;
 
+    // 使用 ON CONFLICT 保留既有非空标题/工作区/父会话元数据，避免归档移出 conversation_summaries.db 后重解析被空值覆盖
     tx.execute(
         "INSERT INTO antigravity_session
          (id,raw_id,parent_id,directory,title,task_type,origin,agent,time_created,time_updated)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+         ON CONFLICT(id) DO UPDATE SET
+           raw_id = COALESCE(excluded.raw_id, antigravity_session.raw_id),
+           parent_id = COALESCE(excluded.parent_id, antigravity_session.parent_id),
+           directory = CASE WHEN excluded.directory <> '' THEN excluded.directory ELSE antigravity_session.directory END,
+           title = COALESCE(excluded.title, antigravity_session.title),
+           task_type = CASE
+             WHEN COALESCE(excluded.parent_id, antigravity_session.parent_id) IS NOT NULL THEN 'subagent_child'
+             ELSE COALESCE(excluded.task_type, antigravity_session.task_type)
+           END,
+           origin = COALESCE(excluded.origin, antigravity_session.origin),
+           agent = COALESCE(excluded.agent, antigravity_session.agent),
+           time_created = CASE
+             WHEN antigravity_session.time_created > 0 AND excluded.time_created > 0
+               THEN MIN(antigravity_session.time_created, excluded.time_created)
+             ELSE MAX(antigravity_session.time_created, excluded.time_created)
+           END,
+           time_updated = MAX(antigravity_session.time_updated, excluded.time_updated)",
         params![
             session.id,
             session.raw_id,
@@ -2155,6 +2353,10 @@ fn index_conversation_db(
         }
     }
 
+    tx.execute(
+        "DELETE FROM antigravity_files WHERE session_id=?1 AND path<>?2",
+        params![&file.session_id, &file.canonical],
+    )?;
     tx.execute(
         "INSERT INTO antigravity_files
          (path,session_id,size,mtime,wal_size,wal_mtime,indexed_at,last_error)
@@ -3917,6 +4119,317 @@ mod tests {
         assert!(snap.active.iter().all(|s| s.session_id != "wait-subs"));
         assert!(snap.active.iter().all(|s| s.session_id != "killed-bg"));
         assert!(snap.active.iter().all(|s| s.session_id != "idle-clean"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn write_minimal_conv_db(path: &Path, step_specs: &[(i64, i64, u64, i64, i64, &str)]) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        let src = Connection::open(path).unwrap();
+        src.execute_batch(
+            "CREATE TABLE IF NOT EXISTS steps (
+                idx INTEGER PRIMARY KEY,
+                step_type INTEGER NOT NULL,
+                status INTEGER NOT NULL,
+                metadata BLOB,
+                error_details BLOB,
+                step_payload BLOB
+             );
+             CREATE TABLE IF NOT EXISTS gen_metadata (
+                idx INTEGER PRIMARY KEY,
+                data BLOB,
+                size INTEGER DEFAULT 0
+             );",
+        )
+        .unwrap();
+        for &(idx, status, ts_sec, inp, out, resp_id) in step_specs {
+            let meta = if inp > 0 || out > 0 {
+                let usage = [
+                    pb_varint(1, 1535),
+                    pb_varint(2, inp as u64),
+                    pb_varint(3, out as u64),
+                    pb_varint(6, 24),
+                    pb_bytes(11, resp_id.as_bytes()),
+                ]
+                .concat();
+                [
+                    pb_bytes(1, &pb_ts(ts_sec, 0)),
+                    pb_bytes(8, &pb_ts(ts_sec + 2, 0)),
+                    pb_bytes(9, &usage),
+                    pb_varint(11, 1535),
+                ]
+                .concat()
+            } else {
+                [pb_bytes(1, &pb_ts(ts_sec, 0)), pb_varint(11, 1535)].concat()
+            };
+            src.execute(
+                "INSERT OR REPLACE INTO steps VALUES(?1, ?2, ?3, ?4, NULL, NULL)",
+                params![idx, STEP_PLANNER_RESPONSE as i64, status, meta],
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn scans_conversations_archive_recursively_and_resolves_duplicate_session_id() {
+        let dir = temp_dir("archive-scan");
+        let root = dir.join("antigravity");
+        let conv_dir = root.join("conversations");
+        let arch_dir = root.join("conversations_archive");
+        let batch_dir = arch_dir.join("batch-2026-12-17");
+        fs::create_dir_all(&batch_dir).unwrap();
+
+        // 仅有 conversations_archive 时 has_any_root 也应为 true
+        let index_path = dir.join("index.sqlite");
+        let indexer_only_arch = AntigravityIndexer::new(vec![root.clone()], index_path.clone());
+        assert!(indexer_only_arch.has_any_root());
+
+        // 1) 批次目录与顶层归档目录均应被递归扫描，且读取 .last-catalog-index.json 兜底标题
+        write_minimal_conv_db(
+            &batch_dir.join("arch-batch.db"),
+            &[(1, STATUS_DONE, 1_700_000_010, 100, 40, "resp-ab")],
+        );
+        write_minimal_conv_db(
+            &arch_dir.join("arch-flat.db"),
+            &[(1, STATUS_DONE, 1_700_000_020, 200, 60, "resp-af")],
+        );
+        // 归档库里残留最近时间戳的 STATUS_GENERATING 步骤不应被标为 running
+        let recent_sec = (now_ms() / 1000).saturating_sub(15) as u64;
+        write_minimal_conv_db(
+            &batch_dir.join("arch-stale-gen.db"),
+            &[(1, STATUS_GENERATING, recent_sec, 0, 0, "")],
+        );
+        fs::write(
+            arch_dir.join(".last-catalog-index.json"),
+            r#"{"schema":1,"entries":{"arch-batch":{"title":"归档批次会话","subagent":true,"parentId":"root-p","lastModifiedMs":1700000010000}}}"#,
+        )
+        .unwrap();
+
+        // 2) 同 session_id 同时存在于 conversations/ 与 conversations_archive/：
+        // 写入相同内容与 mtime 时，活跃库优先
+        fs::create_dir_all(&conv_dir).unwrap();
+        let dup_active = conv_dir.join("dup-sess.db");
+        let dup_arch = batch_dir.join("dup-sess.db");
+        write_minimal_conv_db(
+            &dup_active,
+            &[(1, STATUS_DONE, 1_700_000_030, 300, 90, "resp-dup-active")],
+        );
+        write_minimal_conv_db(
+            &dup_arch,
+            &[(1, STATUS_DONE, 1_700_000_030, 999, 99, "resp-dup-arch")],
+        );
+        // 对齐两文件 mtime 触发平局规则
+        let active_mtime = fs::metadata(&dup_active).unwrap().modified().unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&dup_arch)
+            .unwrap()
+            .set_modified(active_mtime)
+            .unwrap();
+
+        let mut indexer = AntigravityIndexer::new(vec![root.clone()], index_path.clone());
+        indexer.min_interval = Duration::ZERO;
+        let scanned = indexer.scan();
+        let dup_choice = scanned.iter().find(|f| f.session_id == "dup-sess").unwrap();
+        assert!(!dup_choice.is_archive, "mtime 相同时应优先选择活跃 conversations/ 版本");
+
+        // 归档副本明显更新时，应以较新的归档副本为准
+        let newer_time = active_mtime + Duration::from_secs(60);
+        fs::File::options()
+            .write(true)
+            .open(&dup_arch)
+            .unwrap()
+            .set_modified(newer_time)
+            .unwrap();
+        let scanned2 = indexer.scan();
+        let dup_choice2 = scanned2.iter().find(|f| f.session_id == "dup-sess").unwrap();
+        assert!(dup_choice2.is_archive, "mtime 更晚的归档副本应胜出");
+
+        // 切回平局后做全量入库核验
+        fs::File::options()
+            .write(true)
+            .open(&dup_arch)
+            .unwrap()
+            .set_modified(active_mtime)
+            .unwrap();
+        let stats = indexer.ensure_fresh(true).unwrap();
+        assert_eq!(stats.files, 4);
+        assert_eq!(stats.requests, 3, "arch-stale-gen 不应产出 running 行");
+
+        let conn = Connection::open(&index_path).unwrap();
+        let (title, parent): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT title, parent_id FROM antigravity_session WHERE id='arch-batch'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(title.as_deref(), Some("归档批次会话"));
+        assert_eq!(parent.as_deref(), Some("root-p"));
+        let dup_in: i64 = conn
+            .query_row(
+                "SELECT input_tokens FROM antigravity_model_usage WHERE session_id='dup-sess'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(dup_in, 300, "平局时入库应采用活跃库版本");
+
+        drop(conn);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn relocation_updates_path_in_place_and_budget_break_never_deletes_history() {
+        let dir = temp_dir("archive-relocate");
+        let root = dir.join("antigravity");
+        let conv_dir = root.join("conversations");
+        let batch1 = root.join("conversations_archive").join("batch-1");
+        let batch2 = root.join("conversations_archive").join("batch-2");
+        fs::create_dir_all(&conv_dir).unwrap();
+        fs::create_dir_all(&batch1).unwrap();
+        fs::create_dir_all(&batch2).unwrap();
+
+        let sum_path = root.join("conversation_summaries.db");
+        {
+            let sc = Connection::open(&sum_path).unwrap();
+            sc.execute_batch(
+                "CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    title TEXT,
+                    preview TEXT,
+                    workspace_uris TEXT,
+                    project_id TEXT,
+                    agent_name TEXT,
+                    parent_conversation_id TEXT,
+                    nesting_depth INTEGER,
+                    last_modified_time TEXT
+                 );
+                 INSERT INTO conversation_summaries VALUES
+                   ('s-move', '保留归档标题', '', '[\"file:///C:/work/proj\"]', '', '', 'parent-1', 1, '2026-12-18 07:00:00+00:00');",
+            )
+            .unwrap();
+        }
+
+        let move_active = conv_dir.join("s-move.db");
+        let other_active = conv_dir.join("s-other.db");
+        write_minimal_conv_db(
+            &move_active,
+            &[(1, STATUS_DONE, 1_700_000_010, 500, 120, "resp-m1")],
+        );
+        write_minimal_conv_db(
+            &other_active,
+            &[(1, STATUS_DONE, 1_700_000_020, 100, 20, "resp-o1")],
+        );
+
+        let index_path = dir.join("index.sqlite");
+        let mut indexer = AntigravityIndexer::new(vec![root.clone()], index_path.clone());
+        indexer.min_interval = Duration::ZERO;
+        let st0 = indexer.ensure_fresh(true).unwrap();
+        assert_eq!(st0.files, 2);
+        assert_eq!(st0.requests, 2);
+        let ver0 = indexer.data_version();
+
+        // 1) 纯归档搬迁（size/mtime 不变）：应原地更新 antigravity_files.path，0 重解析、不递增 data_version
+        let move_b1 = batch1.join("s-move.db");
+        fs::rename(&move_active, &move_b1).unwrap();
+        let st1 = indexer.ensure_fresh(false).unwrap();
+        assert_eq!(st1.parsed_files, 0, "纯搬迁不应重解析大库");
+        assert_eq!(st1.files, 2);
+        assert_eq!(st1.requests, 2);
+        assert_eq!(indexer.data_version(), ver0);
+
+        // 2) 模拟归档移出 summaries + 文件内容变更（无法走纯搬迁快路径）+ 撞上预算提前 break
+        {
+            let sc = Connection::open(&sum_path).unwrap();
+            sc.execute("DELETE FROM conversation_summaries WHERE conversation_id='s-move'", [])
+                .unwrap();
+        }
+        let move_b2 = batch2.join("s-move.db");
+        fs::rename(&move_b1, &move_b2).unwrap();
+        write_minimal_conv_db(
+            &move_b2,
+            &[
+                (1, STATUS_DONE, 1_700_000_010, 500, 120, "resp-m1"),
+                (2, STATUS_DONE, 1_700_000_050, 700, 180, "resp-m2"),
+            ],
+        );
+        // 让 s-other 也变脏且 mtime 严格更新，排在队列第 1 个，然后把预算设为 0 迫使解析完 s-other 后 break
+        write_minimal_conv_db(
+            &other_active,
+            &[
+                (1, STATUS_DONE, 1_700_000_020, 100, 20, "resp-o1"),
+                (2, STATUS_DONE, 1_700_000_060, 150, 30, "resp-o2"),
+            ],
+        );
+        let b2_mtime = fs::metadata(&move_b2).unwrap().modified().unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&other_active)
+            .unwrap()
+            .set_modified(b2_mtime + Duration::from_secs(30))
+            .unwrap();
+
+        indexer.budget = Duration::ZERO;
+        let st2 = indexer.ensure_fresh(false).unwrap();
+        assert_eq!(st2.parsed_files, 1, "预算截断后本轮只解析排在首位的 s-other");
+        // 关键断言：即便 s-move 旧路径消失且新路径尚未在本轮解析，其历史用量绝不能被删除！
+        let conn = Connection::open(&index_path).unwrap();
+        let move_rows_mid: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM antigravity_model_usage WHERE session_id='s-move'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(move_rows_mid, 1, "预算截断期间不得误删 s-move 历史行");
+
+        // 下一轮继续增量，应补齐 batch-2/s-move.db 的第 2 步，并完整保留先前来自 summaries 的标题/目录/父会话
+        indexer.budget = Duration::from_secs(5);
+        let st3 = indexer.ensure_fresh(false).unwrap();
+        assert_eq!(st3.parsed_files, 1);
+        assert_eq!(st3.requests, 4);
+        let (title, dir_str, parent): (Option<String>, String, Option<String>) = conn
+            .query_row(
+                "SELECT title, directory, parent_id FROM antigravity_session WHERE id='s-move'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(title.as_deref(), Some("保留归档标题"));
+        assert_eq!(dir_str, "C:\\work\\proj");
+        assert_eq!(parent.as_deref(), Some("parent-1"));
+
+        drop(conn);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upstream_deleted_db_retains_historical_usage() {
+        let dir = temp_dir("upstream-delete");
+        let root = dir.join("antigravity");
+        let conv_dir = root.join("conversations");
+        fs::create_dir_all(&conv_dir).unwrap();
+        let db_path = conv_dir.join("s-vanish.db");
+        write_minimal_conv_db(
+            &db_path,
+            &[(1, STATUS_DONE, 1_700_000_010, 888, 222, "resp-v1")],
+        );
+
+        let index_path = dir.join("index.sqlite");
+        let mut indexer = AntigravityIndexer::new(vec![root.clone()], index_path.clone());
+        indexer.min_interval = Duration::ZERO;
+        let st0 = indexer.ensure_fresh(true).unwrap();
+        assert_eq!(st0.files, 1);
+        assert_eq!(st0.requests, 1);
+
+        fs::remove_file(&db_path).unwrap();
+        let st1 = indexer.ensure_fresh(false).unwrap();
+        assert_eq!(st1.files, 0, "已消失路径应从 antigravity_files 清理");
+        assert_eq!(st1.sessions, 1, "历史会话必须保留");
+        assert_eq!(st1.requests, 1, "历史用量必须保留");
 
         let _ = fs::remove_dir_all(&dir);
     }

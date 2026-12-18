@@ -167,7 +167,7 @@ impl MimoIndexer {
             self.init_schema(&mut conn, full)?;
             self.last_run = Some(Instant::now());
             let mut st = self.stats_with(&conn)?;
-            st.available = false;
+            st.available = st.requests > 0;
             self.last_stats = Some(st.clone());
             self.last_stamp = None;
             return Ok(st);
@@ -197,7 +197,7 @@ impl MimoIndexer {
             }
         }
 
-        let (sessions, models, tools) = match read_mimo_source(&self.source_db) {
+        let (sessions, models, tools, imported_sids) = match read_mimo_source(&self.source_db) {
             Ok(data) => data,
             Err(e) => {
                 self.last_error = Some(e.to_string());
@@ -206,11 +206,28 @@ impl MimoIndexer {
         };
 
         let tx = conn.transaction()?;
-        tx.execute_batch(
-            "DELETE FROM mimo_session;
-             DELETE FROM mimo_model_usage;
-             DELETE FROM mimo_tool_usage;",
-        )?;
+        // 非显式 full 重建时仅按源库当前存在的原生 session_id 替换，并剔除外部导入会话，
+        // 避免 mimocode.db 删除旧会话时把历史真实用量从本地总账抹掉。
+        if full {
+            tx.execute_batch(
+                "DELETE FROM mimo_session;
+                 DELETE FROM mimo_model_usage;
+                 DELETE FROM mimo_tool_usage;",
+            )?;
+        } else {
+            let mut del_m = tx.prepare("DELETE FROM mimo_model_usage WHERE session_id = ?1")?;
+            let mut del_t = tx.prepare("DELETE FROM mimo_tool_usage WHERE session_id = ?1")?;
+            let mut del_s = tx.prepare("DELETE FROM mimo_session WHERE id = ?1")?;
+            for sid in &imported_sids {
+                del_m.execute([sid])?;
+                del_t.execute([sid])?;
+                del_s.execute([sid])?;
+            }
+            for s in &sessions {
+                del_m.execute([&s.id])?;
+                del_t.execute([&s.id])?;
+            }
+        }
         {
             let mut stmt = tx.prepare(
                 "INSERT OR REPLACE INTO mimo_session(id, parent_id, directory, title, task_type)
@@ -346,7 +363,7 @@ impl MimoIndexer {
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
         Ok(IndexStats {
-            available: self.source_db.exists() && requests > 0,
+            available: requests > 0,
             sessions,
             requests,
             tools,
@@ -470,7 +487,9 @@ fn has_table(conn: &Connection, name: &str) -> bool {
     .is_some()
 }
 
-fn read_mimo_source(path: &Path) -> Result<(Vec<SessionRow>, Vec<ModelRow>, Vec<ToolRow>), AppError> {
+fn read_mimo_source(
+    path: &Path,
+) -> Result<(Vec<SessionRow>, Vec<ModelRow>, Vec<ToolRow>, Vec<String>), AppError> {
     let conn = open_ro(path)?;
 
     // 1. 收集外部导入会话（claude_import / external_import），防止与 Claude/其他源重复计费
@@ -523,11 +542,14 @@ fn read_mimo_source(path: &Path) -> Result<(Vec<SessionRow>, Vec<ModelRow>, Vec<
     };
 
     let mut native_sids: HashSet<String> = HashSet::new();
+    let mut imported_sids: Vec<String> = Vec::new();
     let mut sessions: Vec<SessionRow> = Vec::new();
     for s in all_sessions {
         if !is_imported(&s.id) {
             native_sids.insert(s.id.clone());
             sessions.push(s);
+        } else {
+            imported_sids.push(s.id);
         }
     }
 
@@ -778,7 +800,7 @@ fn read_mimo_source(path: &Path) -> Result<(Vec<SessionRow>, Vec<ModelRow>, Vec<
         }
     }
 
-    Ok((sessions, models, tools))
+    Ok((sessions, models, tools, imported_sids))
 }
 
 /// 将若干 [start, end] 工具区间裁剪到 [lo, hi] 并合并，返回不重叠的总毫秒数。
@@ -990,6 +1012,64 @@ mod tests {
         assert_eq!(status, "running");
         assert_eq!(dur, None);
         drop(iconn);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retains_purged_native_session_and_excludes_imports_on_incremental_sync() {
+        let dir = temp_dir("retain-purged");
+        let src = dir.join("mimocode.db");
+        let idx = dir.join("index.sqlite");
+        {
+            let conn = Connection::open(&src).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE session(id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT);
+                 CREATE TABLE claude_import(source_uuid TEXT PRIMARY KEY, session_id TEXT NOT NULL);
+                 CREATE TABLE external_import(source TEXT, source_key TEXT, session_id TEXT NOT NULL);
+                 CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
+                 CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, data TEXT);
+                 INSERT INTO session VALUES('s1', NULL, 'C:\\proj', 'old');
+                 INSERT INTO session VALUES('s2', NULL, 'C:\\proj', 'keep');
+                 INSERT INTO message VALUES('m1', 's1', 1700000000000, '{\"role\":\"assistant\",\"modelID\":\"mimo-v2.5-pro\",\"providerID\":\"xiaomi\",\"tokens\":{\"input\":100,\"output\":20},\"time\":{\"created\":1700000000000,\"completed\":1700000002000}}');
+                 INSERT INTO message VALUES('m2', 's2', 1700000010000, '{\"role\":\"assistant\",\"modelID\":\"mimo-v2.5-pro\",\"providerID\":\"xiaomi\",\"tokens\":{\"input\":200,\"output\":40},\"time\":{\"created\":1700000010000,\"completed\":1700000012000}}');",
+            )
+            .unwrap();
+        }
+
+        let mut indexer = MimoIndexer::new(src.clone(), idx.clone());
+        indexer.min_interval = Duration::ZERO;
+        let st0 = indexer.ensure_fresh(true).unwrap();
+        assert_eq!((st0.sessions, st0.requests), (2, 2));
+
+        // 模拟上游删除 s1，同时新增原生 s3 与外部导入会话 s_imp
+        {
+            let conn = Connection::open(&src).unwrap();
+            conn.execute_batch(
+                "DELETE FROM session WHERE id='s1';
+                 DELETE FROM message WHERE session_id='s1';
+                 INSERT INTO session VALUES('s3', NULL, 'C:\\proj', 'new');
+                 INSERT INTO session VALUES('s_imp', NULL, 'C:\\proj', 'imported');
+                 INSERT INTO claude_import VALUES('uuid-imp', 's_imp');
+                 INSERT INTO message VALUES('m3', 's3', 1700000020000, '{\"role\":\"assistant\",\"modelID\":\"mimo-v2.5-pro\",\"providerID\":\"xiaomi\",\"tokens\":{\"input\":300,\"output\":60},\"time\":{\"created\":1700000020000,\"completed\":1700000022000}}');
+                 INSERT INTO message VALUES('m_imp', 's_imp', 1700000030000, '{\"role\":\"assistant\",\"modelID\":\"claude-opus\",\"providerID\":\"anthropic\",\"tokens\":{\"input\":999,\"output\":99},\"time\":{\"created\":1700000030000,\"completed\":1700000032000}}');",
+            )
+            .unwrap();
+        }
+        let t_future = std::time::SystemTime::now() + Duration::from_secs(5);
+        fs::File::options()
+            .write(true)
+            .open(&src)
+            .unwrap()
+            .set_modified(t_future)
+            .unwrap();
+
+        let st1 = indexer.ensure_fresh(false).unwrap();
+        assert_eq!(
+            (st1.sessions, st1.requests),
+            (3, 3),
+            "s1 历史应保留、s3 入库、外部导入 s_imp 必须排除"
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
