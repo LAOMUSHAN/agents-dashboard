@@ -257,11 +257,10 @@ export function TtftPill({
   return (
     <span
       className={cn(
-        "inline-flex items-center gap-1 rounded-full px-1.5 py-px text-[11px] font-medium tabular-nums",
+        "inline-flex items-center rounded-full px-2 py-px text-[11px] font-medium tabular-nums",
         tone,
       )}
     >
-      <span className="size-1 rounded-full bg-current opacity-70" />
       {label ?? fmtSeconds(ms)}
     </span>
   );
