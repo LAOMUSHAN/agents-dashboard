@@ -2656,13 +2656,13 @@ impl AnalyticsEngine {
             }
         }
 
-        // Step C3: ZCode 权威子智能体运行态（workflow 运行节点 + 未完成 assistant 消息在途）
+        // Step C3: ZCode 权威运行态（workflow 运行节点 + 主/子会话未完成 assistant 消息在途）
         if zc_auth_available {
             for s in self
                 .zc_live
                 .workflow_active
                 .iter()
-                .chain(self.zc_live.inflight_subs.iter())
+                .chain(self.zc_live.inflight_threads.iter())
             {
                 if s.session_id.is_empty() || s.root_session_id.is_empty() {
                     continue;
@@ -2673,7 +2673,7 @@ impl AnalyticsEngine {
                     SourceId::Zcode.as_str(),
                     format!("zc:{}", s.root_session_id),
                     format!("zc:{}", s.session_id),
-                    true,
+                    s.is_subagent,
                     s.agent.clone(),
                     ThreadPhase::Thinking,
                     None,
@@ -6462,17 +6462,20 @@ mod tests {
                     session_id: "wf-think".into(),
                     root_session_id: "root-1".into(),
                     agent: Some("拆解员·EP01".into()),
+                    is_subagent: true,
                 },
                 crate::zcode_live::ZcodeLiveThread {
                     session_id: "wf-tool".into(),
                     root_session_id: "root-1".into(),
                     agent: Some("拆解员·EP02".into()),
+                    is_subagent: true,
                 },
             ],
-            inflight_subs: vec![crate::zcode_live::ZcodeLiveThread {
+            inflight_threads: vec![crate::zcode_live::ZcodeLiveThread {
                 session_id: "sub-inflight".into(),
                 root_session_id: "root-1".into(),
                 agent: None,
+                is_subagent: true,
             }],
         });
 
@@ -6504,10 +6507,30 @@ mod tests {
         engine.set_zc_live(crate::zcode_live::ZcodeLiveSnapshot {
             available: true,
             workflow_active: vec![],
-            inflight_subs: vec![],
+            inflight_threads: vec![],
         });
         let live = engine.query_live_sessions(SourceFilter::Zcode, now);
         assert!(live.sessions.is_empty(), "{:?}", live.sessions);
+
+        // 主会话模型生成期（未完成 assistant 消息）：超过 25s 宽限仍由权威快照判运行中
+        engine.set_zc_live(crate::zcode_live::ZcodeLiveSnapshot {
+            available: true,
+            workflow_active: vec![],
+            inflight_threads: vec![crate::zcode_live::ZcodeLiveThread {
+                session_id: "root-1".into(),
+                root_session_id: "root-1".into(),
+                agent: None,
+                is_subagent: false,
+            }],
+        });
+        let live = engine.query_live_sessions(SourceFilter::Zcode, now + 60_000);
+        assert_eq!(live.active_conversations, 1);
+        assert_eq!(live.main_active_count, 1);
+        assert_eq!(live.subagent_active_count, 0);
+        let root = &live.sessions[0];
+        assert!(root.main_running);
+        assert_eq!(root.main_phase, "thinking");
+        assert!(!root.is_grace);
     }
 
     #[test]

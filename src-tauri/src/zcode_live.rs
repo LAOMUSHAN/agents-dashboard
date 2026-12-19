@@ -21,22 +21,23 @@ const TAIL_RECHECK_ROWS: i64 = 32;
 /// 在途消息/子会话的最大回看时长（长模型调用可超过 25s 宽限）
 const LIVE_MAX_AGE_MS: i64 = 10 * 60 * 1000;
 
-/// 单个 ZCode 权威活跃子智能体
+/// 单个 ZCode 权威活跃线程（workflow actor / 模型调用在途的主会话或子智能体）
 #[derive(Clone, Debug, Default)]
 pub struct ZcodeLiveThread {
     pub session_id: String,
     pub root_session_id: String,
     pub agent: Option<String>,
+    pub is_subagent: bool,
 }
 
 /// ZCode 权威运行态快照（纯内存，不落盘）
 /// - `workflow_active`：动态 workflow 运行中且节点仍在 running 的 actor（权威状态）
-/// - `inflight_subs`：普通子智能体最新 assistant 消息尚未完成（模型调用在途）
+/// - `inflight_threads`：最新 assistant 消息尚未完成（模型调用在途）的主会话与子会话
 #[derive(Clone, Debug, Default)]
 pub struct ZcodeLiveSnapshot {
     pub available: bool,
     pub workflow_active: Vec<ZcodeLiveThread>,
-    pub inflight_subs: Vec<ZcodeLiveThread>,
+    pub inflight_threads: Vec<ZcodeLiveThread>,
 }
 
 pub struct ZcodeLiveIndexer {
@@ -828,9 +829,11 @@ fn load_live_snapshot(src: &Connection, now: i64) -> ZcodeLiveSnapshot {
     try_load_live_snapshot(src, now).unwrap_or_default()
 }
 
-/// 读取 ZCode 权威子智能体运行态：
+/// 读取 ZCode 权威运行态：
 /// 1. 动态 workflow：`dwf_run.status='running'` 且 `dwf_node.status='running'` 的 actor；
-/// 2. 普通子智能体：最近活跃子会话中，最新 assistant 消息无 `time.completed`（模型调用在途）。
+/// 2. 主会话与子会话：最近活跃会话中，最新 assistant 消息无 `time.completed`（模型调用在途）。
+///    主会话 root 取自身，子会话 root 取 `parent_id`；ZCode 的 `model_usage` 完成后才落行，
+///    该信号用于覆盖模型生成期（含 >25s 长思考），工具执行期仍由 `active_tools` 覆盖。
 /// 只读小表 + 按 `(session_id, sequence)` 索引点查 message，不扫 `part` 正文。
 fn try_load_live_snapshot(src: &Connection, now: i64) -> Result<ZcodeLiveSnapshot, AppError> {
     let mut snap = ZcodeLiveSnapshot {
@@ -882,6 +885,7 @@ fn try_load_live_snapshot(src: &Connection, now: i64) -> Result<ZcodeLiveSnapsho
                 session_id: sid,
                 root_session_id: root,
                 agent: name.filter(|s| !s.trim().is_empty()),
+                is_subagent: true,
             });
         }
     }
@@ -891,11 +895,11 @@ fn try_load_live_snapshot(src: &Connection, now: i64) -> Result<ZcodeLiveSnapsho
         let cutoff = now.saturating_sub(LIVE_MAX_AGE_MS);
         let sql = if has_task_type {
             "SELECT id, COALESCE(parent_id, '') FROM session
-             WHERE parent_id IS NOT NULL AND time_updated >= ?1
+             WHERE time_updated >= ?1
                AND COALESCE(task_type, '') <> 'workflow_child'"
         } else {
             "SELECT id, COALESCE(parent_id, '') FROM session
-             WHERE parent_id IS NOT NULL AND time_updated >= ?1"
+             WHERE time_updated >= ?1"
         };
         let mut st = src.prepare(sql)?;
         let candidates: Vec<(String, String)> = st
@@ -916,10 +920,16 @@ fn try_load_live_snapshot(src: &Connection, now: i64) -> Result<ZcodeLiveSnapsho
              ORDER BY sequence DESC
              LIMIT 1",
         )?;
-        for (sid, root) in candidates {
-            if root.is_empty() || wf_ids.contains(&sid) {
+        for (sid, parent) in candidates {
+            if wf_ids.contains(&sid) {
                 continue;
             }
+            let is_subagent = !parent.is_empty();
+            let root_sid = if is_subagent {
+                parent
+            } else {
+                sid.clone()
+            };
             let row = msg_st
                 .query_row([&sid], |r| {
                     Ok((
@@ -935,10 +945,11 @@ fn try_load_live_snapshot(src: &Connection, now: i64) -> Result<ZcodeLiveSnapsho
                     && created <= now
                     && now.saturating_sub(created) <= LIVE_MAX_AGE_MS
                 {
-                    snap.inflight_subs.push(ZcodeLiveThread {
+                    snap.inflight_threads.push(ZcodeLiveThread {
                         session_id: sid,
-                        root_session_id: root,
+                        root_session_id: root_sid,
                         agent: None,
+                        is_subagent,
                     });
                 }
             }
@@ -1070,6 +1081,15 @@ mod tests {
         conn.execute(
             "INSERT INTO message VALUES(?1, 1, ?2, ?3)",
             params![
+                "root-1",
+                format!("{{\"role\":\"assistant\",\"time\":{{\"created\":{}}}}}", now - 4_000),
+                now - 4_000
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message VALUES(?1, 1, ?2, ?3)",
+            params![
                 "sub-done-1",
                 format!(
                     "{{\"role\":\"assistant\",\"time\":{{\"created\":{},\"completed\":{}}}}}",
@@ -1090,9 +1110,23 @@ mod tests {
             snap.workflow_active[0].agent.as_deref(),
             Some("拆解员·EP01")
         );
-        assert_eq!(snap.inflight_subs.len(), 1);
-        assert_eq!(snap.inflight_subs[0].session_id, "sub-run-1");
-        assert_eq!(snap.inflight_subs[0].root_session_id, "root-1");
+        assert!(snap.workflow_active[0].is_subagent);
+        // 主会话与普通子智能体各一条：主会话 root 取自身，子会话 root 取 parent_id
+        assert_eq!(snap.inflight_threads.len(), 2);
+        let main = snap
+            .inflight_threads
+            .iter()
+            .find(|t| t.session_id == "root-1")
+            .unwrap();
+        assert_eq!(main.root_session_id, "root-1");
+        assert!(!main.is_subagent);
+        let sub = snap
+            .inflight_threads
+            .iter()
+            .find(|t| t.session_id == "sub-run-1")
+            .unwrap();
+        assert_eq!(sub.root_session_id, "root-1");
+        assert!(sub.is_subagent);
     }
 
     #[test]
@@ -1116,7 +1150,7 @@ mod tests {
         let snap = try_load_live_snapshot(&conn, 200).unwrap();
         assert!(snap.available);
         assert!(snap.workflow_active.is_empty());
-        assert!(snap.inflight_subs.is_empty());
+        assert!(snap.inflight_threads.is_empty());
     }
 
     #[test]
