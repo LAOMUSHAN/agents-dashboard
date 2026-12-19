@@ -337,7 +337,7 @@ function Matrix({
     }
     if (key === "ttft") return `${fmtNumber(s.ttftCount)} 次`;
     if (key === "hit") return fmtTokens(s.cacheRead);
-    if (key === "flow") return hasConcurrency(s.concurrency) ? `并发 ${fmtConcurrency(s.concurrency)}` : null;
+    if (key === "flow") return hasConcurrency(s.concurrency) ? fmtConcurrency(s.concurrency) : null;
     return `解 ${fmtSpeed(s.decode)}`;
   };
 
@@ -674,7 +674,7 @@ export function BreakdownCard({
     case "flow": {
       hero = fmtSpeed(total.flow);
       heroUnit = "tok/s 流速";
-      const conc = hasConcurrency(total.concurrency) ? ` · 并发 ${fmtConcurrency(total.concurrency)}` : "";
+      const conc = hasConcurrency(total.concurrency) ? ` · ${fmtConcurrency(total.concurrency)}` : "";
       heroAux = `总速 ${fmtSpeed(total.speed)}${conc}`;
       break;
     }
@@ -951,7 +951,7 @@ export function BreakdownCard({
           : "尚无已落库耗时数据";
       } else {
         footer = hasConcurrency(total.concurrency)
-          ? "流速 = 输出 ÷ 活跃墙钟并集 · 并发 = 总耗时 ÷ 活跃墙钟"
+          ? "流速 = 输出 ÷ 活跃墙钟并集 · 倍数 = 总耗时 ÷ 活跃墙钟"
           : "流速 = 输出 ÷ 活跃墙钟并集";
       }
       break;

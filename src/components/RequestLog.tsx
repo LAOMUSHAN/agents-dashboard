@@ -2456,7 +2456,7 @@ export function RequestLog({
                             <span>{fmtSpeed(s.flow)}</span>
                             {hasConcurrency(s.concurrency) && (
                               <span className="text-[10px] text-muted-foreground">
-                                并发 {fmtConcurrency(s.concurrency)}
+                                {fmtConcurrency(s.concurrency)}
                               </span>
                             )}
                           </div>

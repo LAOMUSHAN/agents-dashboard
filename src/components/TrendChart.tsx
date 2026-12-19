@@ -50,8 +50,8 @@ const SEG = [
   { value: "tokens", label: "Token" },
   { value: "cost", label: "费用" },
   { value: "speed", label: "总速度" },
-  { value: "flow", label: "流速" },
   { value: "decodeSpeed", label: "解码速度" },
+  { value: "flow", label: "流速" },
   { value: "ttft", label: "首字" },
   { value: "hitRate", label: "命中率" },
 ] as const;

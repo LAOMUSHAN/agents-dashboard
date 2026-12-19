@@ -59,8 +59,8 @@ const BASE_METRICS: { value: Metric; label: string }[] = [
   { value: "tokens", label: "Token" },
   { value: "cost", label: "费用" },
   { value: "speed", label: "总速度" },
-  { value: "flow", label: "流速" },
   { value: "decodeSpeed", label: "解码速度" },
+  { value: "flow", label: "流速" },
 ];
 
 function fmtTinyShare(part: number, total: number): string {
