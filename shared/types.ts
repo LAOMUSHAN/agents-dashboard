@@ -100,6 +100,8 @@ export interface TrendSeriesValue {
   cost: number;
   tokensPerSec: number | null;
   decodeTokensPerSec: number | null;
+  /** 流速(tok/s)= 输出 tokens ÷ 请求活跃墙钟并集（含并发叠加）；无耗时数据时为 null */
+  flowTokensPerSec?: number | null;
   /** 该桶内平均首字延迟(ms)；无 TTFT 数据时为 null */
   avgTtftMs: number | null;
   /** 该桶内缓存命中率(0–100 百分比)；总 prompt 为 0 时为 null */
@@ -109,6 +111,9 @@ export interface TrendSeriesValue {
   speedDurationMs?: number;
   decodeOutputTokens?: number;
   decodeDurationMs?: number;
+  /** 原始流速累计量，供前端日→周/月即时归并与模型同名聚合后重新加权 */
+  flowOutputTokens?: number;
+  flowActiveMs?: number;
   /** 原始首字累计量，供前端日→周/月即时归并后重新加权平均 */
   ttftSumMs?: number;
   ttftCount?: number;

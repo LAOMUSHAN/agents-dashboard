@@ -40,7 +40,7 @@ import { Panel } from "./ui/panel";
 import { Segmented } from "./ui/segmented";
 import { cn } from "@/lib/utils";
 
-type Metric = "tokens" | "cost" | "speed" | "decodeSpeed" | "ttft" | "hitRate";
+type Metric = "tokens" | "cost" | "speed" | "flow" | "decodeSpeed" | "ttft" | "hitRate";
 export type TrendValue = TrendSeriesValue;
 export type TrendDatum = { bucket: string; values: Record<string, TrendValue> };
 
@@ -59,6 +59,7 @@ const BASE_METRICS: { value: Metric; label: string }[] = [
   { value: "tokens", label: "Token" },
   { value: "cost", label: "费用" },
   { value: "speed", label: "总速度" },
+  { value: "flow", label: "流速" },
   { value: "decodeSpeed", label: "解码速度" },
 ];
 
@@ -505,7 +506,12 @@ export function TrendBarChart({
           const hv = v.cacheHitRate;
           row[key] = hv != null && Number.isFinite(hv) && hv >= 0 ? hv : null;
         } else {
-          row[key] = metric === "speed" ? v.tokensPerSec : v.decodeTokensPerSec;
+          row[key] =
+            metric === "speed"
+              ? v.tokensPerSec
+              : metric === "flow"
+                ? v.flowTokensPerSec ?? null
+                : v.decodeTokensPerSec;
         }
       }
       return row;
@@ -705,13 +711,15 @@ export function TrendBarChart({
         <div className="px-2 py-12 text-center text-[13px] text-muted-foreground">暂无数据</div>
       ) : !isBar && !hasLinePoints ? (
         <div className="px-2 py-12 text-center text-[13px] text-muted-foreground">
-          {metric === "decodeSpeed"
-            ? "该时间范围内暂无解码速度数据"
-            : metric === "ttft"
-              ? "该时间范围内暂无首字数据"
-              : metric === "hitRate"
-                ? "该时间范围内暂无命中率数据"
-                : "该时间范围内暂无速度数据"}
+          {metric === "flow"
+            ? "该时间范围内暂无流速数据"
+            : metric === "decodeSpeed"
+              ? "该时间范围内暂无解码速度数据"
+              : metric === "ttft"
+                ? "该时间范围内暂无首字数据"
+                : metric === "hitRate"
+                  ? "该时间范围内暂无命中率数据"
+                  : "该时间范围内暂无速度数据"}
         </div>
       ) : (
         <>
@@ -1076,13 +1084,15 @@ export function TrendBarChart({
                 const top = Math.max(8, Math.min(110, pinnedLine.y - 12));
                 const canDrill = Boolean(onDrillToLog && pinnedLine.entries.length > 0);
                 const speedTitle =
-                  metric === "decodeSpeed"
-                    ? "解码速度"
-                    : metric === "ttft"
-                      ? "首字"
-                      : metric === "hitRate"
-                        ? "命中率"
-                        : "总速度";
+                  metric === "flow"
+                    ? "流速"
+                    : metric === "decodeSpeed"
+                      ? "解码速度"
+                      : metric === "ttft"
+                        ? "首字"
+                        : metric === "hitRate"
+                          ? "命中率"
+                          : "总速度";
                 return (
                   <>
                     <div
@@ -1146,7 +1156,7 @@ export function TrendBarChart({
                             </div>
                           ) : (
                             <div className="mt-2 border-t border-border/50 pt-2 text-[11px] text-muted-foreground">
-                              该时段无{metric === "hitRate" ? "命中率" : metric === "ttft" ? "首字" : "速度"}数据
+                              该时段无{metric === "hitRate" ? "命中率" : metric === "ttft" ? "首字" : metric === "flow" ? "流速" : "速度"}数据
                             </div>
                           )}
                           {canDrill && (

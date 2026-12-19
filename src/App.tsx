@@ -22,6 +22,7 @@ import {
 } from "./components/ProviderTable";
 import { ProviderTrendChart } from "./components/ProviderTrendChart";
 import { RequestLog, type RequestLogDrillFilter } from "./components/RequestLog";
+import { RequestLogSettingsPanel } from "./components/RequestLogSettingsPanel";
 import { CommandPalette } from "./components/CommandPalette";
 import { Sidebar, type SidebarGroup } from "./components/Sidebar";
 import { SummaryCards } from "./components/SummaryCards";
@@ -71,6 +72,11 @@ const REFRESH_DROPDOWN_OPTIONS: DropdownOption<number>[] = REFRESH_OPTIONS.map((
 
 const RATE_WINDOW_KEY = "rateWindowMode";
 const INFLIGHT_EST_KEY = "includeInFlightEst";
+const SHOW_LOG_TIME_KEY = "showRequestLogTime";
+
+function getInitialShowRequestLogTime(): boolean {
+  return localStorage.getItem(SHOW_LOG_TIME_KEY) === "1";
+}
 
 function parseRateWindowMode(v: unknown): RateWindowMode | null {
   if (v === "auto") return "auto";
@@ -153,6 +159,9 @@ export default function App() {
   const [rateWindowMode, setRateWindowModeState] = useState<RateWindowMode>(getInitialRateWindowMode);
   const [includeInFlightEst, setIncludeInFlightEstState] = useState<boolean>(
     getInitialIncludeInFlightEst,
+  );
+  const [showRequestLogTime, setShowRequestLogTimeState] = useState<boolean>(
+    getInitialShowRequestLogTime,
   );
   const [source, setSource] = useState<SourceFilter>(getInitialSource);
   // 隐藏到托盘时暂停刷新与索引；唤回时补一次
@@ -331,6 +340,12 @@ export default function App() {
     savePrefs({ includeInFlightEst: next });
   };
 
+  const setShowRequestLogTime = (next: boolean) => {
+    localStorage.setItem(SHOW_LOG_TIME_KEY, next ? "1" : "0");
+    setShowRequestLogTimeState(next);
+    savePrefs({ showRequestLogTime: next });
+  };
+
   const setSourceScope = (v: SourceFilter) => {
     setSource(v);
     localStorage.setItem(SOURCE_KEY, v);
@@ -380,6 +395,10 @@ export default function App() {
         if (typeof prefs.includeInFlightEst === "boolean") {
           localStorage.setItem(INFLIGHT_EST_KEY, prefs.includeInFlightEst ? "1" : "0");
           setIncludeInFlightEstState(prefs.includeInFlightEst);
+        }
+        if (typeof prefs.showRequestLogTime === "boolean") {
+          localStorage.setItem(SHOW_LOG_TIME_KEY, prefs.showRequestLogTime ? "1" : "0");
+          setShowRequestLogTimeState(prefs.showRequestLogTime);
         }
         const s = prefs.sourceScope;
         if (isSourceFilter(s)) {
@@ -817,6 +836,7 @@ export default function App() {
                   refreshSec={refreshSec}
                   visible={visible}
                   prefsReady={prefsReady}
+                  showTime={showRequestLogTime}
                   dashboardLiveSummary={liveSummary}
                   drillFilter={logDrillFilter}
                   onUpdateDrillFilter={setLogDrillFilter}
@@ -830,6 +850,10 @@ export default function App() {
 
               {tab === "settings" && (
                 <>
+                  <RequestLogSettingsPanel
+                    showTime={showRequestLogTime}
+                    onChange={setShowRequestLogTime}
+                  />
                   <OverviewModulesPanel layout={overviewLayout} onChange={updateOverviewLayout} />
                   <PricingPanel
                     range={committedRange}

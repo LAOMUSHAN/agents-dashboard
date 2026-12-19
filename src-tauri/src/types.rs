@@ -127,6 +127,16 @@ pub fn weighted_tokens_per_sec(output_tokens: i64, duration_ms: Option<i64>) -> 
     }
 }
 
+/// 流速(tok/s)= Σ输出tokens ÷ 请求活跃墙钟并集(毫秒);活跃并集 ≤0 时为 None。
+/// 与总速度同口径（含首字等待），区别只在分母：并行请求重叠的墙钟只算一次，因此并发会叠加。
+pub fn weighted_flow_tokens_per_sec(output_tokens: i64, active_ms: i64) -> Option<f64> {
+    if active_ms > 0 {
+        Some(output_tokens as f64 / (active_ms as f64 / 1000.0))
+    } else {
+        None
+    }
+}
+
 /// 单请求解码时长(deepseek harness 口径)= 总耗时 − TTFT;任一缺失或差值 ≤0 时为 None。
 /// 另设流式门禁:解码时长 < 输出tokens(ms) 等价于隐含速度 > 1000 tok/s,判定为整包缓冲的
 /// 非流式响应(整段输出随首 chunk 一次到达,decode 段只剩网络传输),同样返回 None
@@ -236,6 +246,9 @@ pub struct TokenCost {
     pub tokens_per_sec: Option<f64>,
     /// 该模型/供应商解码速度(tok/s),口径同上;无配对数据时为 None
     pub decode_tokens_per_sec: Option<f64>,
+    /// 流速(tok/s)= 输出 tokens ÷ 请求活跃墙钟并集（含主/子智能体并发叠加）；无有效耗时数据时为 None
+    #[serde(default)]
+    pub flow_tokens_per_sec: Option<f64>,
     /// 该桶内平均首字延迟(ms);无 TTFT 数据时为 None
     pub avg_ttft_ms: Option<i64>,
     /// 该桶内缓存命中率(0–100 百分比),口径 = cache_read / (input + max(cache_create, 0)) * 100;总 prompt 为 0 时为 None
@@ -249,6 +262,11 @@ pub struct TokenCost {
     pub decode_output_tokens: i64,
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub decode_duration_ms: i64,
+    /// 原始流速累计量，供前端日→周/月即时归并：输出 tokens 与活跃墙钟并集(ms)
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub flow_output_tokens: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub flow_active_ms: i64,
     /// 原始首字累计量，供前端日→周/月即时归并后重新加权平均
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub ttft_sum_ms: i64,

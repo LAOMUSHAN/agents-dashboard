@@ -197,6 +197,19 @@ export function fmtSpeed(n: number | null | undefined): string {
   return n.toFixed(1);
 }
 
+/** 平均并发倍数展示：接近整数省略小数，10 倍以上取整；无数据时显示 "-" */
+export function fmtConcurrency(n: number | null | undefined): string {
+  if (n == null || !isFinite(n)) return "-";
+  const rounded = Math.round(n);
+  if (Math.abs(n - rounded) < 0.05) return `${rounded}×`;
+  return n >= 10 ? `${Math.round(n)}×` : `${n.toFixed(1)}×`;
+}
+
+/** 是否值得展示并发：≥1.05× 才显示，避免「并发 1×」噪音 */
+export function hasConcurrency(n: number | null | undefined): n is number {
+  return n != null && isFinite(n) && n >= 1.05;
+}
+
 /**
  * 速率的顶栏展示：≥1000 用 k/M 缩写，<1000 走 fmtSpeed 的小数位规则。
  * 不能直接用 fmtTokens——它对 <1000 的值是 String(v)，会把 50.47336942755826 原样吐出来。

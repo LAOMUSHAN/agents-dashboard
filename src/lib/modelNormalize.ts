@@ -224,6 +224,8 @@ export function mergeTrendSeriesValue(target: TrendSeriesValue, add: TrendSeries
   const spDur = (target.speedDurationMs ?? 0) + (add.speedDurationMs ?? 0);
   const decOut = (target.decodeOutputTokens ?? 0) + (add.decodeOutputTokens ?? 0);
   const decDur = (target.decodeDurationMs ?? 0) + (add.decodeDurationMs ?? 0);
+  const flowOut = (target.flowOutputTokens ?? 0) + (add.flowOutputTokens ?? 0);
+  const flowActive = (target.flowActiveMs ?? 0) + (add.flowActiveMs ?? 0);
   const ttftSum = (target.ttftSumMs ?? 0) + (add.ttftSumMs ?? 0);
   const ttftCnt = (target.ttftCount ?? 0) + (add.ttftCount ?? 0);
   const cacheRead = (target.cacheReadTokens ?? 0) + (add.cacheReadTokens ?? 0);
@@ -232,12 +234,15 @@ export function mergeTrendSeriesValue(target: TrendSeriesValue, add: TrendSeries
   target.speedDurationMs = spDur;
   target.decodeOutputTokens = decOut;
   target.decodeDurationMs = decDur;
+  target.flowOutputTokens = flowOut;
+  target.flowActiveMs = flowActive;
   target.ttftSumMs = ttftSum;
   target.ttftCount = ttftCnt;
   target.cacheReadTokens = cacheRead;
   target.promptTokens = promptTok;
   target.tokensPerSec = weightedSpeedFromSums(spOut, spDur);
   target.decodeTokensPerSec = weightedSpeedFromSums(decOut, decDur);
+  target.flowTokensPerSec = weightedSpeedFromSums(flowOut, flowActive);
   target.avgTtftMs = avgTtftFromSums(ttftSum, ttftCnt);
   target.cacheHitRate = hitRateFromSums(cacheRead, promptTok);
 }
@@ -308,6 +313,8 @@ export function aggregateModelTrendPoints(
           speedDurationMs: 0,
           decodeOutputTokens: 0,
           decodeDurationMs: 0,
+          flowOutputTokens: 0,
+          flowActiveMs: 0,
           ttftSumMs: 0,
           ttftCount: 0,
           cacheReadTokens: 0,

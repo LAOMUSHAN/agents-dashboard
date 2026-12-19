@@ -895,6 +895,9 @@ impl AnalyticsEngine {
         let mut model_trend_map: HashMap<u32, HashMap<String, SeriesAcc>> = HashMap::new();
         // provider_trend: (bucket_idx, provider_id) -> SeriesAcc
         let mut provider_trend_map: HashMap<u32, HashMap<String, SeriesAcc>> = HashMap::new();
+        // 流速分母：按「桶 × 来源」汇总活跃墙钟并集段（跨分区 ZcodeLive/ZcodeHistory 在收尾时合并）
+        let mut trend_source_flow: HashMap<(u32, usize), Vec<(i64, i64)>> = HashMap::new();
+        let mut month_source_flow: HashMap<(u16, usize), Vec<(i64, i64)>> = HashMap::new();
 
         // models: (src_idx, model_id) -> ModelAcc
         let mut model_map: HashMap<(usize, String), ModelAcc> = HashMap::new();
@@ -1028,6 +1031,8 @@ impl AnalyticsEngine {
             let mut local_lat: Vec<LatAcc> = vec![LatAcc::default(); n_models];
             let mut local_model_trend: HashMap<(u32, u16), SeriesAcc> = HashMap::new();
             let mut local_prov_trend: HashMap<(u32, u16), SeriesAcc> = HashMap::new();
+            let mut local_source_flow: HashMap<u32, Vec<(i64, i64)>> = HashMap::new();
+            let mut local_month_flow: HashMap<u16, Vec<(i64, i64)>> = HashMap::new();
 
             let src_key_hi = (src_idx as u64) << 32;
             // 仅「全部」视图且存在跨源关联时，为当前分区预计算 root_session_idx -> 父会话 u64 键（热循环 O(1) 零分配）
@@ -1209,6 +1214,19 @@ impl AnalyticsEngine {
                     Some(d) if d > 0 => (d, r.output_tokens),
                     _ => (0, 0),
                 };
+                if sp_dur > 0 {
+                    let end = r.started_at.saturating_add(sp_dur);
+                    push_flow_interval(
+                        local_source_flow.entry(bucket_idx).or_default(),
+                        r.started_at,
+                        end,
+                    );
+                    push_flow_interval(
+                        local_month_flow.entry(rt.month_idx).or_default(),
+                        r.started_at,
+                        end,
+                    );
+                }
                 // 严格对齐 SQL DECODE_SUMS 门禁
                 let (dec_dur, dec_out) = match (r.duration(), r.ttft()) {
                     (Some(d), Some(t)) if d > t && d - t >= r.output_tokens => {
@@ -1289,6 +1307,13 @@ impl AnalyticsEngine {
                 mt.tokens += row_total_tokens;
                 mt.speed_out += sp_out;
                 mt.speed_dur += sp_dur;
+                if sp_dur > 0 {
+                    push_flow_interval(
+                        &mut mt.flow_segs,
+                        r.started_at,
+                        r.started_at.saturating_add(sp_dur),
+                    );
+                }
                 mt.decode_out += dec_out;
                 mt.decode_dur += dec_dur;
                 if let Some(t) = ttft_opt {
@@ -1306,6 +1331,13 @@ impl AnalyticsEngine {
                 pt.tokens += row_total_tokens;
                 pt.speed_out += sp_out;
                 pt.speed_dur += sp_dur;
+                if sp_dur > 0 {
+                    push_flow_interval(
+                        &mut pt.flow_segs,
+                        r.started_at,
+                        r.started_at.saturating_add(sp_dur),
+                    );
+                }
                 pt.decode_out += dec_out;
                 pt.decode_dur += dec_dur;
                 if let Some(t) = ttft_opt {
@@ -1409,6 +1441,19 @@ impl AnalyticsEngine {
                     pma.ttft_sum += t;
                     pma.ttft_cnt += 1;
                 }
+            }
+
+            for (bidx, segs) in local_source_flow {
+                trend_source_flow
+                    .entry((bidx, src_idx))
+                    .or_default()
+                    .extend(segs);
+            }
+            for (midx, segs) in local_month_flow {
+                month_source_flow
+                    .entry((midx, src_idx))
+                    .or_default()
+                    .extend(segs);
             }
 
             // 3. 把本分区的稠密累加器归并进全局 Map（每分区仅几十到几百项，耗时 < 0.2ms）
@@ -1580,6 +1625,9 @@ impl AnalyticsEngine {
                 if tok > 0 {
                     by_source.insert(sname.clone(), tok);
                 }
+                let flow_active_ms = flow_segments_total_ms(
+                    trend_source_flow.remove(&(bidx, s)).unwrap_or_default(),
+                );
                 sources_map.insert(
                     sname,
                     TokenCost {
@@ -1593,6 +1641,10 @@ impl AnalyticsEngine {
                             acc.source_decode_out[s],
                             Some(acc.source_decode_dur[s]),
                         ),
+                        flow_tokens_per_sec: weighted_flow_tokens_per_sec(
+                            acc.source_speed_out[s],
+                            flow_active_ms,
+                        ),
                         avg_ttft_ms: avg_round(acc.source_ttft_sum[s], acc.source_ttft_cnt[s]),
                         cache_hit_rate: calc_hit_rate(
                             acc.source_cache_read[s],
@@ -1602,6 +1654,8 @@ impl AnalyticsEngine {
                         speed_duration_ms: acc.source_speed_dur[s],
                         decode_output_tokens: acc.source_decode_out[s],
                         decode_duration_ms: acc.source_decode_dur[s],
+                        flow_output_tokens: acc.source_speed_out[s],
+                        flow_active_ms,
                         ttft_sum_ms: acc.source_ttft_sum[s],
                         ttft_count: acc.source_ttft_cnt[s],
                         cache_read_tokens: acc.source_cache_read[s],
@@ -1719,6 +1773,9 @@ impl AnalyticsEngine {
                 if tok > 0 {
                     by_source.insert(sname.clone(), tok);
                 }
+                let flow_active_ms = flow_segments_total_ms(
+                    month_source_flow.remove(&(midx, s)).unwrap_or_default(),
+                );
                 sources_map.insert(
                     sname,
                     TokenCost {
@@ -1732,6 +1789,10 @@ impl AnalyticsEngine {
                             acc.source_decode_out[s],
                             Some(acc.source_decode_dur[s]),
                         ),
+                        flow_tokens_per_sec: weighted_flow_tokens_per_sec(
+                            acc.source_speed_out[s],
+                            flow_active_ms,
+                        ),
                         avg_ttft_ms: avg_round(acc.source_ttft_sum[s], acc.source_ttft_cnt[s]),
                         cache_hit_rate: calc_hit_rate(
                             acc.source_cache_read[s],
@@ -1741,6 +1802,8 @@ impl AnalyticsEngine {
                         speed_duration_ms: acc.source_speed_dur[s],
                         decode_output_tokens: acc.source_decode_out[s],
                         decode_duration_ms: acc.source_decode_dur[s],
+                        flow_output_tokens: acc.source_speed_out[s],
+                        flow_active_ms,
                         ttft_sum_ms: acc.source_ttft_sum[s],
                         ttft_count: acc.source_ttft_cnt[s],
                         cache_read_tokens: acc.source_cache_read[s],
@@ -3668,6 +3731,7 @@ impl AnalyticsEngine {
         let buckets = resolve_buckets(range, earliest, granularity);
         let cfg = pricing::load(pricing_path);
         let mut by_idx: HashMap<u32, TrendBucketAcc> = HashMap::new();
+        let mut source_flow: HashMap<(u32, usize), Vec<(i64, i64)>> = HashMap::new();
 
         for part_idx in 0..PART_COUNT {
             let part = &self.partitions[part_idx];
@@ -3684,6 +3748,7 @@ impl AnalyticsEngine {
                 .iter()
                 .map(|m| CompiledPrice::compile(&cfg, m))
                 .collect();
+            let mut local_flow: HashMap<u32, Vec<(i64, i64)>> = HashMap::new();
             for r in rows {
                 if r.status != STATUS_COMPLETED {
                     continue;
@@ -3709,6 +3774,13 @@ impl AnalyticsEngine {
                     Some(d) if d > 0 => (d, r.output_tokens),
                     _ => (0, 0),
                 };
+                if sp_dur > 0 {
+                    push_flow_interval(
+                        local_flow.entry(bidx).or_default(),
+                        r.started_at,
+                        r.started_at.saturating_add(sp_dur),
+                    );
+                }
                 let (dec_dur, dec_out) = match (r.duration(), r.ttft()) {
                     (Some(d), Some(t)) if d > t && d - t >= r.output_tokens => {
                         (d - t, r.output_tokens)
@@ -3737,6 +3809,12 @@ impl AnalyticsEngine {
                 tb.source_cache_read[src_idx] += r.cache_read;
                 tb.source_prompt_tokens[src_idx] += r.input_tokens + r.cache_write.max(0);
             }
+            for (bidx, segs) in local_flow {
+                source_flow
+                    .entry((bidx, src_idx))
+                    .or_default()
+                    .extend(segs);
+            }
         }
 
         let mut by_key: BTreeMap<String, TrendPoint> = BTreeMap::new();
@@ -3756,6 +3834,9 @@ impl AnalyticsEngine {
                 if tok > 0 {
                     by_source.insert(sname.clone(), tok);
                 }
+                let flow_active_ms = flow_segments_total_ms(
+                    source_flow.remove(&(bidx, s)).unwrap_or_default(),
+                );
                 sources_map.insert(
                     sname,
                     TokenCost {
@@ -3769,6 +3850,10 @@ impl AnalyticsEngine {
                             acc.source_decode_out[s],
                             Some(acc.source_decode_dur[s]),
                         ),
+                        flow_tokens_per_sec: weighted_flow_tokens_per_sec(
+                            acc.source_speed_out[s],
+                            flow_active_ms,
+                        ),
                         avg_ttft_ms: avg_round(acc.source_ttft_sum[s], acc.source_ttft_cnt[s]),
                         cache_hit_rate: calc_hit_rate(
                             acc.source_cache_read[s],
@@ -3778,6 +3863,8 @@ impl AnalyticsEngine {
                         speed_duration_ms: acc.source_speed_dur[s],
                         decode_output_tokens: acc.source_decode_out[s],
                         decode_duration_ms: acc.source_decode_dur[s],
+                        flow_output_tokens: acc.source_speed_out[s],
+                        flow_active_ms,
                         ttft_sum_ms: acc.source_ttft_sum[s],
                         ttft_count: acc.source_ttft_cnt[s],
                         cache_read_tokens: acc.source_cache_read[s],
@@ -3876,6 +3963,11 @@ impl AnalyticsEngine {
                     if d > 0 {
                         acc.speed_dur += d;
                         acc.speed_out += r.output_tokens;
+                        push_flow_interval(
+                            &mut acc.flow_segs,
+                            r.started_at,
+                            r.started_at.saturating_add(d),
+                        );
                     }
                     if let Some(t) = r.ttft() {
                         if d > t && d - t >= r.output_tokens {
@@ -3985,6 +4077,11 @@ impl AnalyticsEngine {
                     if d > 0 {
                         acc.speed_dur += d;
                         acc.speed_out += r.output_tokens;
+                        push_flow_interval(
+                            &mut acc.flow_segs,
+                            r.started_at,
+                            r.started_at.saturating_add(d),
+                        );
                     }
                     if let Some(t) = r.ttft() {
                         if d > t && d - t >= r.output_tokens {
@@ -4399,6 +4496,79 @@ fn calc_hit_rate(cache_read: i64, prompt_tokens: i64) -> Option<f64> {
     }
 }
 
+/// 追加一个区间到「按 start 升序且互不重叠」的合并段列表；输入行在单次分区扫描中按
+/// started_at 升序到达，因此 O(1) 均摊即可维护并集段，避免为每个请求长期保存原始区间。
+fn push_flow_interval(segs: &mut Vec<(i64, i64)>, start: i64, end: i64) {
+    if end <= start {
+        return;
+    }
+    if let Some(last) = segs.last_mut() {
+        if start <= last.1 {
+            if end > last.1 {
+                last.1 = end;
+            }
+            return;
+        }
+    }
+    segs.push((start, end));
+}
+
+/// 合并两组已排序且互不重叠的区间段。
+fn merge_flow_segments(a: &[(i64, i64)], b: &[(i64, i64)]) -> Vec<(i64, i64)> {
+    if a.is_empty() {
+        return b.to_vec();
+    }
+    if b.is_empty() {
+        return a.to_vec();
+    }
+    let mut out: Vec<(i64, i64)> = Vec::with_capacity(a.len() + b.len());
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.len() || j < b.len() {
+        let seg = if j >= b.len() || (i < a.len() && a[i].0 <= b[j].0) {
+            let s = a[i];
+            i += 1;
+            s
+        } else {
+            let s = b[j];
+            j += 1;
+            s
+        };
+        if let Some(last) = out.last_mut() {
+            if seg.0 <= last.1 {
+                if seg.1 > last.1 {
+                    last.1 = seg.1;
+                }
+                continue;
+            }
+        }
+        out.push(seg);
+    }
+    out
+}
+
+/// 计算区间段并集总时长（毫秒）；入参可能由多个分区拼接，先按 start 排序再合并。
+fn flow_segments_total_ms(mut segs: Vec<(i64, i64)>) -> i64 {
+    if segs.is_empty() {
+        return 0;
+    }
+    segs.sort_unstable_by_key(|&(s, _)| s);
+    let mut total = 0i64;
+    let (mut cur_s, mut cur_e) = segs[0];
+    for &(s, e) in &segs[1..] {
+        if s <= cur_e {
+            if e > cur_e {
+                cur_e = e;
+            }
+        } else {
+            total += cur_e - cur_s;
+            cur_s = s;
+            cur_e = e;
+        }
+    }
+    total += cur_e - cur_s;
+    total
+}
+
 #[derive(Default, Clone)]
 struct SeriesAcc {
     has_session_row: bool,
@@ -4412,6 +4582,8 @@ struct SeriesAcc {
     ttft_cnt: i64,
     cache_read: i64,
     prompt_tokens: i64,
+    /// 流速分母：本系列请求活跃墙钟并集段（每个分区扫描内按 started_at 有序累积）
+    flow_segs: Vec<(i64, i64)>,
 }
 
 impl SeriesAcc {
@@ -4427,20 +4599,25 @@ impl SeriesAcc {
         self.ttft_cnt += other.ttft_cnt;
         self.cache_read += other.cache_read;
         self.prompt_tokens += other.prompt_tokens;
+        self.flow_segs = merge_flow_segments(&self.flow_segs, &other.flow_segs);
     }
 
     fn into_token_cost(self) -> TokenCost {
+        let flow_active_ms = flow_segments_total_ms(self.flow_segs);
         TokenCost {
             tokens: self.tokens,
             cost: self.cost,
             tokens_per_sec: weighted_tokens_per_sec(self.speed_out, Some(self.speed_dur)),
             decode_tokens_per_sec: weighted_tokens_per_sec(self.decode_out, Some(self.decode_dur)),
+            flow_tokens_per_sec: weighted_flow_tokens_per_sec(self.speed_out, flow_active_ms),
             avg_ttft_ms: avg_round(self.ttft_sum, self.ttft_cnt),
             cache_hit_rate: calc_hit_rate(self.cache_read, self.prompt_tokens),
             speed_output_tokens: self.speed_out,
             speed_duration_ms: self.speed_dur,
             decode_output_tokens: self.decode_out,
             decode_duration_ms: self.decode_dur,
+            flow_output_tokens: self.speed_out,
+            flow_active_ms,
             ttft_sum_ms: self.ttft_sum,
             ttft_count: self.ttft_cnt,
             cache_read_tokens: self.cache_read,
@@ -6691,5 +6868,40 @@ mod tests {
         assert_eq!(dash_ag.summary.requests, 1);
         assert_eq!(dash_ag.summary.sessions, 1);
         assert_eq!(dash_ag.summary.collab_sessions, 0);
+    }
+
+    #[test]
+    fn flow_union_accumulates_parallel_and_serial() {
+        // 10 个并发子智能体各 100 tok/s 同时跑 60s：活跃并集 60s，流速 1000 tok/s
+        let mut parallel = Vec::new();
+        for _ in 0..10 {
+            push_flow_interval(&mut parallel, 1_000, 61_000);
+        }
+        assert_eq!(flow_segments_total_ms(parallel.clone()), 60_000);
+        let mut acc = SeriesAcc::default();
+        acc.speed_out = 60_000;
+        acc.flow_segs = parallel;
+        let tc = acc.into_token_cost();
+        assert!(opt_approx_eq(tc.flow_tokens_per_sec, Some(1000.0), 1e-9));
+        assert_eq!(tc.flow_output_tokens, 60_000);
+        assert_eq!(tc.flow_active_ms, 60_000);
+
+        // 10 个串行各跑 60s：活跃并集 600s，流速 100 tok/s
+        let mut serial = Vec::new();
+        for i in 0..10 {
+            push_flow_interval(&mut serial, i * 60_000, (i + 1) * 60_000);
+        }
+        assert_eq!(flow_segments_total_ms(serial), 600_000);
+
+        // 跨分区合并：两个区间部分重叠 → 并集 90s，输出 12,000 → 133.33 tok/s
+        let a = vec![(0, 60_000)];
+        let b = vec![(30_000, 90_000)];
+        let merged = merge_flow_segments(&a, &b);
+        assert_eq!(flow_segments_total_ms(merged.clone()), 90_000);
+        let mut acc2 = SeriesAcc::default();
+        acc2.speed_out = 12_000;
+        acc2.flow_segs = merged;
+        let tc2 = acc2.into_token_cost();
+        assert!(opt_approx_eq(tc2.flow_tokens_per_sec, Some(12_000.0 / 90.0), 1e-9));
     }
 }

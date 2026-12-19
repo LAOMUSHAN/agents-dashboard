@@ -1,5 +1,5 @@
-import { Fragment, type CSSProperties, type ReactNode } from "react";
-import { fmtAmount, fmtDuration, fmtNumber, fmtSeconds, fmtSpeed, fmtTokens, moneyRate } from "@/format";
+import { Fragment, useId, type CSSProperties, type ReactNode } from "react";
+import { fmtAmount, fmtConcurrency, fmtDuration, fmtNumber, fmtSeconds, fmtSpeed, fmtTokens, hasConcurrency, moneyRate } from "@/format";
 import { sourceColorVar, sourceLabel, sourceMeta } from "@/lib/sourceRegistry";
 import { cn } from "@/lib/utils";
 import { HitRatePill, TtftPill, Waterfall, fmtHitPct, hitTone, ttftTone, type StatusTone } from "../ui/data-viz";
@@ -24,7 +24,7 @@ import { HitRatePill, TtftPill, Waterfall, fmtHitPct, hitTone, ttftTone, type St
    视觉语法：实心 = 主智能体，同色斜纹 = 子智能体；颜色 = 执行 Agent 身份色。
    ========================================================================== */
 
-export type BreakdownMetric = "calls" | "model" | "ttft" | "hit" | "tokens" | "speed" | "cost";
+export type BreakdownMetric = "calls" | "model" | "ttft" | "hit" | "tokens" | "speed" | "flow" | "cost";
 export type CostCurrency = "usd" | "cny";
 export type BucketTier = "main" | "sub";
 
@@ -48,6 +48,12 @@ export interface BreakdownStats {
   totalDuration: number;
   speed: number | null;
   decode: number | null;
+  /** 流速 = Σ输出 ÷ 请求活跃墙钟并集；无有效耗时数据时为 null */
+  flow: number | null;
+  flowOutput: number;
+  flowActiveMs: number;
+  /** 平均并发 = Σ请求耗时 ÷ 活跃墙钟并集 */
+  concurrency: number | null;
   ttft: number | null;
   ttftSum: number;
   ttftCount: number;
@@ -85,7 +91,7 @@ export interface BreakdownLive {
 export const BREAKDOWN_CARD_CLASS = "w-auto max-w-none bg-popover backdrop-blur-none";
 
 /** 矩阵统一下钻到模型行，首列要放树形缩进后的模型全名 */
-const MATRIX_WIDTH = 540;
+const MATRIX_WIDTH = 600;
 const SINGLE_WIDTH = 292;
 
 /* -------------------------------- 视觉语法 -------------------------------- */
@@ -212,12 +218,13 @@ const METRIC_TITLE: Record<BreakdownMetric, string> = {
   hit: "缓存命中率",
   tokens: "Tokens",
   speed: "速度",
+  flow: "流速",
   cost: "费用",
 };
 
-type ColKey = "calls" | "tokens" | "ttft" | "hit" | "speed" | "cost";
+type ColKey = "calls" | "tokens" | "ttft" | "hit" | "speed" | "flow" | "cost";
 
-/** 六个数据列等宽：悬停光带无论落在哪一列都一样宽 */
+/** 七个数据列等宽：悬停光带无论落在哪一列都一样宽 */
 const COL_W = 60;
 
 /**
@@ -233,6 +240,7 @@ const COLS: { key: ColKey; label: string; width: number }[] = [
   { key: "ttft", label: "首字", width: COL_W },
   { key: "hit", label: "命中", width: COL_W },
   { key: "speed", label: "速度", width: COL_W },
+  { key: "flow", label: "流速", width: COL_W },
   { key: "cost", label: "费用", width: COL_W },
 ];
 
@@ -301,6 +309,8 @@ function Matrix({
       }
       case "speed":
         return fmtSpeed(s.speed);
+      case "flow":
+        return fmtSpeed(s.flow);
       case "cost": {
         if (s.costUsd !== 0 && s.costCny !== 0) {
           const [a, b] =
@@ -319,7 +329,7 @@ function Matrix({
     }
   };
 
-  const secondLine = (key: ColKey, s: BreakdownStats): string => {
+  const secondLine = (key: ColKey, s: BreakdownStats): string | null => {
     const add = ADDITIVE[key];
     if (add) {
       const t = add(total);
@@ -327,6 +337,7 @@ function Matrix({
     }
     if (key === "ttft") return `${fmtNumber(s.ttftCount)} 次`;
     if (key === "hit") return fmtTokens(s.cacheRead);
+    if (key === "flow") return hasConcurrency(s.concurrency) ? `并发 ${fmtConcurrency(s.concurrency)}` : null;
     return `解 ${fmtSpeed(s.decode)}`;
   };
 
@@ -337,6 +348,7 @@ function Matrix({
   const dataCells = (s: BreakdownStats, opts: { second: boolean; model?: boolean; first?: boolean }) =>
     COLS.map((c, i) => {
       const on = c.key === focus;
+      const sub = on && opts.second ? secondLine(c.key, s) : null;
       return (
         <td
           key={c.key}
@@ -350,8 +362,8 @@ function Matrix({
           )}
         >
           {value(c.key, s)}
-          {on && opts.second && (
-            <span className="block text-[9.5px] font-normal text-muted-foreground">{secondLine(c.key, s)}</span>
+          {sub && (
+            <span className="block text-[9.5px] font-normal text-muted-foreground">{sub}</span>
           )}
         </td>
       );
@@ -520,6 +532,66 @@ function Matrix({
 
 /* -------------------------------- 主组件 -------------------------------- */
 
+/**
+ * 流速悬停卡的折线：基线贴齐原胶囊横线下界（hero-zone 底部），只向上延伸，
+ * 穿过主数字等文字下方（z-0 被 z-1 文字遮挡），不向下侵入矩阵/数据表。
+ */
+const SPARK_H = 58;
+const SPARK_PAD_TOP = 4;
+const SPARK_BASE_Y = SPARK_H - 2;
+
+function FlowSparkline({ values, width }: { values: number[]; width: number }) {
+  const rawId = useId();
+  const gid = `flow-spark-${rawId.replace(/[^a-zA-Z0-9_-]/g, "")}`;
+  const max = values.reduce((m, v) => Math.max(m, v), 0);
+  if (values.length < 2 || !(max > 0)) return null;
+  const pts = values.map((v, i) => ({
+    x: (i / (values.length - 1)) * width,
+    y: SPARK_BASE_Y - (Math.max(0, v) / max) * (SPARK_BASE_Y - SPARK_PAD_TOP),
+  }));
+  const clampY = (y: number) => Math.min(SPARK_BASE_Y, Math.max(SPARK_PAD_TOP, y));
+  let line = `M ${pts[0].x.toFixed(2)} ${pts[0].y.toFixed(2)}`;
+  for (let i = 0; i < pts.length - 1; i++) {
+    const p0 = pts[i - 1] ?? pts[i];
+    const p1 = pts[i];
+    const p2 = pts[i + 1];
+    const p3 = pts[i + 2] ?? p2;
+    const c1x = p1.x + (p2.x - p0.x) / 6;
+    const c1y = clampY(p1.y + (p2.y - p0.y) / 6);
+    const c2x = p2.x - (p3.x - p1.x) / 6;
+    const c2y = clampY(p2.y - (p3.y - p1.y) / 6);
+    line += ` C ${c1x.toFixed(2)} ${c1y.toFixed(2)}, ${c2x.toFixed(2)} ${c2y.toFixed(2)}, ${p2.x.toFixed(2)} ${p2.y.toFixed(2)}`;
+  }
+  const area = `${line} L ${width} ${SPARK_H} L 0 ${SPARK_H} Z`;
+  return (
+    <svg
+      viewBox={`0 0 ${width} ${SPARK_H}`}
+      preserveAspectRatio="none"
+      aria-hidden="true"
+      className="pointer-events-none absolute inset-x-0 bottom-0 h-[58px] w-full overflow-hidden"
+    >
+      <defs>
+        <linearGradient id={gid} x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stopColor="var(--cds-text-primary)" stopOpacity="0.14" />
+          <stop offset="70%" stopColor="var(--cds-text-primary)" stopOpacity="0.04" />
+          <stop offset="100%" stopColor="var(--cds-text-primary)" stopOpacity="0" />
+        </linearGradient>
+      </defs>
+      <path d={area} fill={`url(#${gid})`} />
+      <path
+        d={line}
+        fill="none"
+        stroke="var(--cds-text-primary)"
+        strokeOpacity="0.55"
+        strokeWidth="1.25"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        vectorEffect="non-scaling-stroke"
+      />
+    </svg>
+  );
+}
+
 const shortModel = (id: string) => {
   const slash = id.lastIndexOf("/");
   return slash >= 0 && slash < id.length - 1 ? id.slice(slash + 1) : id;
@@ -535,6 +607,7 @@ export function BreakdownCard({
   waterfallMaxMs,
   live,
   status,
+  sparkline,
 }: {
   metric: BreakdownMetric;
   total: BreakdownStats;
@@ -549,6 +622,8 @@ export function BreakdownCard({
   live?: BreakdownLive | null;
   /** 单步行的请求状态（决定缺数据时的脚注） */
   status?: string;
+  /** 流速卡折线序列（沿活跃墙钟并集等距采样的瞬时总速度） */
+  sparkline?: number[];
 }) {
   const multi = buckets.length > 1;
   const isModel = metric === "model";
@@ -594,8 +669,15 @@ export function BreakdownCard({
     case "speed":
       hero = fmtSpeed(total.speed);
       heroUnit = "tok/s 总速";
-      heroAux = `解码 ${fmtSpeed(total.decode)}`;
+      heroAux = `解码 ${fmtSpeed(total.decode)} · 流速 ${fmtSpeed(total.flow)}`;
       break;
+    case "flow": {
+      hero = fmtSpeed(total.flow);
+      heroUnit = "tok/s 流速";
+      const conc = hasConcurrency(total.concurrency) ? ` · 并发 ${fmtConcurrency(total.concurrency)}` : "";
+      heroAux = `总速 ${fmtSpeed(total.speed)}${conc}`;
+      break;
+    }
     case "cost": {
       const usdFirst = primaryCurrency === "usd" ? total.costUsd !== 0 || total.costCny === 0 : total.costCny === 0;
       hero = usdFirst ? fmtAmount(total.costUsd, "usd") : fmtAmount(total.costCny, "cny");
@@ -802,6 +884,13 @@ export function BreakdownCard({
         { label: isRequest ? "首字" : "平均首字", value: fmtDuration(total.ttft) },
       ];
       break;
+    case "flow":
+      cells = [
+        { label: "活跃墙钟", value: fmtDuration(total.flowActiveMs > 0 ? total.flowActiveMs : null) },
+        { label: "总耗时", value: fmtDuration(total.totalDuration > 0 ? total.totalDuration : null) },
+        { label: "输出", value: fmtTokens(total.output) },
+      ];
+      break;
     case "cost":
       if (bothCurrencies) {
         const usdCell = { label: "美元计价部分", value: fmtAmount(total.costUsd, "usd") };
@@ -853,6 +942,19 @@ export function BreakdownCard({
         ? `${primaryCurrency === "usd" ? "美元" : "人民币"}在前（主智能体计价币种）· 占比按 1 USD = ${moneyRate()} CNY 折算`
         : "按各模型价格表币种计价";
       break;
+    case "flow":
+      if (total.flowActiveMs <= 0) {
+        footer = isRequest
+          ? status === "running"
+            ? "步骤尚未落库，完成后写入精确耗时"
+            : "该请求没有耗时数据，无法计算流速"
+          : "尚无已落库耗时数据";
+      } else {
+        footer = hasConcurrency(total.concurrency)
+          ? "流速 = 输出 ÷ 活跃墙钟并集 · 并发 = 总耗时 ÷ 活跃墙钟"
+          : "流速 = 输出 ÷ 活跃墙钟并集";
+      }
+      break;
   }
 
   const eyebrowSuffix = multi
@@ -865,30 +967,57 @@ export function BreakdownCard({
           ? " · 本步"
           : "";
 
+  const cardWidth = showMatrix ? MATRIX_WIDTH : SINGLE_WIDTH;
+
   return (
-    <div style={{ width: showMatrix ? MATRIX_WIDTH : SINGLE_WIDTH }}>
-      <div className="flex items-center justify-between gap-2">
-        <span className="truncate text-[10px] font-medium tracking-[0.04em] text-muted-foreground">
-          {METRIC_TITLE[metric]}
-          {eyebrowSuffix}
-        </span>
-        {multi && hasMain && hasSub && <Legend />}
-      </div>
-
-      <div className="mt-1.5 flex items-center gap-1.5">
-        {heroIsPill ? hero : <span className="text-[22px] font-semibold leading-none tabular-nums">{hero}</span>}
-        {heroUnit && <span className="text-[11px] text-muted-foreground tabular-nums">{heroUnit}</span>}
-        {heroAux && <span className="ml-auto text-[11px] text-foreground/75 tabular-nums">{heroAux}</span>}
-      </div>
-
-      {live && (
-        <div className="mt-2 flex items-center justify-between gap-2 rounded-md bg-clay/12 px-2 py-1 text-[10.5px] text-clay">
-          <span className="min-w-0 truncate">{live.label}</span>
-          <span className="shrink-0 font-mono font-semibold tabular-nums">{live.value}</span>
+    <div style={{ width: cardWidth }}>
+      {metric === "flow" ? (
+        <div className="relative overflow-hidden">
+          {sparkline && <FlowSparkline values={sparkline} width={cardWidth} />}
+          <div className="relative z-[1]">
+            <div className="flex h-3.5 items-center justify-between gap-2">
+              <span className="truncate text-[10px] font-medium tracking-[0.04em] text-muted-foreground">
+                {METRIC_TITLE[metric]}
+                {eyebrowSuffix}
+              </span>
+              {multi && hasMain && hasSub && <Legend />}
+            </div>
+            <div className="mt-1.5 flex h-[22px] items-center gap-1.5">
+              <span className="text-[22px] font-semibold leading-none tabular-nums">{hero}</span>
+              {heroUnit && <span className="text-[11px] text-muted-foreground tabular-nums">{heroUnit}</span>}
+              {heroAux && <span className="ml-auto text-[11px] text-foreground/75 tabular-nums">{heroAux}</span>}
+            </div>
+            <div className="relative mt-2.5 h-1.5">
+              <span className="absolute inset-x-0 bottom-0 h-px bg-foreground/10" aria-hidden />
+            </div>
+          </div>
         </div>
-      )}
+      ) : (
+        <>
+          <div className="flex items-center justify-between gap-2">
+            <span className="truncate text-[10px] font-medium tracking-[0.04em] text-muted-foreground">
+              {METRIC_TITLE[metric]}
+              {eyebrowSuffix}
+            </span>
+            {multi && hasMain && hasSub && <Legend />}
+          </div>
 
-      {bar}
+          <div className="mt-1.5 flex items-center gap-1.5">
+            {heroIsPill ? hero : <span className="text-[22px] font-semibold leading-none tabular-nums">{hero}</span>}
+            {heroUnit && <span className="text-[11px] text-muted-foreground tabular-nums">{heroUnit}</span>}
+            {heroAux && <span className="ml-auto text-[11px] text-foreground/75 tabular-nums">{heroAux}</span>}
+          </div>
+
+          {live && (
+            <div className="mt-2 flex items-center justify-between gap-2 rounded-md bg-clay/12 px-2 py-1 text-[10.5px] text-clay">
+              <span className="min-w-0 truncate">{live.label}</span>
+              <span className="shrink-0 font-mono font-semibold tabular-nums">{live.value}</span>
+            </div>
+          )}
+
+          {bar}
+        </>
+      )}
 
       {showMatrix && <Matrix focus={focus} sections={sections} total={total} primary={primaryCurrency} />}
 

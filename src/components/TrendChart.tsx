@@ -44,12 +44,13 @@ import { Panel } from "./ui/panel";
 import { Segmented } from "./ui/segmented";
 import { cn } from "@/lib/utils";
 
-type View = "tokens" | "cost" | "speed" | "decodeSpeed" | "ttft" | "hitRate";
+type View = "tokens" | "cost" | "speed" | "flow" | "decodeSpeed" | "ttft" | "hitRate";
 
 const SEG = [
   { value: "tokens", label: "Token" },
   { value: "cost", label: "费用" },
   { value: "speed", label: "总速度" },
+  { value: "flow", label: "流速" },
   { value: "decodeSpeed", label: "解码速度" },
   { value: "ttft", label: "首字" },
   { value: "hitRate", label: "命中率" },
@@ -318,11 +319,13 @@ export function TrendChart({
   const lineName =
     view === "speed"
       ? "总速度"
-      : view === "decodeSpeed"
-        ? "解码速度"
-        : view === "ttft"
-          ? "首字"
-          : "命中率";
+      : view === "flow"
+        ? "流速"
+        : view === "decodeSpeed"
+          ? "解码速度"
+          : view === "ttft"
+            ? "首字"
+            : "命中率";
   const fmtLineValue = (v: number) =>
     isHitRate ? fmtHitRatePct(v) : isTtft ? fmtSeconds(v) : `${fmtSpeed(v)} tok/s`;
 
@@ -341,11 +344,13 @@ export function TrendChart({
     const lineKey =
       view === "speed"
         ? "tokensPerSec"
-        : view === "decodeSpeed"
-          ? "decodeTokensPerSec"
-          : view === "ttft"
-            ? "avgTtftMs"
-            : "cacheHitRate";
+        : view === "flow"
+          ? "flowTokensPerSec"
+          : view === "decodeSpeed"
+            ? "decodeTokensPerSec"
+            : view === "ttft"
+              ? "avgTtftMs"
+              : "cacheHitRate";
     const allowZero = view === "ttft" || view === "hitRate";
     const valid = (v: number | null | undefined): v is number =>
       v != null && Number.isFinite(v) && (allowZero ? v >= 0 : v > 0);
@@ -474,13 +479,15 @@ export function TrendChart({
       {!isBar ? (
         speedSources.length === 0 ? (
           <div className="px-2 py-12 text-center text-[13px] text-muted-foreground">
-            {view === "decodeSpeed"
-              ? "该时间范围内暂无解码速度数据"
-              : view === "ttft"
-                ? "该时间范围内暂无首字数据"
-                : view === "hitRate"
-                  ? "该时间范围内暂无命中率数据"
-                  : "该时间范围内没有速度数据"}
+            {view === "flow"
+              ? "该时间范围内暂无流速数据"
+              : view === "decodeSpeed"
+                ? "该时间范围内暂无解码速度数据"
+                : view === "ttft"
+                  ? "该时间范围内暂无首字数据"
+                  : view === "hitRate"
+                    ? "该时间范围内暂无命中率数据"
+                    : "该时间范围内没有速度数据"}
           </div>
         ) : (
           <>
@@ -678,7 +685,7 @@ export function TrendChart({
                             </div>
                           ) : (
                             <div className="mt-2 border-t border-border/50 pt-2 text-[11px] text-muted-foreground">
-                              该时段无{isHitRate ? "命中率" : isTtft ? "首字" : "速度"}数据
+                              该时段无{isHitRate ? "命中率" : isTtft ? "首字" : view === "flow" ? "流速" : "速度"}数据
                             </div>
                           )}
                           {canDrill && (

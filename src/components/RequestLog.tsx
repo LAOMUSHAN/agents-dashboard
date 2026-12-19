@@ -22,11 +22,13 @@ import type {
 } from "../../shared/types";
 import { api, type Range } from "../api";
 import {
+  fmtConcurrency,
   fmtDuration,
   fmtNumber,
   fmtSeconds,
   fmtSpeed,
   fmtTokens,
+  hasConcurrency,
   isCnyCurrency,
   moneyRate,
 } from "../format";
@@ -48,6 +50,7 @@ import {
 } from "./ui/odometer";
 import {
   EmptyDash,
+  FLOW_HINT,
   HIT_RATE_HINT,
   SPEED_HINT,
   SortableTh,
@@ -506,11 +509,13 @@ function groupStats(requests: RequestRow[]) {
   let decodeDuration = 0;
   let ttftSum = 0;
   let ttftCount = 0;
+  const flowIntervals: Array<[number, number]> = [];
   for (const r of requests) {
     if (r.status !== "completed") continue;
     if (r.durationMs != null && r.durationMs > 0) {
       outputAll += r.outputTokens;
       durationAll += r.durationMs;
+      flowIntervals.push([r.startedAt, r.startedAt + r.durationMs]);
     }
     const decodeMs =
       r.durationMs != null && r.timeToFirstTokenMs != null ? r.durationMs - r.timeToFirstTokenMs : null;
@@ -523,6 +528,26 @@ function groupStats(requests: RequestRow[]) {
       ttftCount += 1;
     }
   }
+
+  // 流速 = Σ输出 ÷ 请求活跃墙钟并集（与总速度同口径，并发请求重叠的墙钟只算一次）
+  flowIntervals.sort((a, b) => a[0] - b[0]);
+  let flowActiveMs = 0;
+  let flowCurStart = -1;
+  let flowCurEnd = -1;
+  for (const [start, end] of flowIntervals) {
+    if (end <= start) continue;
+    if (flowCurStart < 0) {
+      flowCurStart = start;
+      flowCurEnd = end;
+    } else if (start <= flowCurEnd) {
+      if (end > flowCurEnd) flowCurEnd = end;
+    } else {
+      flowActiveMs += flowCurEnd - flowCurStart;
+      flowCurStart = start;
+      flowCurEnd = end;
+    }
+  }
+  if (flowCurStart >= 0) flowActiveMs += flowCurEnd - flowCurStart;
 
   const modelUsage = modelBreakdown(requests);
   const modelTokens = new Map<string, number>();
@@ -550,6 +575,10 @@ function groupStats(requests: RequestRow[]) {
     models,
     speed: durationAll > 0 ? outputAll / (durationAll / 1000) : null,
     decode: decodeDuration > 0 ? decodeOutput / (decodeDuration / 1000) : null,
+    flow: flowActiveMs > 0 ? outputAll / (flowActiveMs / 1000) : null,
+    flowOutput: outputAll,
+    flowActiveMs,
+    concurrency: flowActiveMs > 0 ? durationAll / flowActiveMs : null,
     ttft: ttftCount > 0 ? ttftSum / ttftCount : null,
     ttftSum,
     ttftCount,
@@ -557,11 +586,75 @@ function groupStats(requests: RequestRow[]) {
 }
 
 /**
- * 8 列紧凑列宽分配：
- * 对话 | 时间 | 模型 | 首字 | 命中率 | Tokens | 速度 | 费用
- * 「首字」为带底色药丸（8.4s），列宽 66px 容纳药丸内边距与圆点。
+ * 流速悬停卡的折线序列：沿「活跃墙钟并集」等距采样，每个采样点取当时所有在跑请求的
+ * 瞬时总速度之和。只走有请求在跑的时间，避免对话中间等用户/等工具的空档把折线压成直线。
  */
-function computeRequestColumns(containerW: number) {
+function flowSparkline(requests: RequestRow[], samples = 56): number[] {
+  const intervals: Array<{ start: number; end: number; speed: number }> = [];
+  for (const r of requests) {
+    if (r.status !== "completed") continue;
+    if (r.durationMs == null || r.durationMs <= 0) continue;
+    intervals.push({
+      start: r.startedAt,
+      end: r.startedAt + r.durationMs,
+      speed: r.outputTokens / (r.durationMs / 1000),
+    });
+  }
+  if (intervals.length < 2) return [];
+
+  intervals.sort((a, b) => a.start - b.start);
+  const segments: Array<[number, number]> = [];
+  for (const it of intervals) {
+    const last = segments[segments.length - 1];
+    if (last && it.start <= last[1]) {
+      if (it.end > last[1]) last[1] = it.end;
+    } else {
+      segments.push([it.start, it.end]);
+    }
+  }
+  let totalActive = 0;
+  for (const [s, e] of segments) totalActive += e - s;
+  if (totalActive <= 0) return [];
+
+  const events: Array<{ t: number; delta: number }> = [];
+  for (const it of intervals) {
+    events.push({ t: it.start, delta: it.speed }, { t: it.end, delta: -it.speed });
+  }
+  events.sort((a, b) => a.t - b.t);
+
+  const values: number[] = [];
+  let evIdx = 0;
+  let cur = 0;
+  let segIdx = 0;
+  let segAcc = 0;
+  for (let k = 0; k < samples; k++) {
+    const target = (k / (samples - 1)) * totalActive;
+    while (segIdx < segments.length - 1 && target > segAcc + (segments[segIdx][1] - segments[segIdx][0])) {
+      segAcc += segments[segIdx][1] - segments[segIdx][0];
+      segIdx++;
+    }
+    const seg = segments[segIdx];
+    const offset = Math.min(Math.max(target - segAcc, 0), seg[1] - seg[0]);
+    const t = seg[0] + offset;
+    while (evIdx < events.length && events[evIdx].t <= t) {
+      cur += events[evIdx].delta;
+      evIdx++;
+    }
+    values.push(Math.max(0, cur));
+  }
+  // 轻量平滑：相邻三点加权平均，压掉单点尖刺，让向上折线更稳
+  return values.map((v, i) => {
+    if (i === 0 || i === values.length - 1) return v;
+    return (values[i - 1] + v * 2 + values[i + 1]) / 4;
+  });
+}
+
+/**
+ * 紧凑列宽分配：
+ * 对话 | [时间] | 模型 | 首字 | 命中率 | Tokens | 速度 | 流速 | 费用
+ * 「时间」列由设置开关控制显隐；「首字」为带底色药丸（8.4s），列宽 66px 容纳药丸内边距与圆点。
+ */
+function computeRequestColumns(containerW: number, showTime: boolean) {
   const narrow = containerW < 840;
   const ultraNarrow = containerW < 720;
   const timeW = ultraNarrow ? 50 : 80;
@@ -570,15 +663,28 @@ function computeRequestColumns(containerW: number) {
   const hitW = 68;
   const tokW = narrow ? 84 : 94;
   const spdW = 68;
+  const flowW = 68;
   const costW = 70;
 
-  const fixedSum = timeW + modelW + ttftW + hitW + tokW + spdW + costW;
-  const minTitle = 190;
+  const fixedSum =
+    (showTime ? timeW : 0) + modelW + ttftW + hitW + tokW + spdW + flowW + costW;
+  const minTitle = showTime ? 180 : 190;
   const floor = fixedSum + minTitle;
+  const middle = [
+    ...(showTime ? [timeW] : []),
+    modelW,
+    ttftW,
+    hitW,
+    tokW,
+    spdW,
+    flowW,
+    costW,
+  ];
+  const colCount = middle.length + 1;
 
   if (containerW <= floor) {
     return {
-      widths: [minTitle, timeW, modelW, ttftW, hitW, tokW, spdW, costW],
+      widths: [minTitle, ...middle],
       colGap: 0,
       minWidth: containerW < floor ? floor : undefined,
       compactTime: ultraNarrow,
@@ -589,19 +695,10 @@ function computeRequestColumns(containerW: number) {
   const titleCap = Math.max(460, Math.round(containerW * 0.48));
   const titleW = Math.min(availTitle, titleCap);
   const extra = availTitle - titleW;
-  const colGap = extra > 4 ? extra / 7 : 0;
+  const colGap = extra > 4 ? extra / (colCount - 1) : 0;
 
   return {
-    widths: [
-      titleW,
-      timeW + colGap,
-      modelW + colGap,
-      ttftW + colGap,
-      hitW + colGap,
-      tokW + colGap,
-      spdW + colGap,
-      costW + colGap,
-    ],
+    widths: [titleW, ...middle.map((w) => w + colGap)],
     colGap,
     minWidth: undefined,
     compactTime: ultraNarrow,
@@ -765,6 +862,7 @@ function GroupBreakdown({
       primaryCurrency={groupPrimaryCurrency(g)}
       scope="session"
       live={live}
+      sparkline={metric === "flow" ? flowSparkline(g.requests) : undefined}
     />
   );
 }
@@ -974,6 +1072,7 @@ export function RequestLog({
   refreshSec = 30,
   visible = true,
   prefsReady = true,
+  showTime = true,
   dashboardLiveSummary = null,
   drillFilter = null,
   onUpdateDrillFilter,
@@ -985,6 +1084,8 @@ export function RequestLog({
   refreshSec?: number;
   visible?: boolean;
   prefsReady?: boolean;
+  /** 是否显示「时间」列（设置 → 请求日志 → 在请求日志中显示时间） */
+  showTime?: boolean;
   dashboardLiveSummary?: LiveSessionsSummary | null;
   drillFilter?: RequestLogDrillFilter | null;
   onUpdateDrillFilter?: (next: RequestLogDrillFilter | null) => void;
@@ -1393,7 +1494,7 @@ export function RequestLog({
     [groups],
   );
 
-  const layout = useMemo(() => computeRequestColumns(containerW), [containerW]);
+  const layout = useMemo(() => computeRequestColumns(containerW, showTime), [containerW, showTime]);
   const showSourceDot = effectiveSource === "all";
   const nowMs = liveSummary?.sampledAt ?? Date.now();
   const rangeExcludesNow = Boolean(
@@ -1506,7 +1607,7 @@ export function RequestLog({
 
   const emptyState = (text: string, icon = false) => (
     <tr>
-      <td colSpan={8} className="px-2 py-14">
+      <td colSpan={showTime ? 9 : 8} className="px-2 py-14">
         <div className="flex flex-col items-center gap-2 text-[13px] text-muted-foreground">
           {icon && <ScrollText size={18} className="opacity-50" />}
           {text}
@@ -1645,9 +1746,11 @@ export function RequestLog({
               >
                 对话
               </SortableTh>
-              <SortableTh col="started" activeCol={sort.key ?? ("" as RequestLogSortKey)} dir={sort.dir} onSort={toggleSort} align="left">
-                时间
-              </SortableTh>
+              {showTime && (
+                <SortableTh col="started" activeCol={sort.key ?? ("" as RequestLogSortKey)} dir={sort.dir} onSort={toggleSort} align="left">
+                  时间
+                </SortableTh>
+              )}
               <th className={cn(TH_BASE, "text-left")}>模型</th>
               <SortableTh
                 col="ttft"
@@ -1672,6 +1775,11 @@ export function RequestLog({
               <SortableTh col="speed" activeCol={sort.key ?? ("" as RequestLogSortKey)} dir={sort.dir} onSort={toggleSort} hint={SPEED_HINT}>
                 速度
               </SortableTh>
+              <th className={cn(TH_BASE, "text-right")}>
+                <Hint content={FLOW_HINT}>
+                  <span>流速</span>
+                </Hint>
+              </th>
               <SortableTh col="cost" activeCol={sort.key ?? ("" as RequestLogSortKey)} dir={sort.dir} onSort={toggleSort}>
                 费用
               </SortableTh>
@@ -1898,9 +2006,11 @@ export function RequestLog({
                         )}
                       </div>
                     </td>
-                    <td className={TD_BASE}>
-                      <TimeCell startedAt={r.startedAt} compact={layout.compactTime} />
-                    </td>
+                    {showTime && (
+                      <td className={TD_BASE}>
+                        <TimeCell startedAt={r.startedAt} compact={layout.compactTime} />
+                      </td>
+                    )}
                     <td className={cn(TD_BASE, "max-w-0")}>
                       <div className="flex min-w-0 items-center gap-1.5">
                         <span
@@ -2048,6 +2158,9 @@ export function RequestLog({
                           {fmtDeltaTokens(fd.delta)}
                         </span>
                       ))}
+                    </td>
+                    <td className={TD_NUM}>
+                      <EmptyDash />
                     </td>
                     <td className={TD_NUM}>
                       {rowRunning ? (
@@ -2198,13 +2311,15 @@ export function RequestLog({
                         )}
                       </div>
                     </td>
-                    <td className={TD_BASE}>
-                      {first ? (
-                        <TimeCell startedAt={first.startedAt} compact={layout.compactTime} />
-                      ) : (
-                        <EmptyDash />
-                      )}
-                    </td>
+                    {showTime && (
+                      <td className={TD_BASE}>
+                        {first ? (
+                          <TimeCell startedAt={first.startedAt} compact={layout.compactTime} />
+                        ) : (
+                          <EmptyDash />
+                        )}
+                      </td>
+                    )}
                     <td className={cn(TD_BASE, "max-w-0")}>
                       <div className="flex min-w-0 items-center gap-1">
                         {primaryModel && (
@@ -2328,6 +2443,27 @@ export function RequestLog({
                           {fmtDeltaTokens(fd.delta)}
                         </span>
                       ))}
+                    </td>
+                    <td className={TD_NUM}>
+                      {s.flow != null ? (
+                        <Hint
+                          content={<GroupBreakdown g={g} metric="flow" />}
+                          className={BREAKDOWN_CARD_CLASS}
+                          align="end"
+                          openDelay={160}
+                        >
+                          <div className="flex flex-col items-end leading-tight tabular-nums">
+                            <span>{fmtSpeed(s.flow)}</span>
+                            {hasConcurrency(s.concurrency) && (
+                              <span className="text-[10px] text-muted-foreground">
+                                并发 {fmtConcurrency(s.concurrency)}
+                              </span>
+                            )}
+                          </div>
+                        </Hint>
+                      ) : (
+                        <EmptyDash />
+                      )}
                     </td>
                     <td className={TD_NUM}>
                       <Hint
@@ -2493,13 +2629,15 @@ export function RequestLog({
                                 )}
                               </div>
                             </td>
-                            <td className={TD_BASE}>
-                              {subFirst ? (
-                                <TimeCell startedAt={subFirst.startedAt} compact={layout.compactTime} />
-                              ) : (
-                                <EmptyDash />
-                              )}
-                            </td>
+                            {showTime && (
+                              <td className={TD_BASE}>
+                                {subFirst ? (
+                                  <TimeCell startedAt={subFirst.startedAt} compact={layout.compactTime} />
+                                ) : (
+                                  <EmptyDash />
+                                )}
+                              </td>
+                            )}
                             <td className={cn(TD_BASE, "max-w-0")}>
                               {item.stats.modelUsage.primary ? (
                                 <Hint
@@ -2655,6 +2793,9 @@ export function RequestLog({
                               ))}
                             </td>
                             <td className={TD_NUM}>
+                              <EmptyDash />
+                            </td>
+                            <td className={TD_NUM}>
                               {item.rows.length > 0 ? (
                                 <Hint
                                   content={<SubtaskBreakdown rows={item.rows} source={item.source} metric="cost" />}
@@ -2715,7 +2856,7 @@ export function RequestLog({
                                     </ShimmerTitle>
                                   </div>
                                 </td>
-                                <td className={TD_BASE}><EmptyDash /></td>
+                                {showTime && <td className={TD_BASE}><EmptyDash /></td>}
                                 <td className={TD_BASE}>
                                   <span
                                     className="font-mono text-[10px]"
@@ -2739,6 +2880,7 @@ export function RequestLog({
                                     </span>
                                   </div>
                                 </td>
+                                <td className={TD_NUM}><EmptyDash /></td>
                                 <td className={TD_NUM}><EmptyDash /></td>
                               </tr>
                             )}
@@ -2786,9 +2928,11 @@ export function RequestLog({
                             </ShimmerTitle>
                           </div>
                         </td>
-                        <td className={TD_BASE}>
-                          <EmptyDash />
-                        </td>
+                        {showTime && (
+                          <td className={TD_BASE}>
+                            <EmptyDash />
+                          </td>
+                        )}
                         <td className={TD_BASE}>
                           <span className="font-mono text-[10px] text-clay">
                             {liveInfo.mainPhase === "tool" ? "执行工具" : "思考等待"}
@@ -2818,6 +2962,9 @@ export function RequestLog({
                         <td className={TD_NUM}>
                           <EmptyDash />
                         </td>
+                        <td className={TD_NUM}>
+                          <EmptyDash />
+                        </td>
                       </tr>
                     )}
                 </Fragment>
@@ -2827,7 +2974,7 @@ export function RequestLog({
               groups.length === 0 &&
               Array.from({ length: 5 }).map((_, i) => (
                 <tr key={`sk-${i}`}>
-                  <td colSpan={8} className="px-2 py-2">
+                  <td colSpan={showTime ? 9 : 8} className="px-2 py-2">
                     <div className="h-4 w-full animate-pulse rounded bg-accent/60" />
                   </td>
                 </tr>

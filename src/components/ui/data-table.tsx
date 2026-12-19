@@ -146,3 +146,9 @@ export const SPEED_HINT = (
     上行为总速度（输出 ÷ LLM 耗时），下行为解码速度（输出 ÷ (LLM 耗时 − 首 token)）。Antigravity 首 token 含思考阶段，解码速度与首 token 口径与其他来源不同。
   </HintText>
 );
+
+export const FLOW_HINT = (
+  <HintText title="流速口径">
+    对话内所有请求（主智能体 + 子智能体）的输出 tokens ÷ 请求活跃墙钟并集（秒），与总速度同口径（含首字等待）。并发子智能体重叠的墙钟只算一次，所以并行会叠加、串行不叠加；下方「并发」= Σ请求耗时 ÷ 活跃墙钟并集。
+  </HintText>
+);

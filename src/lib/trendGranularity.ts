@@ -426,6 +426,10 @@ function weightedHitRate(cacheReadTokens: number, promptTokens: number): number 
   return promptTokens > 0 ? Math.min(100, Math.max(0, (cacheReadTokens / promptTokens) * 100)) : null;
 }
 
+function weightedFlow(outputTokens: number, activeMs: number): number | null {
+  return activeMs > 0 ? outputTokens / (activeMs / 1000) : null;
+}
+
 function mergeSeriesValue(acc: TrendSeriesValue, add: TrendSeriesValue): void {
   acc.tokens += add.tokens;
   acc.cost += add.cost;
@@ -433,6 +437,8 @@ function mergeSeriesValue(acc: TrendSeriesValue, add: TrendSeriesValue): void {
   const spDur = (acc.speedDurationMs ?? 0) + (add.speedDurationMs ?? 0);
   const decOut = (acc.decodeOutputTokens ?? 0) + (add.decodeOutputTokens ?? 0);
   const decDur = (acc.decodeDurationMs ?? 0) + (add.decodeDurationMs ?? 0);
+  const flowOut = (acc.flowOutputTokens ?? 0) + (add.flowOutputTokens ?? 0);
+  const flowActive = (acc.flowActiveMs ?? 0) + (add.flowActiveMs ?? 0);
   const ttftSum = (acc.ttftSumMs ?? 0) + (add.ttftSumMs ?? 0);
   const ttftCnt = (acc.ttftCount ?? 0) + (add.ttftCount ?? 0);
   const cacheRead = (acc.cacheReadTokens ?? 0) + (add.cacheReadTokens ?? 0);
@@ -441,12 +447,15 @@ function mergeSeriesValue(acc: TrendSeriesValue, add: TrendSeriesValue): void {
   acc.speedDurationMs = spDur;
   acc.decodeOutputTokens = decOut;
   acc.decodeDurationMs = decDur;
+  acc.flowOutputTokens = flowOut;
+  acc.flowActiveMs = flowActive;
   acc.ttftSumMs = ttftSum;
   acc.ttftCount = ttftCnt;
   acc.cacheReadTokens = cacheRead;
   acc.promptTokens = promptTok;
   acc.tokensPerSec = weightedSpeed(spOut, spDur);
   acc.decodeTokensPerSec = weightedSpeed(decOut, decDur);
+  acc.flowTokensPerSec = weightedFlow(flowOut, flowActive);
   acc.avgTtftMs = ttftCnt > 0 ? Math.round(ttftSum / ttftCnt) : null;
   acc.cacheHitRate = weightedHitRate(cacheRead, promptTok);
 }
@@ -523,6 +532,8 @@ export function rollupTrendPoints(
             ttftCount: 0,
             cacheReadTokens: 0,
             promptTokens: 0,
+            flowOutputTokens: 0,
+            flowActiveMs: 0,
           };
           cur.sources![s] = sc;
         }
@@ -566,6 +577,8 @@ export function rollupTrendSeries(
           ttftCount: 0,
           cacheReadTokens: 0,
           promptTokens: 0,
+          flowOutputTokens: 0,
+          flowActiveMs: 0,
         };
         cur.values[name] = sv;
       }
