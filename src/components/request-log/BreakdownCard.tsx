@@ -87,12 +87,11 @@ export interface BreakdownLive {
   value: string;
 }
 
-/** 卡片宽度由内容自身决定（矩阵 500px / 单执行单元 292px；不透明底，避免表格内容透出），Hint 外壳不再限宽 */
+/** 卡片宽度由内容自身决定（统一矩阵卡 600px；不透明底，避免表格内容透出），Hint 外壳不再限宽 */
 export const BREAKDOWN_CARD_CLASS = "w-auto max-w-none bg-popover backdrop-blur-none";
 
 /** 矩阵统一下钻到模型行，首列要放树形缩进后的模型全名 */
 const MATRIX_WIDTH = 600;
-const SINGLE_WIDTH = 292;
 
 /* -------------------------------- 视觉语法 -------------------------------- */
 
@@ -269,8 +268,6 @@ interface MatrixRow {
   index?: number;
   last?: boolean;
   other?: boolean;
-  /** 单执行单元的模型矩阵：模型行不缩进、无树形连线 */
-  flat?: boolean;
   /** Agent 行第二行小字（模型卡里只用一个模型时显示模型名） */
   detail?: string;
 }
@@ -400,19 +397,15 @@ function Matrix({
     }
     return (
       <td className="relative py-0.5 pr-1 align-middle">
-        {!r.flat && (
-          <>
-            <span
-              className={cn("absolute top-0 w-px bg-border", r.nested ? "left-[11.5px]" : "left-[3.5px]", r.last ? "h-1/2" : "bottom-0")}
-              aria-hidden
-            />
-            <span
-              className={cn("absolute top-1/2 h-px w-[6px] bg-border", r.nested ? "left-[11.5px]" : "left-[3.5px]")}
-              aria-hidden
-            />
-          </>
-        )}
-        <div className={cn("flex min-w-0 items-center gap-1.5", r.flat ? "py-0.5" : r.nested ? "pl-[22px]" : "pl-[14px]")}>
+        <span
+          className={cn("absolute top-0 w-px bg-border", r.nested ? "left-[11.5px]" : "left-[3.5px]", r.last ? "h-1/2" : "bottom-0")}
+          aria-hidden
+        />
+        <span
+          className={cn("absolute top-1/2 h-px w-[6px] bg-border", r.nested ? "left-[11.5px]" : "left-[3.5px]")}
+          aria-hidden
+        />
+        <div className={cn("flex min-w-0 items-center gap-1.5", r.nested ? "pl-[22px]" : "pl-[14px]")}>
           <Swatch tier={r.tier} source={r.source} opacity={modelOpacity(r.index ?? 0, r.other)} />
           <span
             className={cn(
@@ -611,7 +604,7 @@ export function BreakdownCard({
 }: {
   metric: BreakdownMetric;
   total: BreakdownStats;
-  /** 会话行 = 主智能体 + 按 Agent 归类的子智能体；单元 ≤ 1 时不出矩阵（模型卡多模型除外） */
+  /** 会话行 = 主智能体 + 按 Agent 归类的子智能体；所有卡片都渲染完整矩阵表格 */
   buckets: BreakdownBucket[];
   /** 全部子智能体合计（多个子 Agent 时显示在「子智能体」小标题行） */
   subTotal?: BreakdownStats | null;
@@ -628,9 +621,6 @@ export function BreakdownCard({
   const multi = buckets.length > 1;
   const isModel = metric === "model";
   const single = buckets[0];
-  // 七张卡统一颗粒度：只要知道模型分组，就都下钻到模型行（不再只有模型卡展开）
-  const singleModels = !multi ? (single?.models ?? []) : [];
-  const showMatrix = multi || singleModels.length > 1;
   const hasSub = buckets.some((b) => b.tier === "sub");
   const hasMain = buckets.some((b) => b.tier === "main");
   const focus = focusColumn(metric);
@@ -690,7 +680,7 @@ export function BreakdownCard({
   /* ---------- 构成条 / 瀑布 ---------- */
   let bar: ReactNode = null;
   const additive = ADDITIVE[focus];
-  if (isModel && showMatrix) {
+  if (isModel) {
     bar = (
       <CompositionBar
         groups={buckets.map((b) => ({
@@ -757,7 +747,7 @@ export function BreakdownCard({
 
   /* ---------- 矩阵分区 ---------- */
   const sections: MatrixSection[] = [];
-  if (showMatrix) {
+  {
     const agentMeta = (b: BreakdownBucket): string => {
       const parts: string[] = [];
       if (b.tier === "sub" && b.tasks > 0) parts.push(`${fmtNumber(b.tasks)} 任务`);
@@ -768,6 +758,12 @@ export function BreakdownCard({
       return parts.join(" · ");
     };
     const rowsFor = (b: BreakdownBucket, nested: boolean): MatrixRow[] => {
+      const singleModel =
+        b.models?.length === 1
+          ? b.models[0].label
+          : b.stats.models.length === 1
+            ? b.stats.models[0].modelId
+            : undefined;
       const rows: MatrixRow[] = [
         {
           key: b.key,
@@ -776,7 +772,7 @@ export function BreakdownCard({
           source: b.source,
           label: sourceLabel(b.source),
           meta: agentMeta(b),
-          detail: b.models?.length === 1 ? shortModel(b.models[0].label) : undefined,
+          detail: singleModel ? shortModel(singleModel) : undefined,
           stats: b.stats,
           nested,
         },
@@ -817,22 +813,7 @@ export function BreakdownCard({
         });
       }
     } else if (single) {
-      sections.push({
-        key: "models",
-        rows: singleModels.map((m, i) => ({
-          key: m.key,
-          kind: "model" as const,
-          tier: single.tier,
-          source: single.source,
-          label: m.other ? m.label : shortModel(m.label),
-          title: m.title,
-          stats: m.stats,
-          nested: false,
-          index: i,
-          other: m.other,
-          flat: true,
-        })),
-      });
+      sections.push({ key: "single", rows: rowsFor(single, false) });
     }
   }
 
@@ -907,9 +888,11 @@ export function BreakdownCard({
       footer = multi ? "按 API 调用次数计 · 子智能体按执行 Agent 归类" : "按 API 调用次数计";
       break;
     case "model":
-      footer = showMatrix
-        ? `Token = 输入 + 输出 · 模型行深浅按用量递减${folded ? " · 超过 4 个模型折叠为「其他」" : ""}`
-        : "Token = 输入 + 输出";
+      footer = folded
+        ? "Token = 输入 + 输出 · 模型行深浅按用量递减 · 超过 4 个模型折叠为「其他」"
+        : buckets.some((b) => (b.models?.length ?? 0) > 1)
+          ? "Token = 输入 + 输出 · 模型行深浅按用量递减"
+          : "Token = 输入 + 输出";
       break;
     case "tokens":
       footer = "输入（含缓存读）+ 输出";
@@ -959,7 +942,7 @@ export function BreakdownCard({
 
   const eyebrowSuffix = multi
     ? " · 按 Agent 拆分"
-    : showMatrix
+    : (single?.models?.length ?? 0) > 1
       ? " · 按模型拆分"
       : scope === "subtask"
         ? " · 子任务"
@@ -967,7 +950,7 @@ export function BreakdownCard({
           ? " · 本步"
           : "";
 
-  const cardWidth = showMatrix ? MATRIX_WIDTH : SINGLE_WIDTH;
+  const cardWidth = MATRIX_WIDTH;
 
   return (
     <div style={{ width: cardWidth }}>
@@ -1019,23 +1002,7 @@ export function BreakdownCard({
         </>
       )}
 
-      {showMatrix && <Matrix focus={focus} sections={sections} total={total} primary={primaryCurrency} />}
-
-      {!showMatrix && isModel && single && (
-        <div className="mt-2.5 space-y-1">
-          {(single.models && single.models.length > 0
-            ? single.models.map((m) => ({ id: m.label, tokens: m.stats.input + m.stats.output }))
-            : single.stats.models.map((m) => ({ id: m.modelId, tokens: m.tokens }))
-          ).map((m) => (
-            <div key={m.id} className="flex items-center justify-between gap-2.5">
-              <span className="min-w-0 truncate font-mono text-[10.5px] text-foreground/90" title={m.id}>
-                {m.id}
-              </span>
-              <span className="shrink-0 text-[11px] text-muted-foreground tabular-nums">{fmtTokens(m.tokens)}</span>
-            </div>
-          ))}
-        </div>
-      )}
+      <Matrix focus={focus} sections={sections} total={total} primary={primaryCurrency} />
 
       <StatStrip items={cells} />
 

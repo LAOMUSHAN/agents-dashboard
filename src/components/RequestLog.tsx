@@ -885,7 +885,7 @@ function SubtaskBreakdown({
       metric={metric}
       total={stats}
       buckets={[
-        { key: "only", tier: "sub", source, tasks: 1, stats, models: modelGroups(rows) },
+        { key: "only", tier: "sub", source, tasks: 0, stats, models: modelGroups(rows) },
       ]}
       primaryCurrency={dominantCurrency(rows) ?? "cny"}
       scope="subtask"
@@ -937,7 +937,7 @@ function RequestBreakdown({
     <BreakdownCard
       metric={metric}
       total={stats}
-      buckets={[{ key: "only", tier, source: r.source, tasks: tier === "sub" ? 1 : 0, stats }]}
+      buckets={[{ key: "only", tier, source: r.source, tasks: 0, stats }]}
       primaryCurrency={isCnyCurrency(r.currency) ? "cny" : "usd"}
       scope="request"
       waterfallMaxMs={maxMs}
