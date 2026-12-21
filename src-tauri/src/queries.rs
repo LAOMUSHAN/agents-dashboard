@@ -1835,7 +1835,10 @@ pub fn get_request_log_filtered(
         .unwrap_or_default();
 
     // 构造基础时间 + 状态条件（供根会话筛选与明细加载共用）
-    let mut base_conds: Vec<String> = Vec::new();
+    // Others 是外部调用账本，不进入主对话列表：请求日志里走独立的「Others 折叠区」
+    // （get_others_log / get_others_calls，按调用方 × 时间桶聚合），避免 4.9 万条
+    // 外部调用混进对话分组与分页。
+    let mut base_conds: Vec<String> = vec!["mu.source <> 'others'".into()];
     let mut base_vals: Vec<SqlVal> = Vec::new();
 
     if let Some(from) = range.from {

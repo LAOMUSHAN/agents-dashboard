@@ -60,6 +60,7 @@ const AG_TOOL_SESS: &str = "SELECT 'antigravity', 'ag:' || session_id, tool_name
 const CX_TOOL_SESS: &str = "SELECT 'codex', 'cx:' || session_id, tool_name, status, started_at, duration_ms FROM codex_tool_usage";
 const HM_TOOL_SESS: &str = "SELECT 'hermes', '', tool_name, status, started_at, duration_ms FROM hermes_tool_usage";
 const MM_TOOL_SESS: &str = "SELECT 'mimo', CASE WHEN session_id <> '' THEN 'mm:' || session_id ELSE '' END, tool_name, status, started_at, duration_ms FROM mimo_tool_usage";
+const OTHERS_TOOL_SESS: &str = "SELECT 'others', 'ot:' || session_id, tool_name, status, started_at, duration_ms FROM others_tool_usage";
 
 const ZC_MODEL: &str = "SELECT 'zcode', 'zc:' || id, 'zc:' || session_id, model_id, \
      'zc:' || provider_id, agent, status, started_at, duration_ms, time_to_first_token_ms, \
@@ -96,6 +97,11 @@ const MM_MODEL: &str = "SELECT 'mimo', 'mm:' || id, 'mm:' || session_id, model_i
      input_tokens, output_tokens, reasoning_tokens, cache_read_input_tokens, \
      cache_creation_input_tokens, retry_count, cancelled_by_user, context_exceeded, \
      error_type, error_code, error_message, 1 FROM mimo_model_usage";
+const OTHERS_MODEL: &str = "SELECT 'others', 'ot:' || id, 'ot:' || session_id, model_id, \
+     'ot:' || provider_id, agent, status, started_at, duration_ms, time_to_first_token_ms, \
+     input_tokens, output_tokens, reasoning_tokens, cache_read_input_tokens, \
+     cache_creation_input_tokens, retry_count, cancelled_by_user, context_exceeded, \
+     error_type, error_code, error_message, 1 FROM others_model_usage";
 
 // session 用 TEMP TABLE 而不是 VIEW：带命名空间前缀的 id 必须是真实列 + 索引，
 /// 否则 model_usage 与 session 的 join 用不上索引，7 万行会退化成几十秒。
@@ -113,6 +119,8 @@ const HM_SESSION_INSERT: &str = "INSERT INTO session(source,id,parent_id,directo
      SELECT 'hermes', 'hm:' || id, 'hm:' || parent_id, directory, title, task_type FROM hermes_session";
 const MM_SESSION_INSERT: &str = "INSERT INTO session(source,id,parent_id,directory,title,task_type)
      SELECT 'mimo', 'mm:' || id, 'mm:' || parent_id, directory, title, task_type FROM mimo_session";
+const OTHERS_SESSION_INSERT: &str = "INSERT INTO session(source,id,parent_id,directory,title,task_type)
+     SELECT 'others', 'ot:' || id, 'ot:' || parent_id, directory, title, task_type FROM others_session";
 
 // ZCode 早期用量（model_usage 表出现之前）：从 message.data / part.data 物化到索引库，
 // 与实时行同属 'zcode' 源、共用 'zc:' 命名空间前缀（session 直接复用 zc.session）。
@@ -130,6 +138,7 @@ const AG_TOOL: &str = "SELECT 'antigravity', tool_name, status, started_at, dura
 const CX_TOOL: &str = "SELECT 'codex', tool_name, status, started_at, duration_ms FROM codex_tool_usage";
 const HM_TOOL: &str = "SELECT 'hermes', tool_name, status, started_at, duration_ms FROM hermes_tool_usage";
 const MM_TOOL: &str = "SELECT 'mimo', tool_name, status, started_at, duration_ms FROM mimo_tool_usage";
+const OTHERS_TOOL: &str = "SELECT 'others', tool_name, status, started_at, duration_ms FROM others_tool_usage";
 
 /// zcode 库不存在时用它顶上，让两个分支的视图结构保持一致（空表）。
 const EMPTY_ZCODE_SCHEMA: &str = "
@@ -167,6 +176,7 @@ pub fn open_query(
     codex::ensure_tables(&conn)?;
     hermes::ensure_tables(&conn)?;
     mimo::ensure_tables(&conn)?;
+    crate::others::ensure_tables(&conn)?;
     attach_zcode(&conn, zcode_path)?;
 
     // session 物化成临时表（约 3 千行）：命名空间 id 作为真实主键，join 才走索引。
@@ -181,7 +191,7 @@ pub fn open_query(
     .map_err(|e| AppError::Unavailable(format!("创建会话查询面失败: {e}")))?;
     match filter {
         SourceFilter::All => conn.execute_batch(&format!(
-            "{ZC_SESSION_INSERT}; {CX_SESSION_INSERT}; {DSH_SESSION_INSERT}; {CLAUDE_SESSION_INSERT}; {AG_SESSION_INSERT}; {HM_SESSION_INSERT}; {MM_SESSION_INSERT};"
+            "{ZC_SESSION_INSERT}; {CX_SESSION_INSERT}; {DSH_SESSION_INSERT}; {CLAUDE_SESSION_INSERT}; {AG_SESSION_INSERT}; {HM_SESSION_INSERT}; {MM_SESSION_INSERT}; {OTHERS_SESSION_INSERT};"
         )),
         SourceFilter::Zcode => conn.execute_batch(ZC_SESSION_INSERT),
         SourceFilter::Codex => conn.execute_batch(CX_SESSION_INSERT),
@@ -190,6 +200,7 @@ pub fn open_query(
         SourceFilter::Antigravity => conn.execute_batch(AG_SESSION_INSERT),
         SourceFilter::Hermes => conn.execute_batch(HM_SESSION_INSERT),
         SourceFilter::Mimo => conn.execute_batch(MM_SESSION_INSERT),
+        SourceFilter::Others => conn.execute_batch(OTHERS_SESSION_INSERT),
     }
     .map_err(|e| AppError::Unavailable(format!("填充会话查询面失败: {e}")))?;
 
@@ -198,8 +209,8 @@ pub fn open_query(
     let zc_tool = format!("{ZC_TOOL} UNION ALL {ZH_TOOL}");
     let (model, tool) = match filter {
         SourceFilter::All => (
-            format!("{zc_model} UNION ALL {CX_MODEL} UNION ALL {DSH_MODEL} UNION ALL {CLAUDE_MODEL} UNION ALL {AG_MODEL} UNION ALL {HM_MODEL} UNION ALL {MM_MODEL}"),
-            format!("{zc_tool} UNION ALL {CX_TOOL} UNION ALL {DSH_TOOL} UNION ALL {CLAUDE_TOOL} UNION ALL {AG_TOOL} UNION ALL {HM_TOOL} UNION ALL {MM_TOOL}"),
+            format!("{zc_model} UNION ALL {CX_MODEL} UNION ALL {DSH_MODEL} UNION ALL {CLAUDE_MODEL} UNION ALL {AG_MODEL} UNION ALL {HM_MODEL} UNION ALL {MM_MODEL} UNION ALL {OTHERS_MODEL}"),
+            format!("{zc_tool} UNION ALL {CX_TOOL} UNION ALL {DSH_TOOL} UNION ALL {CLAUDE_TOOL} UNION ALL {AG_TOOL} UNION ALL {HM_TOOL} UNION ALL {MM_TOOL} UNION ALL {OTHERS_TOOL}"),
         ),
         SourceFilter::Zcode => (zc_model, zc_tool),
         SourceFilter::Codex => (CX_MODEL.to_string(), CX_TOOL.to_string()),
@@ -208,6 +219,7 @@ pub fn open_query(
         SourceFilter::Antigravity => (AG_MODEL.to_string(), AG_TOOL.to_string()),
         SourceFilter::Hermes => (HM_MODEL.to_string(), HM_TOOL.to_string()),
         SourceFilter::Mimo => (MM_MODEL.to_string(), MM_TOOL.to_string()),
+        SourceFilter::Others => (OTHERS_MODEL.to_string(), OTHERS_TOOL.to_string()),
     };
     conn.execute_batch(&format!(
         "CREATE TEMP VIEW model_usage({MODEL_COLUMNS}) AS {model};
@@ -243,6 +255,7 @@ pub fn open_index_query(
     codex::ensure_tables(&conn)?;
     hermes::ensure_tables(&conn)?;
     mimo::ensure_tables(&conn)?;
+    crate::others::ensure_tables(&conn)?;
 
     conn.execute_batch(
         "CREATE TEMP TABLE session(
@@ -254,7 +267,7 @@ pub fn open_index_query(
     .map_err(|e| AppError::Unavailable(format!("创建会话查询面失败: {e}")))?;
     match filter {
         SourceFilter::All => conn.execute_batch(&format!(
-            "{ZL_SESSION_INSERT}; {CX_SESSION_INSERT}; {DSH_SESSION_INSERT}; {CLAUDE_SESSION_INSERT}; {AG_SESSION_INSERT}; {HM_SESSION_INSERT}; {MM_SESSION_INSERT};"
+            "{ZL_SESSION_INSERT}; {CX_SESSION_INSERT}; {DSH_SESSION_INSERT}; {CLAUDE_SESSION_INSERT}; {AG_SESSION_INSERT}; {HM_SESSION_INSERT}; {MM_SESSION_INSERT}; {OTHERS_SESSION_INSERT};"
         )),
         SourceFilter::Zcode => conn.execute_batch(ZL_SESSION_INSERT),
         SourceFilter::Codex => conn.execute_batch(CX_SESSION_INSERT),
@@ -263,6 +276,7 @@ pub fn open_index_query(
         SourceFilter::Antigravity => conn.execute_batch(AG_SESSION_INSERT),
         SourceFilter::Hermes => conn.execute_batch(HM_SESSION_INSERT),
         SourceFilter::Mimo => conn.execute_batch(MM_SESSION_INSERT),
+        SourceFilter::Others => conn.execute_batch(OTHERS_SESSION_INSERT),
     }
     .map_err(|e| AppError::Unavailable(format!("填充会话查询面失败: {e}")))?;
 
@@ -293,8 +307,8 @@ pub fn open_index_query(
     let zc_tool_s = format!("{ZL_TOOL_SESS} UNION ALL {ZH_TOOL_SESS}");
     let (model, tool_s) = match filter {
         SourceFilter::All => (
-            format!("{zc_model} UNION ALL {CX_MODEL} UNION ALL {DSH_MODEL} UNION ALL {cc_model} UNION ALL {AG_MODEL} UNION ALL {HM_MODEL} UNION ALL {MM_MODEL}"),
-            format!("{zc_tool_s} UNION ALL {CX_TOOL_SESS} UNION ALL {DSH_TOOL_SESS} UNION ALL {CLAUDE_TOOL_SESS} UNION ALL {AG_TOOL_SESS} UNION ALL {HM_TOOL_SESS} UNION ALL {MM_TOOL_SESS}"),
+            format!("{zc_model} UNION ALL {CX_MODEL} UNION ALL {DSH_MODEL} UNION ALL {cc_model} UNION ALL {AG_MODEL} UNION ALL {HM_MODEL} UNION ALL {MM_MODEL} UNION ALL {OTHERS_MODEL}"),
+            format!("{zc_tool_s} UNION ALL {CX_TOOL_SESS} UNION ALL {DSH_TOOL_SESS} UNION ALL {CLAUDE_TOOL_SESS} UNION ALL {AG_TOOL_SESS} UNION ALL {HM_TOOL_SESS} UNION ALL {MM_TOOL_SESS} UNION ALL {OTHERS_TOOL_SESS}"),
         ),
         SourceFilter::Zcode => (zc_model, zc_tool_s),
         SourceFilter::Codex => (CX_MODEL.to_string(), CX_TOOL_SESS.to_string()),
@@ -303,6 +317,7 @@ pub fn open_index_query(
         SourceFilter::Antigravity => (AG_MODEL.to_string(), AG_TOOL_SESS.to_string()),
         SourceFilter::Hermes => (HM_MODEL.to_string(), HM_TOOL_SESS.to_string()),
         SourceFilter::Mimo => (MM_MODEL.to_string(), MM_TOOL_SESS.to_string()),
+        SourceFilter::Others => (OTHERS_MODEL.to_string(), OTHERS_TOOL_SESS.to_string()),
     };
     conn.execute_batch(&format!(
         "CREATE TEMP VIEW model_usage({MODEL_COLUMNS}) AS {model};

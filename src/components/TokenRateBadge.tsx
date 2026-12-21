@@ -84,6 +84,7 @@ export function TokenRateBadge({
 }) {
   // 显示快照与环归零严格同步：在 120ms 闭环动画走满 100% 的那一刻才切换显示的数字
   const [displayRate, setDisplayRate] = useState<TokenRate | null>(rate);
+  const [showAllSources, setShowAllSources] = useState(false);
   const latestRateRef = useRef<TokenRate | null>(rate);
   latestRateRef.current = rate;
 
@@ -160,6 +161,88 @@ export function TokenRateBadge({
     (displayRate?.bySource ?? []).some((s) => s.source === "antigravity");
   const hasHermes = sourceRows.some((s) => s.id === "hermes" && s.available);
 
+  // 活跃优先：有贡献或在途的来源排前（按贡献降序），其余空闲来源折叠
+  const activeRows = useMemo(() => {
+    const order = new Map(SOURCE_ORDER.map((id, i) => [id, i]));
+    return sourceRows
+      .filter((s) => s.contribution > 0 || s.inFlight > 0)
+      .sort(
+        (a, b) =>
+          b.contribution - a.contribution ||
+          b.inFlight - a.inFlight ||
+          (order.get(a.id) ?? 99) - (order.get(b.id) ?? 99),
+      );
+  }, [sourceRows]);
+  const idleRows = useMemo(() => {
+    const order = new Map(SOURCE_ORDER.map((id, i) => [id, i]));
+    return sourceRows
+      .filter((s) => !(s.contribution > 0 || s.inFlight > 0))
+      .sort((a, b) => (order.get(a.id) ?? 99) - (order.get(b.id) ?? 99));
+  }, [sourceRows]);
+  // 只有 ≥2 个来源有实际贡献时才显示头部迷你构成条；纯在途（0 贡献）不触发
+  const activeContributors = activeRows.filter((s) => s.contribution > 0);
+
+  const renderSourceRow = (s: (typeof sourceRows)[number]) => {
+    const share = compositionTotal > 0 ? s.contribution / compositionTotal : 0;
+    const isHermesBucket =
+      s.id === "hermes" && s.available && s.contribution <= 0 && s.inFlight === 0;
+    const idle = s.contribution <= 0 && s.inFlight <= 0;
+    const valueText = isHermesBucket
+      ? "—"
+      : s.available
+        ? s.contribution > 0
+          ? fmtSpeed(s.contribution)
+          : "0.0"
+        : "—";
+    const shareText = isHermesBucket
+      ? "小时桶"
+      : !s.available
+        ? "未接入"
+        : s.inFlight > 0 && s.contribution <= 0
+          ? `${s.inFlight} 在途`
+          : share > 0
+            ? s.inFlight > 0
+              ? `${(share * 100).toFixed(1)}% · +${s.inFlight}`
+              : `${(share * 100).toFixed(1)}%`
+            : "—";
+    return (
+      <div key={s.id} className="flex h-[26px] items-center gap-2 px-2">
+        <span
+          aria-hidden
+          className="size-[6px] shrink-0 rounded-full"
+          style={{
+            background: idle ? "transparent" : s.color,
+            boxShadow: idle ? `inset 0 0 0 1px ${s.color}` : undefined,
+          }}
+        />
+        <span
+          className={cn(
+            "min-w-0 flex-1 truncate text-[11px] leading-none",
+            idle ? "text-muted-foreground" : "text-foreground/90",
+          )}
+        >
+          {s.label}
+        </span>
+        <span
+          className={cn(
+            "w-[42px] shrink-0 text-right font-mono text-[12.5px] leading-none font-medium tabular-nums",
+            idle ? "text-muted-foreground" : "text-foreground",
+          )}
+        >
+          {valueText}
+        </span>
+        <span
+          className={cn(
+            "w-[62px] shrink-0 whitespace-nowrap text-right font-mono text-[10px] leading-none tabular-nums",
+            idle ? "text-muted-foreground/70" : "text-muted-foreground",
+          )}
+        >
+          {shareText}
+        </span>
+      </div>
+    );
+  };
+
   // 分项分母用分项之和（= 总速度）；用它算占比，堆叠条永远正好铺满
   const compositionTotal = sourceRows.reduce((sum, s) => sum + s.contribution, 0);
   // 只选一个来源时没有横向比较的必要，来源卡改成一行，避免右侧大片留白
@@ -168,7 +251,6 @@ export function TokenRateBadge({
   const trackRef = useRef<HTMLDivElement>(null);
   const countdownRef = useRef<HTMLSpanElement>(null);
   const ringRef = useRef<SVGPathElement>(null);
-  const barRef = useRef<HTMLDivElement>(null);
   const [size, setSize] = useState({ w: 0, h: 0 });
 
   // 动画状态机（全部存于 ref，不触发 React 重渲染）
@@ -250,10 +332,6 @@ export function TokenRateBadge({
         );
         ring.setAttribute("data-p", clamped.toFixed(4));
       }
-      const bar = barRef.current;
-      if (bar) {
-        bar.style.width = `${(clamped * 100).toFixed(2)}%`;
-      }
       if (countdownRef.current && countdownRef.current.textContent !== cdText) {
         countdownRef.current.textContent = cdText;
       }
@@ -326,19 +404,45 @@ export function TokenRateBadge({
   }, [dataUpdatedAt, intervalMs, size.w, size.h]);
 
   const d = buildTopMidPillPath(size.w, size.h, 1);
+  // 活跃优先后弹窗不再按旧版 8 列卡片留 496px 宽：单活跃源 360px，多活跃源 380px
+  const popupWidth = activeRows.length >= 2 ? "w-[380px]" : "w-[360px]";
 
   return (
     // 大卡片用不透明底：HintCard 默认的半透明 + 毛玻璃会让底下的图表文字透出来
     <Hint
-      className={cn(sourceRows.length >= 5 ? "w-[496px]" : "w-[432px]", "bg-popover p-4")}
+      className={cn(popupWidth, "bg-popover p-4")}
       content={
         <div className="text-popover-foreground">
-          {/* 标题行：名称 + 采样状态 */}
+          {/* 标题行：名称 +（多活跃源时）迷你构成条 + 采样状态 */}
           <div className="flex items-center justify-between gap-3">
-            <span className="text-[11px] font-medium tracking-[0.06em] text-muted-foreground">
-              实时 Token 速度
-            </span>
-            <span className="inline-flex items-center gap-1.5 text-[11px] text-muted-foreground">
+            <div className="flex min-w-0 items-center gap-2.5">
+              <span className="truncate text-[11px] font-medium tracking-[0.06em] text-muted-foreground">
+                实时 Token 速度
+              </span>
+              {activeContributors.length >= 2 && (
+                <span
+                  aria-hidden
+                  className="flex h-1 w-[72px] shrink-0 gap-[2px] overflow-hidden rounded-full bg-[var(--cds-segmented-track)]"
+                >
+                  {activeContributors.map((s) => {
+                    const share = compositionTotal > 0 ? s.contribution / compositionTotal : 0;
+                    if (share <= 0) return null;
+                    return (
+                      <span
+                        key={s.id}
+                        className="h-full rounded-full transition-[width] duration-500 ease-out"
+                        style={{
+                          width: `${share * 100}%`,
+                          minWidth: 2,
+                          background: s.color,
+                        }}
+                      />
+                    );
+                  })}
+                </span>
+              )}
+            </div>
+            <span className="inline-flex shrink-0 items-center gap-1.5 text-[11px] text-muted-foreground">
               <span
                 className={cn(
                   "size-[5px] rounded-full",
@@ -364,13 +468,23 @@ export function TokenRateBadge({
               <span className="text-[10px] text-muted-foreground">tok/s</span>
             </div>
             {displayRate && (
-              <div className="pb-0.5 text-right text-[10px] leading-[1.5] text-muted-foreground">
-                <div>
-                  最近 {effectiveWindowSec} 秒{rateWindowMode === "auto" ? "（自动）" : ""}
+              <div className="flex items-end gap-4 pb-0.5">
+                <div className="flex flex-col gap-1">
+                  <span className="text-[10px] leading-none text-muted-foreground">窗口</span>
+                  <span className="whitespace-nowrap text-[11px] leading-none tabular-nums">
+                    {effectiveWindowSec} 秒
+                    {rateWindowMode === "auto" && (
+                      <span className="ml-1 text-[10px] text-muted-foreground">自动</span>
+                    )}
+                  </span>
                 </div>
-                <div>
-                  {displayRate.requests} 请求 · {displayRate.sessions} 会话
-                  {inFlightRequests > 0 ? ` · ${inFlightRequests} 在途` : ""}
+                <div className="flex flex-col gap-1">
+                  <span className="text-[10px] leading-none text-muted-foreground">请求</span>
+                  <span className="text-[11px] leading-none tabular-nums">{displayRate.requests}</span>
+                </div>
+                <div className="flex flex-col gap-1">
+                  <span className="text-[10px] leading-none text-muted-foreground">会话</span>
+                  <span className="text-[11px] leading-none tabular-nums">{displayRate.sessions}</span>
                 </div>
               </div>
             )}
@@ -401,119 +515,28 @@ export function TokenRateBadge({
 
           {displayRate ? (
             <>
-              {/* 来源构成：一条堆叠比例条 + 三列等宽来源卡（填满横向空间） */}
-              <div className="mt-3.5">
-                <div className="flex h-[8px] gap-[2px] overflow-hidden rounded-full bg-[var(--cds-segmented-track)]">
-                  {sourceRows.map((s) => {
-                    const share = compositionTotal > 0 ? s.contribution / compositionTotal : 0;
-                    if (share <= 0) return null;
-                    return (
-                      <span
-                        key={s.id}
-                        className="h-full rounded-full transition-[width] duration-500 ease-out"
-                        style={{
-                          width: `${share * 100}%`,
-                          minWidth: 2,
-                          background: s.color,
-                        }}
-                      />
-                    );
-                  })}
-                </div>
-
-                <div
-                  className="mt-2 grid overflow-hidden rounded-lg border border-border/50"
-                  style={{
-                    gridTemplateColumns: `repeat(${sourceRows.length}, minmax(0, 1fr))`,
-                  }}
-                >
-                  {sourceRows.map((s, i) => {
-                    const share = compositionTotal > 0 ? s.contribution / compositionTotal : 0;
-                    const isHermesBucket =
-                      s.id === "hermes" && s.available && s.contribution <= 0 && s.inFlight === 0;
-                    const idle = s.contribution <= 0 && s.inFlight === 0;
-                    const valueText = isHermesBucket
-                      ? "—"
-                      : s.available
-                        ? s.contribution > 0
-                          ? fmtSpeed(s.contribution)
-                          : "0.0"
-                        : "—";
-                    const shareText = isHermesBucket
-                      ? "小时桶"
-                      : !s.available
-                        ? "未接入"
-                        : s.inFlight > 0 && s.contribution <= 0
-                          ? `${s.inFlight} 在途`
-                          : share > 0
-                            ? s.inFlight > 0
-                              ? `${(share * 100).toFixed(0)}% · +${s.inFlight}`
-                              : `${(share * 100).toFixed(1)}%`
-                            : "—";
-                    const dot = (
-                      <span
-                        aria-hidden
-                        className="size-[6px] shrink-0 rounded-full"
-                        style={{
-                          background: idle ? "transparent" : s.color,
-                          boxShadow: idle ? `inset 0 0 0 1px ${s.color}` : undefined,
-                        }}
-                      />
-                    );
-                    const label = (
-                      <span
-                        className={cn(
-                          "truncate text-[11px] leading-none",
-                          idle ? "text-muted-foreground" : "text-foreground/90",
-                        )}
-                      >
-                        {s.label}
+              {/* 来源列表：活跃优先（完整名称 + 数值 + 占比），空闲折叠 */}
+              <div className="mt-3.5 divide-y divide-border/40 overflow-hidden rounded-lg border border-border/50">
+                {singleSource ? sourceRows.map(renderSourceRow) : activeRows.map(renderSourceRow)}
+                {!singleSource && idleRows.length > 0 && (
+                  <>
+                    <div className="flex h-[26px] items-center gap-2 bg-accent/20 px-2 text-[10.5px] text-muted-foreground">
+                      <span>
+                        {activeRows.length === 0
+                          ? `全部 ${sourceRows.length} 个来源空闲`
+                          : `其余 ${idleRows.length} 个来源空闲`}
                       </span>
-                    );
-                    return (
-                      <div
-                        key={s.id}
-                        className={cn("min-w-0 px-2.5 py-2", i > 0 && "border-l border-border/50")}
+                      <button
+                        type="button"
+                        onClick={() => setShowAllSources((v) => !v)}
+                        className="ml-auto rounded px-1.5 py-0.5 text-[10.5px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
                       >
-                        {singleSource ? (
-                          <div className="flex items-center gap-2">
-                            {dot}
-                            {label}
-                            <span
-                              className={cn(
-                                "ml-auto text-[16px] leading-none font-medium tabular-nums",
-                                idle ? "text-muted-foreground" : "text-foreground",
-                              )}
-                            >
-                              {valueText}
-                            </span>
-                            <span className="min-w-10 shrink-0 whitespace-nowrap text-right text-[10px] leading-none tabular-nums text-muted-foreground">
-                              {shareText}
-                            </span>
-                          </div>
-                        ) : (
-                          <>
-                            <div className="flex items-center gap-1.5">
-                              {dot}
-                              {label}
-                            </div>
-                            <div
-                              className={cn(
-                                "mt-1.5 text-[16px] leading-none font-medium tabular-nums",
-                                idle ? "text-muted-foreground" : "text-foreground",
-                              )}
-                            >
-                              {valueText}
-                            </div>
-                            <div className="mt-1 text-[10px] leading-none tabular-nums text-muted-foreground">
-                              {shareText}
-                            </div>
-                          </>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
+                        {showAllSources ? "收起" : "显示全部"}
+                      </button>
+                    </div>
+                    {showAllSources && idleRows.map(renderSourceRow)}
+                  </>
+                )}
               </div>
 
               {/* 辅助指标：一条四列数据带，比 2×2 大格更紧凑 */}
@@ -584,37 +607,24 @@ export function TokenRateBadge({
                 </div>
               )}
 
-              {/* 刷新进度与采样信息 */}
-              <div className="mt-2.5 border-t border-border/50 pt-2">
-                <div className="flex items-baseline justify-between text-[11px] text-muted-foreground">
-                  <span>下次刷新</span>
+              {/* 采样信息与倒计时（进度由顶栏描边环表达，弹窗内不再重复一条满宽进度条） */}
+              <div className="mt-2.5 flex items-baseline justify-between gap-2 border-t border-border/50 pt-2 text-[10px] text-muted-foreground/80">
+                <span className="truncate">
+                  采样 {fmtTimestamp(displayRate.sampledAt)} · 每 {refreshSec} 秒刷新
+                </span>
+                <span className="shrink-0 whitespace-nowrap">
+                  下次刷新{" "}
                   <span ref={countdownRef} className="tabular-nums text-popover-foreground">
                     {refreshSec}.0s
                   </span>
-                </div>
-                <div
-                  aria-hidden
-                  className="mt-1 h-[2px] w-full overflow-hidden rounded-full bg-border/50"
-                >
-                  <div
-                    ref={barRef}
-                    className="h-full rounded-full bg-[var(--cds-clay)]/70"
-                    style={{ width: "0%" }}
-                  />
-                </div>
-                <div className="mt-1.5 flex items-baseline justify-between text-[10px] text-muted-foreground/80">
-                  <span>采样 {fmtTimestamp(displayRate.sampledAt)}</span>
-                  <span>
-                    窗口 {effectiveWindowSec}s{rateWindowMode === "auto" ? " · 自动" : ""}
-                  </span>
-                </div>
+                </span>
               </div>
 
               <p className="mt-1.5 text-[10px] leading-relaxed text-muted-foreground/80">
-                分项 = 来源输出 ÷ 全体忙碌并集；合计 = 总速度，输入不计入。
-                {hasAgTiming ? " Antigravity 首 token 含思考阶段，解码速度口径与其他来源不同。" : ""}
-                {hasHermes ? " Hermes 按小时桶归档，不计入实时速度。" : ""}
-                {showEstimated ? " 带 ~ 为因果时长加权在途估算，落库后自动替换为实测值。" : ""}
+                分项 = 输出 ÷ 忙碌并集；输入不计入。
+                {hasHermes ? " Hermes 小时桶归档。" : ""}
+                {hasAgTiming ? " Antigravity 首 token 含思考。" : ""}
+                {showEstimated ? " 带 ~ 为在途估算。" : ""}
               </p>
             </>
           ) : (
@@ -738,14 +748,16 @@ function StatCell({
 }) {
   return (
     <div className="min-w-0 px-1.5 py-2">
-      <div className="text-[11px] leading-none text-muted-foreground">{label}</div>
-      <div className="mt-1 flex items-baseline gap-0.5 whitespace-nowrap">
-        <span className="text-[12px] leading-none font-medium tabular-nums text-popover-foreground">
+      <div className="text-[10.5px] leading-none text-muted-foreground">{label}</div>
+      <div className="mt-1.5 flex items-baseline gap-1 whitespace-nowrap">
+        <span className="text-[12.5px] leading-none font-medium tabular-nums text-popover-foreground">
           {value}
         </span>
         {unit && <span className="text-[10px] leading-none text-muted-foreground">{unit}</span>}
       </div>
-      {sub && <div className="mt-0.5 truncate text-[10px] leading-none text-muted-foreground/70">{sub}</div>}
+      {sub && (
+        <div className="mt-1 truncate text-[10px] leading-none text-muted-foreground">{sub}</div>
+      )}
     </div>
   );
 }

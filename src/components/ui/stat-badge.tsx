@@ -13,6 +13,7 @@ export type BadgeTone =
   | "codex"
   | "hermes"
   | "mimo"
+  | "others"
   | "muted";
 
 const TONES: Record<BadgeTone, string> = {
@@ -28,6 +29,7 @@ const TONES: Record<BadgeTone, string> = {
   codex: "bg-src-codex-soft text-src-codex-text border-src-codex-border",
   hermes: "bg-src-hermes-soft text-src-hermes-text border-src-hermes-border",
   mimo: "bg-src-mimo-soft text-src-mimo-text border-src-mimo-border",
+  others: "bg-src-others-soft text-src-others-text border-src-others-border",
   muted: "bg-muted text-muted-foreground border-transparent",
 };
 

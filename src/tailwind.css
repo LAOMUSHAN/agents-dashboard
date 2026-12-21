@@ -135,6 +135,11 @@
   --color-src-mimo-soft: var(--src-mimo-soft);
   --color-src-mimo-border: var(--src-mimo-border);
 
+  --color-src-others: var(--src-others);
+  --color-src-others-text: var(--src-others-text);
+  --color-src-others-soft: var(--src-others-soft);
+  --color-src-others-border: var(--src-others-border);
+
   /* 兼容旧工具类名 */
   --color-dsh: var(--src-dsh);
   --color-dsh-text: var(--src-dsh-text);
@@ -188,7 +193,7 @@
   }
 }
 
-/* 五色融合圆点（「全部」聚合源标识） */
+/* 多色融合圆点（「全部」聚合源标识） */
 .source-dot-all {
   background: conic-gradient(
     from 210deg,
@@ -199,6 +204,7 @@
     var(--src-dsh),
     var(--src-codex),
     var(--src-zcode),
+    var(--src-others),
     var(--src-claude)
   );
 }

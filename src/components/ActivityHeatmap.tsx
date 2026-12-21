@@ -65,6 +65,37 @@ const DOW_CN = ["日", "一", "二", "三", "四", "五", "六"];
 const LEVELS = ["bg-muted/45", "bg-clay/30", "bg-clay/50", "bg-clay/75", "bg-clay"];
 const LEVEL_ALPHA_DARK = [0, 0.34, 0.56, 0.78, 1];
 const LEVEL_ALPHA_LIGHT = [0, 0.28, 0.48, 0.74, 0.96];
+/** Others 纯时段的中性灰阶（不参与色相；只保留「有调用」的强度信号） */
+const NEUTRAL_ALPHA_DARK = [0, 0.14, 0.26, 0.38, 0.52];
+const NEUTRAL_ALPHA_LIGHT = [0, 0.16, 0.28, 0.4, 0.52];
+
+/**
+ * 拆出 Others：它只计入总量、悬停卡与下钻，不参与热力图的色相融合。
+ * clean 为去掉 Others 后的来源占比（用于 OKLab 融合）；othersShare 为 Others 占比。
+ */
+function splitOthers(bySource?: Record<string, number>): {
+  clean?: Record<string, number>;
+  othersShare: number;
+} {
+  if (!bySource) return { clean: undefined, othersShare: 0 };
+  let total = 0;
+  let others = 0;
+  const clean: Record<string, number> = {};
+  for (const [k, v] of Object.entries(bySource)) {
+    if (v <= 0) continue;
+    total += v;
+    if (k === "others") others += v;
+    else clean[k] = v;
+  }
+  return {
+    clean: Object.keys(clean).length > 0 ? clean : undefined,
+    othersShare: total > 0 ? others / total : 0,
+  };
+}
+
+function stripOthersForColor(bySource?: Record<string, number>): Record<string, number> | undefined {
+  return splitOthers(bySource).clean;
+}
 const GRID_COLS = "84px repeat(24, minmax(0, 1fr)) 72px 54px";
 const HOUR_VIEW_OPTIONS = [
   { value: "hour", label: "按小时" },
@@ -150,7 +181,7 @@ function sortedSourceBreakdown(bySource?: Record<string, number>) {
   return entries.map(([id, value]) => ({
     id,
     label: sourceLabel(id),
-    color: sourceColorVar(id),
+    color: id === "others" ? "var(--cds-text-muted)" : sourceColorVar(id),
     value,
     share: value / total,
   }));
@@ -161,13 +192,22 @@ function SourceLegend({ sources }: { sources: string[] }) {
   return (
     <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-muted-foreground">
       {sources.map((id) => (
-        <span key={id} className="inline-flex items-center gap-1.5">
+        <span
+          key={id}
+          className="inline-flex items-center gap-1.5"
+          title={id === "others" ? "Others 仅计入总量，不参与热力图着色" : undefined}
+        >
           <span
             aria-hidden
             className="size-2 rounded-full"
-            style={{ background: sourceColorVar(id) }}
+            style={{
+              background: id === "others" ? "var(--cds-text-muted)" : sourceColorVar(id),
+            }}
           />
           {sourceLabel(id)}
+          {id === "others" && (
+            <span className="text-[9.5px] text-muted-foreground/60">仅计入总量</span>
+          )}
         </span>
       ))}
     </div>
@@ -191,7 +231,7 @@ function Legend({ cap }: { cap?: number }) {
       className="w-[270px]"
       content={
         <HintText title="色阶与融合口径">
-          深浅按区间内非零小时的 P90 归一化（{fmtTokens(cap)} Token）；多来源时段按各 Agent 的 Token 占比做 OKLab 柔焦融合。
+          深浅按区间内非零小时的 P90 归一化（{fmtTokens(cap)} Token）；多来源时段按各 Agent 的 Token 占比做 OKLab 柔焦融合，Others 仅计入总量、不参与着色。
         </HintText>
       }
     >
@@ -396,11 +436,16 @@ function HeatCellButton({
   onLeave: () => void;
 }) {
   const alpha = (theme === "dark" ? LEVEL_ALPHA_DARK : LEVEL_ALPHA_LIGHT)[levelIdx] ?? 0;
+  const neutralAlpha = (theme === "dark" ? NEUTRAL_ALPHA_DARK : NEUTRAL_ALPHA_LIGHT)[levelIdx] ?? 0;
+  const { clean, othersShare } = splitOthers(base.bySource);
+  const pureOthers = levelIdx > 0 && !clean && othersShare > 0;
   // 多层 2D 极光渐变先以满不透明度合成，再由独立填充层统一做 opacity 缩放，避免角部叠加强度漂移
   const bg =
-    levelIdx > 0
-      ? buildOklabCssGradient(base.bySource, theme, { alpha: 1, direction: "to top" })
+    levelIdx > 0 && clean
+      ? buildOklabCssGradient(clean, theme, { alpha: 1, direction: "to top" })
       : null;
+  // Others 不参与着色：混合格按非 Others 占比减弱亮度，避免 90% Others 的格被满强度染成别源颜色
+  const fillAlpha = alpha * (1 - 0.7 * othersShare);
 
   return (
     <button
@@ -410,7 +455,7 @@ function HeatCellButton({
       aria-pressed={pinned}
       className={cn(
         "heat-cell heat-cell-in relative w-full overflow-hidden rounded-[3px] outline-none transition-transform duration-150 hover:z-10 hover:scale-[1.12] focus-visible:z-10 focus-visible:ring-2 focus-visible:ring-clay/50",
-        !bg && LEVELS[levelIdx],
+        !bg && !pureOthers && LEVELS[levelIdx],
         pinned && "ring-2 ring-clay/70",
       )}
       style={{
@@ -427,7 +472,14 @@ function HeatCellButton({
         <span
           aria-hidden
           className="pointer-events-none absolute inset-0 rounded-[3px]"
-          style={{ background: bg, opacity: alpha }}
+          style={{ background: bg, opacity: fillAlpha }}
+        />
+      )}
+      {pureOthers && (
+        <span
+          aria-hidden
+          className="pointer-events-none absolute inset-0 rounded-[3px]"
+          style={{ background: "var(--cds-text-muted)", opacity: neutralAlpha }}
         />
       )}
     </button>
@@ -460,10 +512,13 @@ function VolumeBar({
 }) {
   // 与「用量明细 / 请求日志」同一套 barScale(asinh) 压缩；标尺取整个所选范围的最大日 Token
   const pct = value > 0 && max > 0 ? barScale(value, max) * 100 : 0;
+  const { clean, othersShare } = splitOthers(bySource);
+  const pureOthers = pct > 0 && !clean && othersShare > 0;
   const bg =
-    pct > 0
-      ? buildOklabCssGradient(bySource, theme, { alpha: 0.94, direction: "to right" })
+    pct > 0 && clean
+      ? buildOklabCssGradient(clean, theme, { alpha: 0.94, direction: "to right" })
       : null;
+  const fillOpacity = 1 - 0.7 * othersShare;
   const track = (e: { currentTarget: HTMLElement }) => e.currentTarget.firstElementChild;
   return (
     <button
@@ -485,11 +540,17 @@ function VolumeBar({
         )}
       >
         <span
-          className={cn("heat-volume absolute inset-y-0 left-0 rounded-full", !bg && "bg-clay")}
+          className={cn(
+            "heat-volume absolute inset-y-0 left-0 rounded-full",
+            !bg && !pureOthers && "bg-clay",
+          )}
           style={{
             width: `${pct}%`,
             animationDelay: `${delay}ms`,
-            ...(bg ? { background: bg } : undefined),
+            ...(bg ? { background: bg, opacity: fillOpacity } : undefined),
+            ...(pureOthers
+              ? { background: "var(--cds-text-muted)", opacity: 0.5 }
+              : undefined),
           }}
         />
       </span>
@@ -522,7 +583,7 @@ function HourBars({
         key: tip(hour, tokens).cellKey,
         label: pad2(hour),
         total: tokens,
-        bySource: sources[hour],
+        bySource: stripOthersForColor(sources[hour]),
         peakLabel: fmtTokens(tokens),
       })),
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -583,7 +644,7 @@ function DailyBars({
           label: fmtDay(key),
           axisMeta: describeAxisBucket(key),
           total: tokens,
-          bySource: daySources.get(key),
+          bySource: stripOthersForColor(daySources.get(key)),
           peakLabel: fmtTokens(tokens),
         };
       }),
@@ -1285,10 +1346,13 @@ export function ActivityHeatmap({
                       {agg.hourTotals.map((tokens, hour) => {
                         const base = totalTip(hour, tokens);
                         const h = agg.maxHour > 0 ? Math.max(2, (tokens / agg.maxHour) * 24) : 2;
-                        const barAlpha = hour === agg.peakHour ? 1 : 0.78;
+                        const split = splitOthers(agg.hourSources[hour]);
+                        const pureOthers = tokens > 0 && !split.clean && split.othersShare > 0;
+                        const barAlpha =
+                          (hour === agg.peakHour ? 1 : 0.78) * (1 - 0.7 * split.othersShare);
                         const barBg =
-                          tokens > 0
-                            ? buildOklabCssGradient(agg.hourSources[hour], theme, {
+                          tokens > 0 && split.clean
+                            ? buildOklabCssGradient(split.clean, theme, {
                                 alpha: 1,
                                 direction: "to top",
                               })
@@ -1310,7 +1374,9 @@ export function ActivityHeatmap({
                             <span
                               className={cn(
                                 "relative w-full overflow-hidden rounded-t-[2px] transition-[height,background-color,filter] duration-200 group-hover:brightness-110",
-                                !barBg && (tokens === 0 ? "bg-muted/40" : hour === agg.peakHour ? "bg-clay" : "bg-clay/50"),
+                                !barBg &&
+                                  !pureOthers &&
+                                  (tokens === 0 ? "bg-muted/40" : hour === agg.peakHour ? "bg-clay" : "bg-clay/50"),
                                 pinned?.cellKey === base.cellKey && "ring-2 ring-clay/70",
                               )}
                               style={{ height: `${h}px` }}
@@ -1320,6 +1386,13 @@ export function ActivityHeatmap({
                                   aria-hidden
                                   className="pointer-events-none absolute inset-0"
                                   style={{ background: barBg, opacity: barAlpha }}
+                                />
+                              )}
+                              {pureOthers && (
+                                <span
+                                  aria-hidden
+                                  className="pointer-events-none absolute inset-0"
+                                  style={{ background: "var(--cds-text-muted)", opacity: 0.5 }}
                                 />
                               )}
                             </span>

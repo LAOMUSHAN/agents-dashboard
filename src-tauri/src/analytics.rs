@@ -1,6 +1,6 @@
 //! 高性能按源分区内存分析引擎。
 //!
-//! 将 7 个数据源（8 个表分区）的 `model_usage` 与 `tool_usage` 压缩成按 `started_at` 升序排列的
+//! 将 8 个数据源（9 个表分区）的 `model_usage` 与 `tool_usage` 压缩成按 `started_at` 升序排列的
 //! 定长内存数组常驻进程内（全量约 43 万请求 + 58 万工具 ≈ 50 MB）：
 //! - 每个源独立维护版本号：哪几个源没变动，刷新时完全不读 SQLite、不重载该分区；
 //! - 所有源都没变动且范围/价格未变时，常规刷新直接命中缓存快照，仅重算 30s 滑窗 `token_rate`（< 1 ms）；
@@ -21,7 +21,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-pub const PART_COUNT: usize = 8;
+pub const PART_COUNT: usize = 9;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
@@ -34,6 +34,7 @@ pub enum PartId {
     Antigravity = 5,
     Hermes = 6,
     Mimo = 7,
+    Others = 8,
 }
 
 impl PartId {
@@ -46,6 +47,7 @@ impl PartId {
         PartId::Antigravity,
         PartId::Hermes,
         PartId::Mimo,
+        PartId::Others,
     ];
 
     pub fn source(self) -> SourceId {
@@ -57,6 +59,7 @@ impl PartId {
             PartId::Antigravity => SourceId::Antigravity,
             PartId::Hermes => SourceId::Hermes,
             PartId::Mimo => SourceId::Mimo,
+            PartId::Others => SourceId::Others,
         }
     }
 
@@ -74,6 +77,7 @@ fn source_index(id: SourceId) -> usize {
         SourceId::Antigravity => 4,
         SourceId::Hermes => 5,
         SourceId::Mimo => 6,
+        SourceId::Others => 7,
     }
 }
 
@@ -85,7 +89,8 @@ fn source_from_index(idx: usize) -> SourceId {
         3 => SourceId::Claude,
         4 => SourceId::Antigravity,
         5 => SourceId::Hermes,
-        _ => SourceId::Mimo,
+        6 => SourceId::Mimo,
+        _ => SourceId::Others,
     }
 }
 
@@ -600,6 +605,7 @@ impl AnalyticsEngine {
                 PartitionData::empty(PartId::Antigravity),
                 PartitionData::empty(PartId::Hermes),
                 PartitionData::empty(PartId::Mimo),
+                PartitionData::empty(PartId::Others),
             ],
             zcode_sessions: SessionTable::default(),
             zcode_history_sess_hash: 0,
@@ -628,6 +634,7 @@ impl AnalyticsEngine {
             "antigravity" => &[PartId::Antigravity],
             "hermes" => &[PartId::Hermes],
             "mimo" => &[PartId::Mimo],
+            "others" => &[PartId::Others],
             _ => return None,
         };
         for &pid in target_parts {
@@ -884,8 +891,8 @@ impl AnalyticsEngine {
         let mut sum_savings_cny_usd = 0.0f64;
         let mut unpriced_models: BTreeSet<String> = BTreeSet::new();
 
-        // source_totals（未筛选，7 个源）
-        let mut src_totals = [(0i64, 0i64, 0i64); 7]; // (input, output, requests)
+        // source_totals（未筛选，8 个源）
+        let mut src_totals = [(0i64, 0i64, 0i64); 8]; // (input, output, requests)
 
         // trend (默认粒度：Hour 或 Day)
         let mut trend_map: HashMap<u32, TrendBucketAcc> = HashMap::new();
@@ -940,8 +947,8 @@ impl AnalyticsEngine {
         // latency: (src_idx, model_id) -> LatAcc
         let mut latency_map: HashMap<(usize, String), LatAcc> = HashMap::new();
 
-        // activity heatmap: (day_idx, hour) -> ([tokens; 7], total)
-        let mut heat_map: HashMap<(u32, u8), (i64, [i64; 7])> = HashMap::new();
+        // activity heatmap: (day_idx, hour) -> ([tokens; 8], total)
+        let mut heat_map: HashMap<(u32, u8), (i64, [i64; 8])> = HashMap::new();
 
         // tools: (src_idx, tool_name) -> ToolAcc
         let mut tool_map: HashMap<(usize, String), ToolAcc> = HashMap::new();
@@ -1062,7 +1069,7 @@ impl AnalyticsEngine {
 
                 // --- 活跃热力图（含所有状态、不要求 has_session）---
                 let row_total_tokens = r.input_tokens + r.output_tokens;
-                let hcell = heat_map.entry((rt.day_idx, rt.hour)).or_insert((0, [0; 7]));
+                let hcell = heat_map.entry((rt.day_idx, rt.hour)).or_insert((0, [0; 8]));
                 hcell.0 += row_total_tokens;
                 hcell.1[src_idx] += row_total_tokens;
 
@@ -1616,7 +1623,7 @@ impl AnalyticsEngine {
             let b = bucket_str(bidx).to_string();
             let mut by_source = BTreeMap::new();
             let mut sources_map = BTreeMap::new();
-            for s in 0..7 {
+            for s in 0..8 {
                 if !acc.source_seen[s] {
                     continue;
                 }
@@ -1764,7 +1771,7 @@ impl AnalyticsEngine {
             let b = self.time_cache.months[midx as usize].clone();
             let mut by_source = BTreeMap::new();
             let mut sources_map = BTreeMap::new();
-            for s in 0..7 {
+            for s in 0..8 {
                 if !acc.source_seen[s] {
                     continue;
                 }
@@ -1912,7 +1919,7 @@ impl AnalyticsEngine {
                 let cost_usd = a.cost_total - a.cost_cny_usd;
                 let cost_cny = a.cost_cny_usd * rate;
                 let mut by_source = BTreeMap::new();
-                for s in 0..7 {
+                for s in 0..8 {
                     if a.by_source[s] > 0 {
                         by_source.insert(source_from_index(s).as_str().to_string(), a.by_source[s]);
                     }
@@ -2141,7 +2148,7 @@ impl AnalyticsEngine {
         for ((didx, hour), (tokens, by_src)) in heat_map {
             let dm = &self.time_cache.days[didx as usize];
             let mut by_source = BTreeMap::new();
-            for s in 0..7 {
+            for s in 0..8 {
                 if by_src[s] > 0 {
                     by_source.insert(source_from_index(s).as_str().to_string(), by_src[s]);
                 }
@@ -2160,7 +2167,7 @@ impl AnalyticsEngine {
         let activity: Vec<HeatCell> = heat_sorted.into_values().collect();
 
         // source_totals
-        let mut source_totals: Vec<SourceTotal> = (0..7)
+        let mut source_totals: Vec<SourceTotal> = (0..8)
             .filter(|&s| src_totals[s].2 > 0)
             .map(|s| SourceTotal {
                 source: source_from_index(s).as_str().to_string(),
@@ -3057,6 +3064,10 @@ impl AnalyticsEngine {
             if !filter.includes(part.part_id.source()) {
                 continue;
             }
+            // Others 走请求日志独立的「Others 折叠区」（get_others_log），不进主对话分页
+            if part.part_id == PartId::Others {
+                continue;
+            }
             let n_roots = part.root_session_ids.len();
             if n_roots == 0 {
                 continue;
@@ -3454,7 +3465,7 @@ impl AnalyticsEngine {
         let mut decode_ms_total = 0i64;
         let mut sessions: HashSet<u64> = HashSet::new();
         let mut requests = 0i64;
-        let mut by_source: [Option<SourceAcc>; 7] = Default::default();
+        let mut by_source: [Option<SourceAcc>; 8] = Default::default();
 
         for part in &self.partitions {
             let src_id = part.part_id.source();
@@ -3589,7 +3600,7 @@ impl AnalyticsEngine {
                 oldest_ms: i64,
                 est_out: f64,
             }
-            let mut inf_by_src: [Option<InFlightAcc>; 7] = Default::default();
+            let mut inf_by_src: [Option<InFlightAcc>; 8] = Default::default();
             let mut est_in_flight_out = 0.0f64;
 
             for &(pidx, src_idx, inf) in &live_in_flight {
@@ -3656,7 +3667,7 @@ impl AnalyticsEngine {
         let active_secs = active_ms as f64 / 1000.0;
         let decode_secs = decode_ms_total as f64 / 1000.0;
 
-        // 0..7 已按 zcode → codex → dsh → claude → antigravity → hermes → mimo 固定顺序排列
+        // 0..8 已按 zcode → codex → dsh → claude → antigravity → hermes → mimo 固定顺序排列
         let mut by_source_vec = Vec::new();
         for (sidx, opt) in by_source.into_iter().enumerate() {
             if let Some(acc) = opt {
@@ -3825,7 +3836,7 @@ impl AnalyticsEngine {
             let b = self.bucket_string(bidx, buckets.grain).to_string();
             let mut by_source = BTreeMap::new();
             let mut sources_map = BTreeMap::new();
-            for s in 0..7 {
+            for s in 0..8 {
                 if !acc.source_seen[s] {
                     continue;
                 }
@@ -4450,17 +4461,17 @@ struct TrendBucketAcc {
     speed_dur: i64,
     decode_out: i64,
     decode_dur: i64,
-    source_seen: [bool; 7],
-    source_tokens: [i64; 7],
-    source_cost: [f64; 7],
-    source_speed_out: [i64; 7],
-    source_speed_dur: [i64; 7],
-    source_decode_out: [i64; 7],
-    source_decode_dur: [i64; 7],
-    source_ttft_sum: [i64; 7],
-    source_ttft_cnt: [i64; 7],
-    source_cache_read: [i64; 7],
-    source_prompt_tokens: [i64; 7],
+    source_seen: [bool; 8],
+    source_tokens: [i64; 8],
+    source_cost: [f64; 8],
+    source_speed_out: [i64; 8],
+    source_speed_dur: [i64; 8],
+    source_decode_out: [i64; 8],
+    source_decode_dur: [i64; 8],
+    source_ttft_sum: [i64; 8],
+    source_ttft_cnt: [i64; 8],
+    source_cache_read: [i64; 8],
+    source_prompt_tokens: [i64; 8],
 }
 
 #[derive(Default)]
@@ -4475,17 +4486,17 @@ struct MonthBucketAcc {
     speed_dur: i64,
     decode_out: i64,
     decode_dur: i64,
-    source_seen: [bool; 7],
-    source_tokens: [i64; 7],
-    source_cost: [f64; 7],
-    source_speed_out: [i64; 7],
-    source_speed_dur: [i64; 7],
-    source_decode_out: [i64; 7],
-    source_decode_dur: [i64; 7],
-    source_ttft_sum: [i64; 7],
-    source_ttft_cnt: [i64; 7],
-    source_cache_read: [i64; 7],
-    source_prompt_tokens: [i64; 7],
+    source_seen: [bool; 8],
+    source_tokens: [i64; 8],
+    source_cost: [f64; 8],
+    source_speed_out: [i64; 8],
+    source_speed_dur: [i64; 8],
+    source_decode_out: [i64; 8],
+    source_decode_dur: [i64; 8],
+    source_ttft_sum: [i64; 8],
+    source_ttft_cnt: [i64; 8],
+    source_cache_read: [i64; 8],
+    source_prompt_tokens: [i64; 8],
 }
 
 fn calc_hit_rate(cache_read: i64, prompt_tokens: i64) -> Option<f64> {
@@ -4710,7 +4721,7 @@ struct ProjectAcc {
     ttft_cnt: i64,
     cost_total: f64,
     cost_cny_usd: f64,
-    by_source: [i64; 7],
+    by_source: [i64; 8],
 }
 
 impl ProjectAcc {
@@ -4729,7 +4740,7 @@ impl ProjectAcc {
         self.ttft_cnt += other.ttft_cnt;
         self.cost_total += other.cost_total;
         self.cost_cny_usd += other.cost_cny_usd;
-        for s in 0..7 {
+        for s in 0..8 {
             self.by_source[s] += other.by_source[s];
         }
     }
@@ -4964,6 +4975,13 @@ fn load_partition(
             "mimo_model_usage",
             "mimo_tool_usage",
             "mm:",
+            false,
+        ),
+        PartId::Others => (
+            Some("others_session"),
+            "others_model_usage",
+            "others_tool_usage",
+            "ot:",
             false,
         ),
     };

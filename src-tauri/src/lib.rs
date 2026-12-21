@@ -8,6 +8,7 @@ mod dsh;
 mod error;
 mod hermes;
 mod mimo;
+mod others;
 mod pricing;
 mod providers;
 mod queries;
@@ -47,6 +48,8 @@ pub struct Inner {
     hermes: Mutex<hermes::HermesIndexer>,
     /// MiMo 索引器（MiMo Code CLI / Xiaomi MiMo 桌面端）；共用同一个可重建的索引库
     mimo: Mutex<mimo::MimoIndexer>,
+    /// Others 索引器（外部调用：NAS wb-proxy usage + SayIt 助手会话 + 历史 seed）
+    others: Mutex<others::OthersIndexer>,
     /// ZCode 早期用量索引器；读同一个 zcode 库，共用同一个可重建的索引库
     zcode_history: Mutex<zcode_history::ZcodeHistoryIndexer>,
     /// ZCode 实时库增量镜像器；将 zc.session/model_usage/tool_usage 同步至紧凑索引库
@@ -84,6 +87,7 @@ impl AppState {
         self.ensure_codex(false);
         self.ensure_hermes(false);
         self.ensure_mimo(false);
+        self.ensure_others(false);
         self.ensure_zcode_history(false);
         self.query_conn(SourceFilter::All).map_err(|e| e.to_string())
     }
@@ -175,6 +179,20 @@ impl Inner {
         match indexer.ensure_fresh(full) {
             Ok(stats) => stats,
             Err(e) => mimo::IndexStats::error(e.to_string()),
+        }
+    }
+
+    /// Others 索引器：只在查询时工作（NAS usage 增量 / SayIt 会话 / 历史 seed），隐藏到托盘时不读盘。
+    fn ensure_others(&self, full: bool) -> others::IndexStats {
+        let mut indexer = self.others.lock().expect("others index mutex poisoned");
+        if !self.visible.load(Ordering::Relaxed) {
+            return indexer
+                .stats()
+                .unwrap_or_else(|e| others::IndexStats::error(e.to_string()));
+        }
+        match indexer.ensure_fresh(full) {
+            Ok(stats) => stats,
+            Err(e) => others::IndexStats::error(e.to_string()),
         }
     }
 
@@ -278,8 +296,9 @@ impl Inner {
         let inc_ag = filter.includes(sources::SourceId::Antigravity);
         let inc_hm = filter.includes(sources::SourceId::Hermes);
         let inc_mm = filter.includes(sources::SourceId::Mimo);
+        let inc_ot = filter.includes(sources::SourceId::Others);
 
-        let (zc_ver, dsh_ver, claude_ver, codex_ver, ag_live, hm_live, mimo_ver) =
+        let (zc_ver, dsh_ver, claude_ver, codex_ver, ag_live, hm_live, mimo_ver, others_ver) =
             std::thread::scope(|s| {
                 let h_zl = s.spawn(|| {
                     if inc_zc {
@@ -326,6 +345,12 @@ impl Inner {
                     }
                     self.mimo.lock().map(|g| g.data_version()).unwrap_or(1)
                 });
+                let h_ot = s.spawn(|| {
+                    if inc_ot {
+                        let _ = self.ensure_others(false);
+                    }
+                    self.others.lock().map(|g| g.data_version()).unwrap_or(1)
+                });
                 (
                     h_zl.join().unwrap_or(1),
                     h_dsh.join().unwrap_or(1),
@@ -334,6 +359,7 @@ impl Inner {
                     h_ag.join().unwrap_or_default(),
                     h_hm.join().unwrap_or_default(),
                     h_mm.join().unwrap_or(1),
+                    h_ot.join().unwrap_or(1),
                 )
             });
 
@@ -358,6 +384,7 @@ impl Inner {
             .map(|g| g.data_version())
             .unwrap_or(1);
         versions[analytics::PartId::Mimo as usize] = mimo_ver;
+        versions[analytics::PartId::Others as usize] = others_ver;
         let zc_live = if inc_zc {
             self.poll_zcode_live_snapshot()
         } else {
@@ -377,6 +404,7 @@ impl Inner {
             (codex_stats, codex_ver),
             (hermes_stats, hermes_ver),
             (mimo_stats, mimo_ver),
+            (others_stats, others_ver),
         ) = std::thread::scope(|s| {
             let h_zl = s.spawn(|| self.ensure_zcode_live(full));
             let h_zh = s.spawn(|| self.ensure_zcode_history(full));
@@ -410,6 +438,11 @@ impl Inner {
                 let v = self.mimo.lock().map(|g| g.data_version()).unwrap_or(1);
                 (st, v)
             });
+            let h_ot = s.spawn(|| {
+                let st = self.ensure_others(full);
+                let v = self.others.lock().map(|g| g.data_version()).unwrap_or(1);
+                (st, v)
+            });
             (
                 h_zl.join().unwrap_or((self.zcode_path.exists(), 1)),
                 h_zh.join()
@@ -427,6 +460,8 @@ impl Inner {
                     .unwrap_or_else(|_| (hermes::IndexStats::error("thread panic".into()), 1)),
                 h_mm.join()
                     .unwrap_or_else(|_| (mimo::IndexStats::error("thread panic".into()), 1)),
+                h_ot.join()
+                    .unwrap_or_else(|_| (others::IndexStats::error("thread panic".into()), 1)),
             )
         });
 
@@ -439,6 +474,7 @@ impl Inner {
         versions[analytics::PartId::Antigravity as usize] = ag_ver;
         versions[analytics::PartId::Hermes as usize] = hermes_ver;
         versions[analytics::PartId::Mimo as usize] = mimo_ver;
+        versions[analytics::PartId::Others as usize] = others_ver;
 
         let mut statuses = self.source_statuses(
             &codex_stats,
@@ -447,6 +483,7 @@ impl Inner {
             &ag_stats,
             &hermes_stats,
             &mimo_stats,
+            &others_stats,
         );
         if let Some(first) = statuses.first_mut() {
             first.available = zc_avail;
@@ -466,6 +503,7 @@ impl Inner {
         ag_stats: &antigravity::IndexStats,
         hermes_stats: &hermes::IndexStats,
         mimo_stats: &mimo::IndexStats,
+        others_stats: &others::IndexStats,
     ) -> Vec<SourceStatus> {
         vec![
             SourceStatus {
@@ -517,6 +555,13 @@ impl Inner {
                 indexed_at: mimo_stats.indexed_at,
                 error: mimo_stats.last_error.clone(),
             },
+            SourceStatus {
+                id: sources::SourceId::Others.as_str(),
+                label: sources::SourceId::Others.label(),
+                available: others_stats.available,
+                indexed_at: others_stats.indexed_at,
+                error: others_stats.last_error.clone(),
+            },
         ]
     }
 
@@ -550,6 +595,9 @@ impl Inner {
         names.insert("mm:xiaomi".to_string(), "Xiaomi MiMo".to_string());
         names.insert("mm:mimo".to_string(), "Xiaomi MiMo".to_string());
         names.insert("mm:dsprobe".to_string(), "DeepSeek Probe".to_string());
+        names.insert("ot:workbuddy".to_string(), "WorkBuddy".to_string());
+        names.insert("ot:dashscope".to_string(), "DashScope".to_string());
+        names.insert("ot:commandcode".to_string(), "CommandCode".to_string());
         names
     }
 
@@ -607,6 +655,11 @@ impl Inner {
                 push_cap("cacheCreateTokens");
                 push_cap("toolCancelled");
             }
+            if filter.includes(sources::SourceId::Others) {
+                // Others：外部调用无工具取消概念；缓存写为 0（wb-proxy 不记录）
+                push_cap("cacheCreateTokens");
+                push_cap("toolCancelled");
+            }
             caps
         };
 
@@ -655,6 +708,42 @@ async fn get_dashboard(
     let auto = rate_window_auto.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
         inner.query_dashboard(&range, filter, rate_window_sec, auto)
+    })
+    .await
+    .map_err(|e| AppError::Task(e.to_string()))?
+}
+
+/// Others 请求日志折叠区：调用方 × 时间桶聚合（只在运行期由界面查询触发）。
+#[tauri::command]
+async fn get_others_log(
+    state: tauri::State<'_, AppState>,
+    range: types::Range,
+) -> Result<others::OthersLogPayload, AppError> {
+    let inner = state.inner.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = inner.ensure_others(false);
+        let conn = unified::open_index_query(&inner.index_path, SourceFilter::Others)?;
+        others::query_others_log(&conn, &range, &inner.pricing_path)
+            .map_err(|e| AppError::Task(e.to_string()))
+    })
+    .await
+    .map_err(|e| AppError::Task(e.to_string()))?
+}
+
+/// Others 请求日志下钻：单个「调用方 × 时间桶」内的逐条调用。
+#[tauri::command]
+async fn get_others_calls(
+    state: tauri::State<'_, AppState>,
+    range: types::Range,
+    client: String,
+    hour_start: i64,
+) -> Result<Vec<others::OthersCall>, AppError> {
+    let inner = state.inner.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = inner.ensure_others(false);
+        let conn = unified::open_index_query(&inner.index_path, SourceFilter::Others)?;
+        others::query_others_calls(&conn, &range, &client, hour_start, &inner.pricing_path)
+            .map_err(|e| AppError::Task(e.to_string()))
     })
     .await
     .map_err(|e| AppError::Task(e.to_string()))?
@@ -1330,6 +1419,7 @@ pub fn run() {
                 index_path.clone(),
             );
             let mimo = mimo::MimoIndexer::new(sources::mimo_db_path(), index_path.clone());
+            let others = others::OthersIndexer::new(config_dir.clone(), index_path.clone());
             let zcode_history = zcode_history::ZcodeHistoryIndexer::new(
                 zcode_path.clone(),
                 index_path.clone(),
@@ -1353,6 +1443,7 @@ pub fn run() {
                     codex: Mutex::new(codex),
                     hermes: Mutex::new(hermes),
                     mimo: Mutex::new(mimo),
+                    others: Mutex::new(others),
                     zcode_history: Mutex::new(zcode_history),
                     zcode_live: Mutex::new(zcode_live),
                     delegations: Mutex::new(delegations),
@@ -1408,6 +1499,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_dashboard,
+            get_others_log,
+            get_others_calls,
             get_summary,
             get_trend,
             get_trend_by_model,

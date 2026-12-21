@@ -111,6 +111,11 @@
   --src-mimo-soft: rgba(201, 68, 132, 0.12);
   --src-mimo-border: rgba(201, 68, 132, 0.36);
 
+  --src-others: #64748b;
+  --src-others-text: #475569;
+  --src-others-soft: rgba(100, 116, 139, 0.12);
+  --src-others-border: rgba(100, 116, 139, 0.36);
+
   /* 旧名兼容别名（指向固定身份层） */
   --cds-dsh: var(--src-dsh);
   --cds-dsh-text: var(--src-dsh-text);
@@ -321,6 +326,17 @@
   --accent-glow: rgba(201, 68, 132, 0.24);
 }
 
+:root[data-source="others"] {
+  --accent-brand: #64748b;
+  --accent-hover: #556377;
+  --accent-text: #475569;
+  --accent-light: #f1f5f9;
+  --accent-soft: rgba(100, 116, 139, 0.12);
+  --accent-border: rgba(100, 116, 139, 0.36);
+  --accent-contrast: #ffffff;
+  --accent-glow: rgba(100, 116, 139, 0.24);
+}
+
 /* ==========================================================================
    深色模式：CDS 等距灰阶，表面逐级 +2 HEX
    ========================================================================== */
@@ -368,6 +384,11 @@
   --src-mimo-text: #f78cc0;
   --src-mimo-soft: rgba(236, 111, 169, 0.17);
   --src-mimo-border: rgba(236, 111, 169, 0.44);
+
+  --src-others: #94a3b8;
+  --src-others-text: #b6c2d4;
+  --src-others-soft: rgba(148, 163, 184, 0.17);
+  --src-others-border: rgba(148, 163, 184, 0.44);
 
   /* 深色默认「全部」= 柔和暖钛灰，与 zcode 高亮珍珠白清晰区分 */
   --accent-brand: #9e9b93;
@@ -510,6 +531,17 @@
   --accent-border: rgba(236, 111, 169, 0.44);
   --accent-contrast: #210d17;
   --accent-glow: rgba(236, 111, 169, 0.34);
+}
+
+.dark[data-source="others"] {
+  --accent-brand: #94a3b8;
+  --accent-hover: #a9b8cb;
+  --accent-text: #b6c2d4;
+  --accent-light: rgba(148, 163, 184, 0.16);
+  --accent-soft: rgba(148, 163, 184, 0.17);
+  --accent-border: rgba(148, 163, 184, 0.44);
+  --accent-contrast: #0f141b;
+  --accent-glow: rgba(148, 163, 184, 0.34);
 }
 
 /* 高分屏发丝细线补偿 */

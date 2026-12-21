@@ -8,6 +8,8 @@ import type {
   LiveSessionsSummary,
   ModelStat,
   ModelTrendPoint,
+  OthersCall,
+  OthersLogPayload,
   PriceEntry,
   PricingConfig,
   ProjectStat,
@@ -84,6 +86,15 @@ export const api = {
     }),
   liveSessions: (source: SourceFilter = "all") =>
     invoke<LiveSessionsSummary>("get_live_sessions", { source }),
+  // Others 请求日志折叠区：调用方 × 小时桶聚合 + 单桶逐条调用
+  othersLog: (range: Range) =>
+    invoke<OthersLogPayload>("get_others_log", { range: resolveRange(range) }),
+  othersCalls: (range: Range, client: string, hourStart: number) =>
+    invoke<OthersCall[]>("get_others_calls", {
+      range: resolveRange(range),
+      client,
+      hourStart,
+    }),
   // 界面偏好：与 pricing.json 同目录的 ui-prefs.json，跨 dev/release 与数据清理都稳定
   getUiPrefs: () => invoke<Record<string, unknown>>("get_ui_prefs"),
   saveUiPrefs: (prefs: Record<string, unknown>) => invoke<void>("save_ui_prefs", { prefs }),

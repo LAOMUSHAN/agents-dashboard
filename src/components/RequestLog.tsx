@@ -40,6 +40,7 @@ import { Hint, HintText } from "./ui/hint";
 import { Segmented } from "./ui/segmented";
 import { SearchInput } from "./ui/search-input";
 import { SourceDot, SourceDotStack } from "./SourceBadge";
+import { OthersFold } from "./request-log/OthersFold";
 import { StatusDot, type StatusKind } from "./ui/status-dot";
 import { HitRatePill, StackBar, TtftPill } from "./ui/data-viz";
 import {
@@ -1275,7 +1276,8 @@ export function RequestLog({
     placeholderData: keepPreviousData,
     enabled: visible && prefsReady,
     refetchInterval: visible && prefsReady ? refreshSec * 1000 : false,
-    refetchIntervalInBackground: false,
+    // 副屏可见但未聚焦时也保持刷新（与总览一致）；隐藏到托盘时由 visible 停掉
+    refetchIntervalInBackground: true,
   });
 
   // 2) 轻量实时运行态心跳（< 1 ms 内存态）：每 min(refreshSec, 5)s 同步活跃线程数与实时吞吐
@@ -1284,7 +1286,7 @@ export function RequestLog({
     queryFn: () => api.liveSessions(effectiveSource),
     enabled: visible && prefsReady,
     refetchInterval: visible && prefsReady ? Math.min(refreshSec, 5) * 1000 : false,
-    refetchIntervalInBackground: false,
+    refetchIntervalInBackground: true,
   });
 
   const liveSummary =
@@ -1712,6 +1714,12 @@ export function RequestLog({
 
   return (
     <Panel title={titleNode} actions={headerActions}>
+      <OthersFold
+        range={effectiveRange}
+        visible={visible && prefsReady}
+        refreshSec={refreshSec}
+        enabled={effectiveSource === "all" || effectiveSource === "others"}
+      />
       <div
         ref={hostRef}
         className={cn("-mx-1", layout.minWidth ? "overflow-x-auto" : "overflow-clip")}
@@ -2983,11 +2991,13 @@ export function RequestLog({
               groups.length === 0 &&
               !error &&
               emptyState(
-                statusTab === "running"
-                  ? "当前没有正在运行的对话"
-                  : searchInput || drillChips.length > 0
-                    ? "没有匹配当前筛选条件的会话"
-                    : "该时间范围内没有数据",
+                effectiveSource === "others"
+                  ? "Others 外部调用已在上方按「调用方 × 小时」聚合展示"
+                  : statusTab === "running"
+                    ? "当前没有正在运行的对话"
+                    : searchInput || drillChips.length > 0
+                      ? "没有匹配当前筛选条件的会话"
+                      : "该时间范围内没有数据",
                 true,
               )}
             {error && emptyState(`加载失败：${error}`)}

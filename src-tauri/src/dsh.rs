@@ -1421,6 +1421,97 @@ fn extract_headless_worker_meta(
     (None, None)
 }
 
+/// SayIt 智能助手会话（Others 源复用 DSH 解析器的出口类型）。
+pub(crate) struct SayitSessionOut {
+    pub id: String,
+    pub directory: String,
+    pub title: String,
+    pub time_created: i64,
+    pub time_updated: i64,
+    pub rows: Vec<SayitUsageRow>,
+    pub tools: Vec<SayitToolRow>,
+}
+
+pub(crate) struct SayitUsageRow {
+    pub turn: i64,
+    pub step: i64,
+    pub model_id: String,
+    pub provider_id: String,
+    pub status: String,
+    pub started_at: i64,
+    pub completed_at: Option<i64>,
+    pub duration_ms: Option<i64>,
+    pub ttft_ms: Option<i64>,
+    pub input: i64,
+    pub output: i64,
+    pub cache_read: i64,
+    pub cache_write: i64,
+    pub retry_count: i64,
+    pub cancelled_by_user: i64,
+    pub context_exceeded: i64,
+    pub error_type: Option<String>,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+}
+
+pub(crate) struct SayitToolRow {
+    pub call_id: String,
+    pub tool_name: String,
+    pub status: String,
+    pub started_at: i64,
+    pub completed_at: Option<i64>,
+    pub duration_ms: Option<i64>,
+}
+
+/// 解析一个 SayIt 智能助手会话文件（~/.dsh/sessions-sayit 下的 DSH v0/v4 日志）。
+pub(crate) fn parse_sayit_session(path: &Path) -> Result<SayitSessionOut, AppError> {
+    let p = parse_session_file(path, false)?;
+    Ok(SayitSessionOut {
+        id: p.id,
+        directory: p.directory,
+        title: p.title,
+        time_created: p.time_created,
+        time_updated: p.time_updated,
+        rows: p
+            .rows
+            .into_iter()
+            .map(|r| SayitUsageRow {
+                turn: r.turn,
+                step: r.step,
+                model_id: r.model_id,
+                provider_id: r.provider_id,
+                status: r.status,
+                started_at: r.started_at,
+                completed_at: r.completed_at,
+                duration_ms: r.duration_ms,
+                ttft_ms: r.ttft_ms,
+                input: r.input,
+                output: r.output,
+                cache_read: r.cache_read,
+                cache_write: r.cache_write,
+                retry_count: r.retry_count,
+                cancelled_by_user: r.cancelled_by_user,
+                context_exceeded: r.context_exceeded,
+                error_type: r.error_type,
+                error_code: r.error_code,
+                error_message: r.error_message,
+            })
+            .collect(),
+        tools: p
+            .tools
+            .into_iter()
+            .map(|t| SayitToolRow {
+                call_id: t.call_id,
+                tool_name: t.tool_name,
+                status: t.status,
+                started_at: t.started_at,
+                completed_at: t.completed_at,
+                duration_ms: t.duration_ms,
+            })
+            .collect(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

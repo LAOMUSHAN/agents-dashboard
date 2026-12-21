@@ -20,7 +20,8 @@ function readStoredSource(): SourceFilter {
     v === "claude" ||
     v === "antigravity" ||
     v === "hermes" ||
-    v === "mimo"
+    v === "mimo" ||
+    v === "others"
     ? v
     : "all";
 }

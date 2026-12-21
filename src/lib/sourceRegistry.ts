@@ -1,7 +1,7 @@
 import type { SourceFilter, SourceId } from "../../shared/types";
 import type { ResolvedTheme } from "../theme";
 
-export type SourceBadgeTone = "claude" | "dsh" | "ag" | "zcode" | "codex" | "hermes" | "mimo";
+export type SourceBadgeTone = "claude" | "dsh" | "ag" | "zcode" | "codex" | "hermes" | "mimo" | "others";
 
 export interface SourceMeta {
   id: SourceId;
@@ -21,7 +21,7 @@ export interface SourceMeta {
   partialNote: string;
 }
 
-/** 固定展示与堆叠顺序：zcode → Codex → DSH → Claude → Antigravity → Hermes → MiMo */
+/** 固定展示与堆叠顺序：zcode → Codex → DSH → Claude → Antigravity → Hermes → MiMo → Others */
 export const SOURCE_ORDER: readonly SourceId[] = [
   "zcode",
   "codex",
@@ -30,6 +30,7 @@ export const SOURCE_ORDER: readonly SourceId[] = [
   "antigravity",
   "hermes",
   "mimo",
+  "others",
 ] as const;
 
 export const SOURCE_REGISTRY: Record<SourceId, SourceMeta> = {
@@ -130,6 +131,20 @@ export const SOURCE_REGISTRY: Record<SourceId, SourceMeta> = {
     borderVar: "var(--src-mimo-border)",
     hex: { dark: "#ec6fa9", light: "#c94484" },
     partialNote: "（MiMo 未提供）",
+  },
+  others: {
+    id: "others",
+    label: "Others",
+    shortLabel: "OT",
+    description: "外部调用：SayIt / Folia / GameHot（WorkBuddy 反代独立 key + SayIt 智能助手会话）",
+    indexed: true,
+    tone: "others",
+    colorVar: "var(--src-others)",
+    textVar: "var(--src-others-text)",
+    softVar: "var(--src-others-soft)",
+    borderVar: "var(--src-others-border)",
+    hex: { dark: "#94a3b8", light: "#64748b" },
+    partialNote: "（Others 为外部调用账本）",
   },
 };
 

@@ -1,12 +1,12 @@
 //! 数据源范围与状态。
 //!
-//! 查询层把七个源（zcode / Codex / DSH / Claude Code / Antigravity / Hermes / MiMo）投影成一个带 `source` 列的查询面；
+//! 查询层把八个源（zcode / Codex / DSH / Claude Code / Antigravity / Hermes / MiMo / Others）投影成一个带 `source` 列的查询面；
 //! 本模块只定义范围枚举、展示名和路径，不持有任何连接或后台任务。
 
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
-/// 前端传来的数据源范围：全部 / zcode / Codex / DSH / Claude Code / Antigravity / Hermes / MiMo。
+/// 前端传来的数据源范围：全部 / zcode / Codex / DSH / Claude Code / Antigravity / Hermes / MiMo / Others。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum SourceFilter {
@@ -19,6 +19,7 @@ pub enum SourceFilter {
     Antigravity,
     Hermes,
     Mimo,
+    Others,
 }
 
 impl SourceFilter {
@@ -34,6 +35,7 @@ impl SourceFilter {
             SourceFilter::Antigravity => id == SourceId::Antigravity,
             SourceFilter::Hermes => id == SourceId::Hermes,
             SourceFilter::Mimo => id == SourceId::Mimo,
+            SourceFilter::Others => id == SourceId::Others,
         }
     }
 }
@@ -47,6 +49,7 @@ pub enum SourceId {
     Antigravity,
     Hermes,
     Mimo,
+    Others,
 }
 
 impl SourceId {
@@ -59,6 +62,7 @@ impl SourceId {
             SourceId::Antigravity => "antigravity",
             SourceId::Hermes => "hermes",
             SourceId::Mimo => "mimo",
+            SourceId::Others => "others",
         }
     }
 
@@ -71,6 +75,7 @@ impl SourceId {
             SourceId::Antigravity => "Antigravity",
             SourceId::Hermes => "Hermes",
             SourceId::Mimo => "MiMo",
+            SourceId::Others => "Others",
         }
     }
 }

@@ -450,8 +450,8 @@ export interface RequestLogResponse {
   liveSummary?: LiveSessionsSummary | null;
 }
 
-/** 数据源：zcode / Codex / DSH / Claude Code / Antigravity / Hermes / MiMo；"all" 是查询范围而不是一个源 */
-export type SourceId = "zcode" | "codex" | "dsh" | "claude" | "antigravity" | "hermes" | "mimo";
+/** 数据源：zcode / Codex / DSH / Claude Code / Antigravity / Hermes / MiMo / Others；"all" 是查询范围而不是一个源 */
+export type SourceId = "zcode" | "codex" | "dsh" | "claude" | "antigravity" | "hermes" | "mimo" | "others";
 export type SourceFilter = "all" | SourceId;
 
 /** 各数据源的可用性 / 新鲜度 */
@@ -547,6 +547,59 @@ export interface SourceTotal {
   inputTokens: number;
   outputTokens: number;
   requests: number;
+}
+
+/** Others 请求日志折叠区：调用方 × 时间桶聚合 */
+export interface OthersBucket {
+  client: string;
+  hourStart: number;
+  calls: number;
+  errors: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  reasoningTokens: number;
+  cost: number;
+  costUsd: number;
+  costCny: number;
+  currency: string | null;
+  avgTtftMs: number | null;
+  tokensPerSec: number | null;
+  decodeTokensPerSec: number | null;
+  cacheHitRate: number | null;
+  models: string[];
+}
+
+/** Others 折叠区展开后的单条调用 */
+export interface OthersCall {
+  id: string;
+  client: string;
+  startedAt: number;
+  completedAt: number | null;
+  durationMs: number | null;
+  ttftMs: number | null;
+  model: string;
+  status: string;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  reasoningTokens: number;
+  cost: number;
+  costUsd: number;
+  costCny: number;
+  currency: string | null;
+  tokensPerSec: number | null;
+  decodeTokensPerSec: number | null;
+  cacheHitRate: number | null;
+  errorMessage: string | null;
+}
+
+export interface OthersLogPayload {
+  buckets: OthersBucket[];
+  totalCalls: number;
+  totalCost: number;
+  /** 最近 30 秒内完成的调用数（实时状态） */
+  recentCalls30s: number;
 }
 
 /** 一次刷新返回的全部面板数据(后端 get_dashboard 合并命令,同一数据库快照) */
