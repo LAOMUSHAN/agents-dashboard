@@ -549,31 +549,139 @@ export interface SourceTotal {
   requests: number;
 }
 
-/** Others 请求日志折叠区：调用方 × 时间桶聚合 */
-export interface OthersBucket {
-  client: string;
-  hourStart: number;
+/** Others 同表页签筛选参数（方案 03） */
+export interface OthersBurstFilters {
+  client?: string;
+  errorsOnly?: boolean;
+  search?: string;
+  model?: string;
+  models?: string[];
+  providers?: string[];
+  sort?: RequestLogSortKey;
+  sortDir?: "asc" | "desc";
+}
+
+/** Others 波次/调用方内按模型拆分的完整指标（供 F1 悬停卡矩阵复用） */
+export interface OthersModelStats {
+  modelId: string;
   calls: number;
   errors: number;
+  cancelled: number;
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens: number;
+  cacheCreateTokens: number;
+  costUsd: number;
+  costCny: number;
+  totalDurationMs: number;
+  flowActiveMs: number;
+  concurrency: number | null;
+  avgTtftMs: number | null;
+  ttftSumMs: number;
+  ttftCount: number;
+  tokensPerSec: number | null;
+  decodeTokensPerSec: number | null;
+  flowTokensPerSec: number | null;
+}
+
+/** Others 各调用方在当前范围内的汇总与近 60 分钟脉冲刻度 */
+export interface OthersClientSummary {
+  client: string;
+  calls: number;
+  errors: number;
+  cancelled: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheCreateTokens: number;
+  costUsd: number;
+  costCny: number;
+  totalDurationMs: number;
+  flowActiveMs: number;
+  concurrency: number | null;
+  avgTtftMs: number | null;
+  ttftSumMs: number;
+  ttftCount: number;
+  tokensPerSec: number | null;
+  decodeTokensPerSec: number | null;
+  flowTokensPerSec: number | null;
+  primaryCurrency: string | null;
+  lastCallAt: number | null;
+  /** 近 60 分钟 12 格脉冲计数（每格 5 分钟，index 11 最新） */
+  ticks60m: number[];
+  models: OthersModelStats[];
+}
+
+/** Others 请求日志波次行（SayIt 智能助手会话，或静默 >5 分钟自然波次） */
+export interface OthersBurst {
+  id: string;
+  client: string;
+  kind: "session" | "burst";
+  sessionId: string | null;
+  title: string;
+  startedAt: number;
+  lastStartedAt: number;
+  endedAt: number;
+  calls: number;
+  errors: number;
+  cancelled: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheCreateTokens: number;
   reasoningTokens: number;
   cost: number;
   costUsd: number;
   costCny: number;
   currency: string | null;
+  totalDurationMs: number;
+  flowActiveMs: number;
+  concurrency: number | null;
   avgTtftMs: number | null;
+  ttftSumMs: number;
+  ttftCount: number;
   tokensPerSec: number | null;
   decodeTokensPerSec: number | null;
+  flowTokensPerSec: number | null;
   cacheHitRate: number | null;
-  models: string[];
+  primaryModel: string;
+  models: OthersModelStats[];
+  sparkline: number[];
 }
 
-/** Others 折叠区展开后的单条调用 */
+export interface OthersBurstsPayload {
+  bursts: OthersBurst[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalCalls: number;
+  totalErrors: number;
+  lastCallAt: number | null;
+  lastClient: string | null;
+  ticks60m: number[];
+  clients: OthersClientSummary[];
+}
+
+export interface OthersClientTicks {
+  client: string;
+  calls60m: number;
+  ticks60m: number[];
+}
+
+export interface OthersSummaryPayload {
+  totalCalls: number;
+  totalErrors: number;
+  lastCallAt: number | null;
+  lastClient: string | null;
+  ticks60m: number[];
+  clientTicks60m: OthersClientTicks[];
+}
+
+/** Others 波次展开后的单条调用 */
 export interface OthersCall {
   id: string;
   client: string;
+  sessionId: string;
   startedAt: number;
   completedAt: number | null;
   durationMs: number | null;
@@ -583,6 +691,7 @@ export interface OthersCall {
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens: number;
+  cacheCreateTokens: number;
   reasoningTokens: number;
   cost: number;
   costUsd: number;
@@ -591,15 +700,10 @@ export interface OthersCall {
   tokensPerSec: number | null;
   decodeTokensPerSec: number | null;
   cacheHitRate: number | null;
+  errorType: string | null;
+  errorCode: string | null;
   errorMessage: string | null;
-}
-
-export interface OthersLogPayload {
-  buckets: OthersBucket[];
-  totalCalls: number;
-  totalCost: number;
-  /** 最近 30 秒内完成的调用数（实时状态） */
-  recentCalls30s: number;
+  tools?: StepToolSummary[];
 }
 
 /** 一次刷新返回的全部面板数据(后端 get_dashboard 合并命令,同一数据库快照) */

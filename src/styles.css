@@ -444,6 +444,35 @@ header[data-scrolled="true"] .header-hairline {
   flex-shrink: 0;
 }
 
+/* M2 微缩脉冲刻度带（近 60 分钟 12 格心跳柱）：无循环扫光，仅新调用到达时最新格弹簧弹起 + 瞬时高光 */
+.activity-tick {
+  transition:
+    height 340ms var(--cds-spring-press),
+    opacity 480ms var(--cds-ease-out-expo),
+    background-color 480ms var(--cds-ease-out-expo),
+    box-shadow 480ms var(--cds-ease-out-expo);
+}
+.activity-tick.is-hit {
+  background-color: var(--cds-text-primary) !important;
+  opacity: 1 !important;
+  box-shadow: 0 0 6px var(--src-others-border);
+}
+
+@keyframes others-pill-ring {
+  0% {
+    box-shadow: 0 0 0 0 var(--src-others-border);
+  }
+  38% {
+    box-shadow: 0 0 0 3px var(--src-others-soft), inset 0 0 0 1px var(--src-others-border);
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+  }
+}
+.others-pill-pulse {
+  animation: others-pill-ring 1.4s var(--cds-ease-out-expo) 1;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .title-shimmer {
     animation: none;

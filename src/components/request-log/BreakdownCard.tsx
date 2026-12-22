@@ -70,11 +70,17 @@ export interface BreakdownModelGroup {
   stats: BreakdownStats;
 }
 
-/** 执行单元：主智能体，或按执行 Agent（数据源）归类的子智能体 */
+/** 执行单元：主智能体、按执行 Agent 归类的子智能体，或外部调用方（SayIt / Folia / GameHot） */
 export interface BreakdownBucket {
   key: string;
   tier: BucketTier;
   source: string;
+  /** 可选自定义展示名（未传时取 sourceLabel(source)） */
+  label?: string;
+  /** 可选自定义色块颜色（未传时取 sourceColorVar(source)） */
+  color?: string;
+  /** 可选行尾轻量元标签（如「语音输入」「快报批次」） */
+  meta?: string;
   /** 子智能体会话数（主智能体恒为 0） */
   tasks: number;
   stats: BreakdownStats;
@@ -99,8 +105,8 @@ const stripe = (color: string) =>
   `repeating-linear-gradient(135deg, ${color} 0 1.6px, transparent 1.6px 3.4px)`;
 
 /** 色块 / 构成段的填充：主智能体实心，子智能体同色斜纹 */
-export function bucketFill(tier: BucketTier, source: string): CSSProperties {
-  const c = sourceColorVar(source);
+export function bucketFill(tier: BucketTier, source: string, colorOverride?: string): CSSProperties {
+  const c = colorOverride ?? sourceColorVar(source);
   return tier === "main" ? { background: c } : { backgroundImage: stripe(c), boxShadow: `inset 0 0 0 1px ${c}` };
 }
 
@@ -114,11 +120,21 @@ export function bucketSegmentColor(tier: BucketTier, source: string): string {
 const MODEL_OPACITY = [1, 0.62, 0.4, 0.26];
 const modelOpacity = (index: number, other?: boolean) => (other ? 0.18 : (MODEL_OPACITY[index] ?? 0.2));
 
-function Swatch({ tier, source, opacity }: { tier: BucketTier; source: string; opacity?: number }) {
+function Swatch({
+  tier,
+  source,
+  color,
+  opacity,
+}: {
+  tier: BucketTier;
+  source: string;
+  color?: string;
+  opacity?: number;
+}) {
   return (
     <span
       className="inline-block size-2 shrink-0 rounded-[2px]"
-      style={{ ...bucketFill(tier, source), opacity }}
+      style={{ ...bucketFill(tier, source, color), opacity }}
       aria-hidden
     />
   );
@@ -258,6 +274,7 @@ interface MatrixRow {
   kind: "agent" | "model";
   tier: BucketTier;
   source: string;
+  color?: string;
   label: string;
   title?: string;
   meta?: string;
@@ -284,11 +301,13 @@ function Matrix({
   sections,
   total,
   primary,
+  unitHeader = "执行单元",
 }: {
   focus: ColKey;
   sections: MatrixSection[];
   total: BreakdownStats;
   primary: CostCurrency;
+  unitHeader?: string;
 }) {
   const lastIdx = COLS.length - 1;
 
@@ -372,7 +391,7 @@ function Matrix({
       return (
         <td className="py-1 pr-1 align-middle">
           <div className={cn("flex min-w-0 items-center gap-1.5", r.nested && "pl-2")}>
-            <Swatch tier={r.tier} source={r.source} />
+            <Swatch tier={r.tier} source={r.source} color={r.color} />
             <span
               className="shrink-0 text-[11px] font-medium"
               style={r.tier === "sub" ? { color: meta?.textVar } : { color: "var(--cds-text-primary)" }}
@@ -406,7 +425,7 @@ function Matrix({
           aria-hidden
         />
         <div className={cn("flex min-w-0 items-center gap-1.5", r.nested ? "pl-[22px]" : "pl-[14px]")}>
-          <Swatch tier={r.tier} source={r.source} opacity={modelOpacity(r.index ?? 0, r.other)} />
+          <Swatch tier={r.tier} source={r.source} color={r.color} opacity={modelOpacity(r.index ?? 0, r.other)} />
           <span
             className={cn(
               "min-w-0 truncate text-[10.5px] text-foreground/75",
@@ -432,7 +451,7 @@ function Matrix({
       <thead>
         <tr>
           <th className="py-1.5 pl-0 text-left text-[10px] font-medium tracking-[0.04em] text-muted-foreground">
-            执行单元
+            {unitHeader}
           </th>
           {COLS.map((c, i) => {
             const on = c.key === focus;
@@ -601,6 +620,8 @@ export function BreakdownCard({
   live,
   status,
   sparkline,
+  unitHeader,
+  eyebrowScope,
 }: {
   metric: BreakdownMetric;
   total: BreakdownStats;
@@ -617,6 +638,10 @@ export function BreakdownCard({
   status?: string;
   /** 流速卡折线序列（沿活跃墙钟并集等距采样的瞬时总速度） */
   sparkline?: number[];
+  /** 矩阵首列表头覆盖（默认「执行单元」，外部调用多应用对比传「调用方」） */
+  unitHeader?: string;
+  /** 小标题后缀覆盖（如「 · 按调用方拆分」） */
+  eyebrowScope?: string;
 }) {
   const multi = buckets.length > 1;
   const isModel = metric === "model";
@@ -689,7 +714,7 @@ export function BreakdownCard({
             (m, i) => ({
               key: m.key,
               value: m.stats.input + m.stats.output,
-              style: { ...bucketFill(b.tier, b.source), opacity: modelOpacity(i, (m as BreakdownModelGroup).other) },
+              style: { ...bucketFill(b.tier, b.source, b.color), opacity: modelOpacity(i, (m as BreakdownModelGroup).other) },
             }),
           ),
         }))}
@@ -701,7 +726,7 @@ export function BreakdownCard({
         groups={[
           {
             key: "all",
-            parts: buckets.map((b) => ({ key: b.key, value: additive(b.stats), style: bucketFill(b.tier, b.source) })),
+            parts: buckets.map((b) => ({ key: b.key, value: additive(b.stats), style: bucketFill(b.tier, b.source, b.color) })),
           },
         ]}
       />
@@ -749,6 +774,7 @@ export function BreakdownCard({
   const sections: MatrixSection[] = [];
   {
     const agentMeta = (b: BreakdownBucket): string => {
+      if (b.meta) return b.meta;
       const parts: string[] = [];
       if (b.tier === "sub" && b.tasks > 0) parts.push(`${fmtNumber(b.tasks)} 任务`);
       // 子智能体已有「N 任务」时不再追加模型数（下方模型行已经说明），避免首列被截断
@@ -770,7 +796,8 @@ export function BreakdownCard({
           kind: "agent",
           tier: b.tier,
           source: b.source,
-          label: sourceLabel(b.source),
+          color: b.color,
+          label: b.label ?? sourceLabel(b.source),
           meta: agentMeta(b),
           detail: singleModel ? shortModel(singleModel) : undefined,
           stats: b.stats,
@@ -784,6 +811,7 @@ export function BreakdownCard({
             kind: "model",
             tier: b.tier,
             source: b.source,
+            color: b.color,
             label: m.other ? m.label : shortModel(m.label),
             title: m.title,
             stats: m.stats,
@@ -802,7 +830,11 @@ export function BreakdownCard({
       const subs = buckets.filter((b) => b.tier === "sub");
       const subAgents = new Set(subs.map((b) => b.source)).size;
       if (mains.length > 0) {
-        sections.push({ key: "main", label: "主智能体", rows: mains.flatMap((b) => rowsFor(b, false)) });
+        sections.push({
+          key: "main",
+          label: subs.length > 0 ? "主智能体" : undefined,
+          rows: mains.flatMap((b) => rowsFor(b, false)),
+        });
       }
       if (subs.length > 0) {
         sections.push({
@@ -940,15 +972,17 @@ export function BreakdownCard({
       break;
   }
 
-  const eyebrowSuffix = multi
-    ? " · 按 Agent 拆分"
-    : (single?.models?.length ?? 0) > 1
-      ? " · 按模型拆分"
-      : scope === "subtask"
-        ? " · 子任务"
-        : isRequest
-          ? " · 本步"
-          : "";
+  const eyebrowSuffix =
+    eyebrowScope ??
+    (multi
+      ? " · 按 Agent 拆分"
+      : (single?.models?.length ?? 0) > 1
+        ? " · 按模型拆分"
+        : scope === "subtask"
+          ? " · 子任务"
+          : isRequest
+            ? " · 本步"
+            : "");
 
   const cardWidth = MATRIX_WIDTH;
 
@@ -1002,7 +1036,7 @@ export function BreakdownCard({
         </>
       )}
 
-      <Matrix focus={focus} sections={sections} total={total} primary={primaryCurrency} />
+      <Matrix focus={focus} sections={sections} total={total} primary={primaryCurrency} unitHeader={unitHeader} />
 
       <StatStrip items={cells} />
 

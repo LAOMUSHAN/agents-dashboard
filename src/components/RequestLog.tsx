@@ -12,6 +12,9 @@ import type {
   LiveSessionStatus,
   LiveSessionsSummary,
   LiveSubagentStatus,
+  OthersBurst,
+  OthersBurstFilters,
+  OthersClientTicks,
   RequestGroup,
   RequestLogFilters,
   RequestLogSortKey,
@@ -37,10 +40,11 @@ import type { DrillTimeRange } from "@/lib/trendGranularity";
 import { CalendarClock, ChevronDown, ChevronRight, GitBranch, ScrollText, X } from "lucide-react";
 import { Panel } from "./ui/panel";
 import { Hint, HintText } from "./ui/hint";
-import { Segmented } from "./ui/segmented";
+import { Segmented, type SegmentedOption } from "./ui/segmented";
 import { SearchInput } from "./ui/search-input";
 import { SourceDot, SourceDotStack } from "./SourceBadge";
-import { OthersFold } from "./request-log/OthersFold";
+import { OthersPulsePill } from "./request-log/ActivityTicks";
+import { OthersBurstRow, OthersFilterStrip, othersClientColor } from "./request-log/OthersBurstRows";
 import { StatusDot, type StatusKind } from "./ui/status-dot";
 import { HitRatePill, StackBar, TtftPill } from "./ui/data-viz";
 import {
@@ -83,6 +87,10 @@ import { cn } from "@/lib/utils";
 
 /** 每页根会话数；滚动到底自动追加下一页 */
 const PAGE_SIZE = 15;
+/** 外部调用波次分页大小 */
+const OTHERS_PAGE_SIZE = 20;
+const OTHERS_CLIENT_PROJECTS = new Set(["SayIt", "Folia", "GameHot"]);
+type RequestLogTab = "all" | "running" | "others";
 
 export interface RequestLogDrillFilter {
   search?: string;
@@ -706,9 +714,14 @@ function computeRequestColumns(containerW: number, showTime: boolean) {
   };
 }
 
-const STATUS_TABS: { value: "all" | "running"; label: string }[] = [
+const BASE_STATUS_TABS: SegmentedOption<RequestLogTab>[] = [
   { value: "all", label: "全部" },
   { value: "running", label: "运行中" },
+];
+const ALL_STATUS_TABS: SegmentedOption<RequestLogTab>[] = [
+  { value: "all", label: "全部" },
+  { value: "running", label: "运行中" },
+  { value: "others", label: "外部调用" },
 ];
 
 interface FlyingDelta {
@@ -1096,9 +1109,22 @@ export function RequestLog({
 }) {
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [expandedSubtasks, setExpandedSubtasks] = useState<Set<string>>(new Set());
+  const [expandedBursts, setExpandedBursts] = useState<Set<string>>(new Set());
   const [searchInput, setSearchInput] = useState("");
-  const [statusTab, setStatusTab] = useState<"all" | "running">("all");
+  const [statusTab, setStatusTab] = useState<RequestLogTab>("all");
+  const [othersClient, setOthersClient] = useState<string | null>(null);
+  const [othersErrorsOnly, setOthersErrorsOnly] = useState(false);
   const debouncedSearch = useDebouncedValue(searchInput.trim(), 220);
+
+  // M2 脉冲刻度带触发器：仅在刷新捕获到新外部调用落账时递增（初始加载/切范围不误触）
+  const [globalPulseSeq, setGlobalPulseSeq] = useState(0);
+  const [clientPulseSeqs, setClientPulseSeqs] = useState<Record<string, number>>({});
+  const othersPulseBaselineRef = useRef<{
+    rangeSig: string;
+    totalCalls: number;
+    lastCallAt: number;
+    clients: Record<string, { calls: number; lastCallAt: number }>;
+  } | null>(null);
 
   const sentinelRef = useRef<HTMLDivElement>(null);
   const hostRef = useRef<HTMLDivElement>(null);
@@ -1134,7 +1160,18 @@ export function RequestLog({
     if (prevDrillSeqRef.current === seq) return;
     prevDrillSeqRef.current = seq;
 
-    if (drillFilter.status === "running") {
+    if (
+      drillFilter.sourceOverride === "others" ||
+      (drillFilter.project && OTHERS_CLIENT_PROJECTS.has(drillFilter.project))
+    ) {
+      setStatusTab("others");
+      if (drillFilter.project && OTHERS_CLIENT_PROJECTS.has(drillFilter.project)) {
+        setOthersClient(drillFilter.project);
+      } else {
+        setOthersClient(null);
+      }
+      setOthersErrorsOnly(drillFilter.status === "error");
+    } else if (drillFilter.status === "running") {
       setStatusTab("running");
     } else {
       setStatusTab("all");
@@ -1179,7 +1216,35 @@ export function RequestLog({
     }
     return range;
   }, [drillFilter?.timeRange, statusTab, range]);
+  // 移除「项目：SayIt/Folia/GameHot」下钻芯片时同步清除对应的应用芯片选中态
+  const prevDrillProjectRef = useRef<string | undefined>(drillFilter?.project);
+  useEffect(() => {
+    const prev = prevDrillProjectRef.current;
+    prevDrillProjectRef.current = drillFilter?.project;
+    if (prev && OTHERS_CLIENT_PROJECTS.has(prev) && !drillFilter?.project) {
+      setOthersClient(null);
+    }
+  }, [drillFilter?.project]);
+
   const effectiveSource: SourceFilter = drillFilter?.sourceOverride ?? source;
+  const supportsOthersTab = effectiveSource === "all";
+  const isOthersView = effectiveSource === "others" || (supportsOthersTab && statusTab === "others");
+
+  // 切换到非 all / 非 others 的单源（如 Claude / Codex）时自动退出「外部调用」页签
+  useEffect(() => {
+    if (!supportsOthersTab && statusTab === "others") {
+      setStatusTab("all");
+    }
+  }, [supportsOthersTab, statusTab]);
+
+  // 外部调用波次查询范围：不受「运行中」无截止范围影响，始终跟随局部下钻时间或全局时间范围
+  const othersRange: Range = useMemo(() => {
+    if (drillFilter?.timeRange) {
+      return { from: drillFilter.timeRange.from, to: drillFilter.timeRange.to };
+    }
+    return range;
+  }, [drillFilter?.timeRange, range]);
+  const othersRangeSig = `${othersRange.from ?? ""}:${othersRange.to ?? ""}:${othersRange.lastHours ?? ""}`;
 
   const filters = useMemo<RequestLogFilters>(() => {
     const f: RequestLogFilters = {};
@@ -1244,6 +1309,7 @@ export function RequestLog({
   useEffect(() => {
     setExpanded(drillFilter?.sessionId ? new Set([drillFilter.sessionId]) : new Set());
     setExpandedSubtasks(new Set());
+    setExpandedBursts(new Set());
     prevTotalsRef.current = new Map();
     baselineReadyRef.current = false;
     setFlyingDeltas({});
@@ -1254,6 +1320,9 @@ export function RequestLog({
     effectiveSource,
     filterKey,
     drillFilter?.sessionId,
+    isOthersView,
+    othersClient,
+    othersErrorsOnly,
   ]);
 
   // 1) 主列表查询：严格跟随顶栏 refreshSec 自动刷新（托盘隐藏时停止，零后台消耗）
@@ -1274,8 +1343,8 @@ export function RequestLog({
     getNextPageParam: (lastPage) =>
       lastPage.page * lastPage.pageSize < lastPage.total ? lastPage.page + 1 : undefined,
     placeholderData: keepPreviousData,
-    enabled: visible && prefsReady,
-    refetchInterval: visible && prefsReady ? refreshSec * 1000 : false,
+    enabled: visible && prefsReady && !isOthersView,
+    refetchInterval: visible && prefsReady && !isOthersView ? refreshSec * 1000 : false,
     // 副屏可见但未聚焦时也保持刷新（与总览一致）；隐藏到托盘时由 visible 停掉
     refetchIntervalInBackground: true,
   });
@@ -1284,10 +1353,188 @@ export function RequestLog({
   const liveQuery = useQuery({
     queryKey: ["dashboard", "liveSessions", effectiveSource],
     queryFn: () => api.liveSessions(effectiveSource),
-    enabled: visible && prefsReady,
-    refetchInterval: visible && prefsReady ? Math.min(refreshSec, 5) * 1000 : false,
+    enabled: visible && prefsReady && effectiveSource !== "others",
+    refetchInterval:
+      visible && prefsReady && effectiveSource !== "others" ? Math.min(refreshSec, 5) * 1000 : false,
     refetchIntervalInBackground: true,
   });
+
+  // 3) Others 5 秒轻量心跳（<0.5ms）：驱动左侧 M2 脉冲胶囊，并在外部调用页签检测到新落账时即刻补拉列表
+  const othersSummaryQuery = useQuery({
+    queryKey: [
+      "dashboard",
+      "othersSummary",
+      othersRange.from ?? null,
+      othersRange.to ?? null,
+      othersRange.lastHours ?? null,
+    ],
+    queryFn: () => api.othersSummary(othersRange),
+    enabled: visible && prefsReady && (supportsOthersTab || effectiveSource === "others"),
+    refetchInterval:
+      visible && prefsReady && (supportsOthersTab || effectiveSource === "others")
+        ? Math.min(refreshSec, 5) * 1000
+        : false,
+    refetchIntervalInBackground: true,
+  });
+
+  // 4) Others 同表页签（方案 03）：自然波次与智能助手会话分页流
+  const othersFilters = useMemo<OthersBurstFilters>(() => {
+    const f: OthersBurstFilters = {};
+    if (othersClient) f.client = othersClient;
+    if (othersErrorsOnly) f.errorsOnly = true;
+    if (debouncedSearch) f.search = debouncedSearch;
+    if (drillFilter?.models && drillFilter.models.length > 0) f.models = drillFilter.models;
+    else if (drillFilter?.model) f.model = drillFilter.model;
+    if (drillFilter?.providers && drillFilter.providers.length > 0) f.providers = drillFilter.providers;
+    if (sort.key) {
+      f.sort = sort.key;
+      f.sortDir = sort.dir;
+    }
+    return f;
+  }, [
+    othersClient,
+    othersErrorsOnly,
+    debouncedSearch,
+    drillFilter?.models,
+    drillFilter?.model,
+    drillFilter?.providers,
+    sort.key,
+    sort.dir,
+  ]);
+  const othersFilterKey = JSON.stringify(othersFilters);
+
+  const othersBurstsQuery = useInfiniteQuery({
+    queryKey: [
+      "dashboard",
+      "othersBursts",
+      othersRange.from ?? null,
+      othersRange.to ?? null,
+      othersRange.lastHours ?? null,
+      othersFilterKey,
+    ],
+    initialPageParam: 1,
+    queryFn: ({ pageParam }) =>
+      api.othersBursts(othersRange, pageParam, OTHERS_PAGE_SIZE, othersFilters),
+    getNextPageParam: (lastPage) =>
+      lastPage.page * lastPage.pageSize < lastPage.total ? lastPage.page + 1 : undefined,
+    placeholderData: keepPreviousData,
+    enabled: visible && prefsReady && isOthersView,
+    refetchInterval: visible && prefsReady && isOthersView ? refreshSec * 1000 : false,
+    refetchIntervalInBackground: true,
+  });
+
+  const othersFirstPage = othersBurstsQuery.data?.pages[0];
+  const othersBursts: OthersBurst[] = useMemo(() => {
+    const pages = othersBurstsQuery.data?.pages ?? [];
+    const seen = new Set<string>();
+    const out: OthersBurst[] = [];
+    for (const p of pages) {
+      for (const b of p.bursts) {
+        if (seen.has(b.id)) continue;
+        seen.add(b.id);
+        out.push(b);
+      }
+    }
+    return out;
+  }, [othersBurstsQuery.data]);
+
+  const othersTotalCalls =
+    othersSummaryQuery.data?.totalCalls ?? othersFirstPage?.totalCalls ?? 0;
+  const othersTotalErrors =
+    othersSummaryQuery.data?.totalErrors ?? othersFirstPage?.totalErrors ?? 0;
+  const othersTotalBursts = othersFirstPage?.total ?? 0;
+  // 全局最新外部调用（每 5 秒轻心跳同步，与 ticks60m 一致）
+  const othersLastCallAt =
+    othersSummaryQuery.data?.lastCallAt ?? othersFirstPage?.lastCallAt ?? null;
+  const othersLastClient =
+    othersSummaryQuery.data?.lastClient ?? othersFirstPage?.lastClient ?? null;
+  const othersTicks60m =
+    othersSummaryQuery.data?.ticks60m ?? othersFirstPage?.ticks60m ?? [];
+  const othersRecent60m = useMemo(
+    () => othersTicks60m.reduce((s, n) => s + n, 0),
+    [othersTicks60m],
+  );
+  const othersClients = othersFirstPage?.clients ?? [];
+  const othersClientTicksHint: OthersClientTicks[] = useMemo(() => {
+    if (othersSummaryQuery.data?.clientTicks60m && othersSummaryQuery.data.clientTicks60m.length > 0) {
+      return othersSummaryQuery.data.clientTicks60m;
+    }
+    return othersClients.map((c) => ({
+      client: c.client,
+      calls60m: c.ticks60m.reduce((s, n) => s + n, 0),
+      ticks60m: c.ticks60m,
+    }));
+  }, [othersSummaryQuery.data?.clientTicks60m, othersClients]);
+
+  const refetchOthersBursts = othersBurstsQuery.refetch;
+  const othersBurstsFetchingRef = useRef(false);
+  othersBurstsFetchingRef.current = othersBurstsQuery.isFetching;
+
+  // 监测真实新外部调用到达（5 秒轻心跳）→ 触发 M2 弹簧弹起与胶囊单次脉冲，若正在外部调用页签则立刻静默刷新列表
+  const othersDataStamp = Math.max(
+    othersSummaryQuery.dataUpdatedAt,
+    othersBurstsQuery.dataUpdatedAt,
+  );
+  useEffect(() => {
+    if (!othersDataStamp) return;
+    const lastTs = othersLastCallAt ?? 0;
+    const nextClients: Record<string, { calls: number; lastCallAt: number }> = {};
+    for (const c of othersClients) {
+      nextClients[c.client] = { calls: c.calls, lastCallAt: c.lastCallAt ?? 0 };
+    }
+    const prev = othersPulseBaselineRef.current;
+    if (!prev || prev.rangeSig !== othersRangeSig) {
+      othersPulseBaselineRef.current = {
+        rangeSig: othersRangeSig,
+        totalCalls: othersTotalCalls,
+        lastCallAt: lastTs,
+        clients: nextClients,
+      };
+      return;
+    }
+    const hasNewGlobal = lastTs > prev.lastCallAt || othersTotalCalls > prev.totalCalls;
+    if (hasNewGlobal) {
+      setGlobalPulseSeq((n) => n + 1);
+      if (isOthersView && !othersBurstsFetchingRef.current) {
+        void refetchOthersBursts();
+      }
+      if (othersLastClient) {
+        setClientPulseSeqs((cur) => ({
+          ...cur,
+          [othersLastClient]: (cur[othersLastClient] ?? 0) + 1,
+        }));
+      }
+    }
+    const bumpedClients: string[] = [];
+    for (const [cli, cur] of Object.entries(nextClients)) {
+      const old = prev.clients[cli];
+      if (old && (cur.lastCallAt > old.lastCallAt || cur.calls > old.calls)) {
+        bumpedClients.push(cli);
+      }
+    }
+    if (bumpedClients.length > 0) {
+      setClientPulseSeqs((cur) => {
+        const next = { ...cur };
+        for (const cli of bumpedClients) next[cli] = (next[cli] ?? 0) + 1;
+        return next;
+      });
+    }
+    othersPulseBaselineRef.current = {
+      rangeSig: othersRangeSig,
+      totalCalls: othersTotalCalls,
+      lastCallAt: lastTs,
+      clients: Object.keys(nextClients).length > 0 ? nextClients : prev.clients,
+    };
+  }, [
+    othersDataStamp,
+    othersRangeSig,
+    othersTotalCalls,
+    othersLastCallAt,
+    othersLastClient,
+    othersClients,
+    isOthersView,
+    refetchOthersBursts,
+  ]);
 
   const liveSummary =
     liveQuery.data ?? query.data?.pages[0]?.liveSummary ?? dashboardLiveSummary ?? null;
@@ -1330,46 +1577,59 @@ export function RequestLog({
     return out;
   }, [query.data]);
 
-  // 检测刷新前后各会话/子行的 Token 增量 → 发射「+Δtoken 向左飞入」+ 触发密码锁滚轮延迟落位
+  // 检测刷新前后各会话/子行/外部波次的 Token 增量 → 发射「+Δtoken 向左飞入」+ 触发密码锁滚轮延迟落位
   useEffect(() => {
-    if (!query.data || groups.length === 0) return;
     const nextTotals = new Map<string, number>();
     const newlyIncreased: { key: string; delta: number; color: string }[] = [];
 
-    for (const g of groups) {
-      const gKey = `g:${g.sessionId}`;
-      const gTok = g.requests.reduce((sum, r) => sum + r.inputTokens + r.outputTokens, 0);
-      nextTotals.set(gKey, gTok);
-      const prevG = prevTotalsRef.current.get(gKey);
-      if (baselineReadyRef.current && prevG != null && gTok > prevG) {
-        newlyIncreased.push({ key: gKey, delta: gTok - prevG, color: sourceColorVar(g.source) });
-      }
-      if (expanded.has(g.sessionId)) {
-        const subSums = new Map<string, { tokens: number; source: string }>();
-        for (const r of g.requests) {
-          const rKey = `r:${r.id}`;
-          const rTok = r.inputTokens + r.outputTokens;
-          nextTotals.set(rKey, rTok);
-          const prevR = prevTotalsRef.current.get(rKey);
-          if (baselineReadyRef.current && prevR != null && rTok > prevR) {
-            newlyIncreased.push({ key: rKey, delta: rTok - prevR, color: sourceColorVar(r.source) });
-          }
-          if (isGroupChildRow(g, r)) {
-            const subKey = `sub:${g.sessionId}::${r.sessionId || r.id}`;
-            const cur = subSums.get(subKey) ?? { tokens: 0, source: r.source };
-            cur.tokens += rTok;
-            subSums.set(subKey, cur);
-          }
+    if (isOthersView) {
+      if (!othersBurstsQuery.data || othersBursts.length === 0) return;
+      for (const b of othersBursts) {
+        const bKey = `ob:${b.id}`;
+        const bTok = b.inputTokens + b.outputTokens;
+        nextTotals.set(bKey, bTok);
+        const prevB = prevTotalsRef.current.get(bKey);
+        if (baselineReadyRef.current && prevB != null && bTok > prevB) {
+          newlyIncreased.push({ key: bKey, delta: bTok - prevB, color: othersClientColor(b.client) });
         }
-        for (const [subKey, info] of subSums.entries()) {
-          nextTotals.set(subKey, info.tokens);
-          const prevSub = prevTotalsRef.current.get(subKey);
-          if (baselineReadyRef.current && prevSub != null && info.tokens > prevSub) {
-            newlyIncreased.push({
-              key: subKey,
-              delta: info.tokens - prevSub,
-              color: sourceColorVar(info.source),
-            });
+      }
+    } else {
+      if (!query.data || groups.length === 0) return;
+      for (const g of groups) {
+        const gKey = `g:${g.sessionId}`;
+        const gTok = g.requests.reduce((sum, r) => sum + r.inputTokens + r.outputTokens, 0);
+        nextTotals.set(gKey, gTok);
+        const prevG = prevTotalsRef.current.get(gKey);
+        if (baselineReadyRef.current && prevG != null && gTok > prevG) {
+          newlyIncreased.push({ key: gKey, delta: gTok - prevG, color: sourceColorVar(g.source) });
+        }
+        if (expanded.has(g.sessionId)) {
+          const subSums = new Map<string, { tokens: number; source: string }>();
+          for (const r of g.requests) {
+            const rKey = `r:${r.id}`;
+            const rTok = r.inputTokens + r.outputTokens;
+            nextTotals.set(rKey, rTok);
+            const prevR = prevTotalsRef.current.get(rKey);
+            if (baselineReadyRef.current && prevR != null && rTok > prevR) {
+              newlyIncreased.push({ key: rKey, delta: rTok - prevR, color: sourceColorVar(r.source) });
+            }
+            if (isGroupChildRow(g, r)) {
+              const subKey = `sub:${g.sessionId}::${r.sessionId || r.id}`;
+              const cur = subSums.get(subKey) ?? { tokens: 0, source: r.source };
+              cur.tokens += rTok;
+              subSums.set(subKey, cur);
+            }
+          }
+          for (const [subKey, info] of subSums.entries()) {
+            nextTotals.set(subKey, info.tokens);
+            const prevSub = prevTotalsRef.current.get(subKey);
+            if (baselineReadyRef.current && prevSub != null && info.tokens > prevSub) {
+              newlyIncreased.push({
+                key: subKey,
+                delta: info.tokens - prevSub,
+                color: sourceColorVar(info.source),
+              });
+            }
           }
         }
       }
@@ -1418,7 +1678,16 @@ export function RequestLog({
       });
     }, 700);
     return () => clearTimeout(cleanup);
-  }, [query.dataUpdatedAt, groups, expanded]);
+  }, [
+    isOthersView,
+    query.dataUpdatedAt,
+    query.data,
+    groups,
+    expanded,
+    othersBurstsQuery.dataUpdatedAt,
+    othersBurstsQuery.data,
+    othersBursts,
+  ]);
 
   const setSpeedCellRef = useCallback(
     (key: string) => (el: HTMLTableCellElement | null) => {
@@ -1436,10 +1705,11 @@ export function RequestLog({
     [],
   );
 
-  const total = query.data?.pages[0]?.total ?? 0;
-  const loading = query.isPending || query.isFetchingNextPage;
-  const hasMore = Boolean(query.hasNextPage);
-  const error = query.error ? String(query.error) : null;
+  const activeQuery = isOthersView ? othersBurstsQuery : query;
+  const loading = activeQuery.isPending || activeQuery.isFetchingNextPage;
+  const hasMore = Boolean(activeQuery.hasNextPage);
+  const error = activeQuery.error ? String(activeQuery.error) : null;
+  const loadedCount = isOthersView ? othersBursts.length : groups.length;
 
   // 监听容器宽度
   useEffect(() => {
@@ -1455,21 +1725,21 @@ export function RequestLog({
     return () => ro.disconnect();
   }, []);
 
-  // 滚动到底自动加载下一页
+  // 滚动到底自动加载下一页（主对话与外部调用波次共用同一哨兵）
   useEffect(() => {
     const el = sentinelRef.current;
-    if (!el || !hasMore || query.isFetchingNextPage) return;
+    if (!el || !hasMore || activeQuery.isFetchingNextPage) return;
     const io = new IntersectionObserver(
       (entries) => {
-        if (entries.some((e) => e.isIntersecting) && query.hasNextPage && !query.isFetchingNextPage) {
-          void query.fetchNextPage();
+        if (entries.some((e) => e.isIntersecting) && activeQuery.hasNextPage && !activeQuery.isFetchingNextPage) {
+          void activeQuery.fetchNextPage();
         }
       },
       { rootMargin: "400px" },
     );
     io.observe(el);
     return () => io.disconnect();
-  }, [hasMore, query.isFetchingNextPage, query.hasNextPage, query.fetchNextPage, groups.length]);
+  }, [hasMore, activeQuery.isFetchingNextPage, activeQuery.hasNextPage, activeQuery.fetchNextPage, loadedCount]);
 
   const toggleGroup = (sessionId: string) =>
     setExpanded((prev) => {
@@ -1487,6 +1757,14 @@ export function RequestLog({
       return next;
     });
 
+  const toggleBurst = (burstId: string) =>
+    setExpandedBursts((prev) => {
+      const next = new Set(prev);
+      if (next.has(burstId)) next.delete(burstId);
+      else next.add(burstId);
+      return next;
+    });
+
   const maxTotal = useMemo(
     () =>
       Math.max(
@@ -1494,6 +1772,10 @@ export function RequestLog({
         ...groups.map((g) => g.requests.reduce((sum, r) => sum + r.inputTokens + r.outputTokens, 0)),
       ),
     [groups],
+  );
+  const maxBurstTotal = useMemo(
+    () => Math.max(1, ...othersBursts.map((b) => b.inputTokens + b.outputTokens)),
+    [othersBursts],
   );
 
   const layout = useMemo(() => computeRequestColumns(containerW, showTime), [containerW, showTime]);
@@ -1619,15 +1901,9 @@ export function RequestLog({
   );
 
   const titleNode = (
-    <span className="inline-flex flex-wrap items-center gap-2">
-      <span>请求日志</span>
-      {total > 0 && (
-        <span className="font-normal text-muted-foreground">
-          {fmtNumber(total)} 个会话
-          {groups.length < total ? ` · 已加载 ${fmtNumber(groups.length)} 个` : ""}
-        </span>
-      )}
-      {activeThreads > 0 && (
+    <span className="inline-flex min-w-0 items-center gap-2 whitespace-nowrap">
+      <span className="shrink-0">请求日志</span>
+      {effectiveSource !== "others" && activeThreads > 0 && (
         <Hint
           className="w-[230px]"
           openDelay={180}
@@ -1643,7 +1919,7 @@ export function RequestLog({
             type="button"
             onClick={() => setStatusTab((prev) => (prev === "running" ? "all" : "running"))}
             className={cn(
-              "inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-colors",
+              "inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-colors",
               statusTab === "running"
                 ? "bg-clay text-[var(--accent-contrast)]"
                 : "bg-clay/14 text-clay hover:bg-clay/20",
@@ -1655,17 +1931,40 @@ export function RequestLog({
               aria-hidden
             />
             <span className="tabular-nums">{activeThreads} 个运行中</span>
-            <span className="font-normal opacity-80 tabular-nums">
-              · {activeMain} 主 / {activeSubs} 子
-            </span>
+            {containerW >= 740 && (
+              <span className="font-normal opacity-80 tabular-nums">
+                · {activeMain} 主 / {activeSubs} 子
+              </span>
+            )}
           </button>
         </Hint>
+      )}
+      {supportsOthersTab && othersRecent60m > 0 && (
+        <OthersPulsePill
+          ticks={othersTicks60m}
+          totalCallsInRange={othersTotalCalls}
+          lastCallAt={othersLastCallAt}
+          lastClient={othersLastClient}
+          clients={othersClientTicksHint}
+          nowMs={nowMs}
+          pulseSeq={globalPulseSeq}
+          active={statusTab === "others"}
+          compact={containerW < 720}
+          onClick={() => setStatusTab((prev) => (prev === "others" ? "all" : "others"))}
+        />
       )}
     </span>
   );
 
+  const segmentedOptions = supportsOthersTab ? ALL_STATUS_TABS : BASE_STATUS_TABS;
+
   const headerActions = (
-    <div className="flex flex-wrap items-center gap-2">
+    <div
+      className={cn(
+        "flex items-center gap-2",
+        drillChips.length > 0 ? "flex-wrap justify-end" : "shrink-0 flex-nowrap",
+      )}
+    >
       {drillChips.length > 0 && (
         <div className="flex flex-wrap items-center gap-1.5" data-drill-chips="">
           {drillChips.map((chip) => (
@@ -1704,22 +2003,33 @@ export function RequestLog({
       <SearchInput
         value={searchInput}
         onChange={setSearchInput}
-        placeholder="搜索对话 / 模型…"
-        className="w-[168px]"
+        placeholder={isOthersView ? "搜索波次 / 模型…" : "搜索对话 / 模型…"}
+        className="w-[156px]"
         clearLabel="清空搜索"
       />
-      <Segmented value={statusTab} options={STATUS_TABS} onChange={setStatusTab} />
+      {effectiveSource !== "others" && (
+        <Segmented value={statusTab} options={segmentedOptions} onChange={setStatusTab} />
+      )}
     </div>
   );
 
   return (
     <Panel title={titleNode} actions={headerActions}>
-      <OthersFold
-        range={effectiveRange}
-        visible={visible && prefsReady}
-        refreshSec={refreshSec}
-        enabled={effectiveSource === "all" || effectiveSource === "others"}
-      />
+      {isOthersView && (
+        <OthersFilterStrip
+          clients={othersClients}
+          totalCalls={othersTotalCalls}
+          totalErrors={othersTotalErrors}
+          totalBursts={othersTotalBursts}
+          lastCallAt={othersLastCallAt}
+          nowMs={nowMs}
+          selectedClient={othersClient}
+          errorsOnly={othersErrorsOnly}
+          clientPulseSeqs={clientPulseSeqs}
+          onSelectClient={setOthersClient}
+          onToggleErrors={() => setOthersErrorsOnly((v) => !v)}
+        />
+      )}
       <div
         ref={hostRef}
         className={cn("-mx-1", layout.minWidth ? "overflow-x-auto" : "overflow-clip")}
@@ -1748,11 +2058,13 @@ export function RequestLog({
                 align="left"
                 hint={
                   <HintText title="默认排序">
-                    正在运行的对话在最上面，越早开始运行的越靠上；未在运行的对话按最后更新时间从新到旧排列。点击其他列名可按该列排序，点「对话」回到默认排序。
+                    {isOthersView
+                      ? "按波次/会话最后结束时间从新到旧排列；点击其他列名可按该列排序，点「外部调用波次」回到默认排序。"
+                      : "正在运行的对话在最上面，越早开始运行的越靠上；未在运行的对话按最后更新时间从新到旧排列。点击其他列名可按该列排序，点「对话」回到默认排序。"}
                   </HintText>
                 }
               >
-                对话
+                {isOthersView ? "外部调用波次" : "对话"}
               </SortableTh>
               {showTime && (
                 <SortableTh col="started" activeCol={sort.key ?? ("" as RequestLogSortKey)} dir={sort.dir} onSort={toggleSort} align="left">
@@ -1794,7 +2106,29 @@ export function RequestLog({
             </tr>
           </thead>
           <tbody>
-            {groups.map((g) => {
+            {isOthersView
+              ? othersBursts.map((b) => {
+                  const bKey = `ob:${b.id}`;
+                  return (
+                    <OthersBurstRow
+                      key={b.id}
+                      burst={b}
+                      expanded={expandedBursts.has(b.id)}
+                      onToggle={() => toggleBurst(b.id)}
+                      range={othersRange}
+                      visible={visible && prefsReady}
+                      refreshSec={refreshSec}
+                      showTime={showTime}
+                      compactTime={layout.compactTime}
+                      maxTotal={maxBurstTotal}
+                      scopeKey={`${othersRangeSig}:${othersFilterKey}`}
+                      setTokenCellRef={setTokenCellRef(bKey)}
+                      setSpeedCellRef={setSpeedCellRef(bKey)}
+                      deltas={flyingDeltas[bKey]}
+                    />
+                  );
+                })
+              : groups.map((g) => {
               const open = expanded.has(g.sessionId);
               const s = groupStats(g.requests);
               const first = g.requests[0];
@@ -2978,8 +3312,8 @@ export function RequestLog({
                 </Fragment>
               );
             })}
-            {query.isPending &&
-              groups.length === 0 &&
+            {activeQuery.isPending &&
+              loadedCount === 0 &&
               Array.from({ length: 5 }).map((_, i) => (
                 <tr key={`sk-${i}`}>
                   <td colSpan={showTime ? 9 : 8} className="px-2 py-2">
@@ -2987,12 +3321,14 @@ export function RequestLog({
                   </td>
                 </tr>
               ))}
-            {!query.isPending &&
-              groups.length === 0 &&
+            {!activeQuery.isPending &&
+              loadedCount === 0 &&
               !error &&
               emptyState(
-                effectiveSource === "others"
-                  ? "Others 外部调用已在上方按「调用方 × 小时」聚合展示"
+                isOthersView
+                  ? othersClient || othersErrorsOnly || searchInput || drillChips.length > 0
+                    ? "没有匹配当前筛选条件的外部调用波次"
+                    : "该时间范围内没有外部调用"
                   : statusTab === "running"
                     ? "当前没有正在运行的对话"
                     : searchInput || drillChips.length > 0
@@ -3006,10 +3342,10 @@ export function RequestLog({
       </div>
 
       <div ref={sentinelRef} className="h-6" aria-hidden />
-      {loading && groups.length > 0 && (
+      {loading && loadedCount > 0 && (
         <div className="py-2 text-center text-[11px] text-muted-foreground">加载中…</div>
       )}
-      {hasMore && !loading && groups.length > 0 && (
+      {hasMore && !loading && loadedCount > 0 && (
         <div className="py-2 text-center text-[11px] text-muted-foreground">向下滚动加载更多</div>
       )}
     </Panel>

@@ -3064,7 +3064,7 @@ impl AnalyticsEngine {
             if !filter.includes(part.part_id.source()) {
                 continue;
             }
-            // Others 走请求日志独立的「Others 折叠区」（get_others_log），不进主对话分页
+            // Others 走请求日志同表「外部调用」页签（get_others_bursts），不进主对话分页
             if part.part_id == PartId::Others {
                 continue;
             }

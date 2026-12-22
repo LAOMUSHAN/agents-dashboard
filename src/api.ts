@@ -8,8 +8,10 @@ import type {
   LiveSessionsSummary,
   ModelStat,
   ModelTrendPoint,
+  OthersBurstFilters,
+  OthersBurstsPayload,
   OthersCall,
-  OthersLogPayload,
+  OthersSummaryPayload,
   PriceEntry,
   PricingConfig,
   ProjectStat,
@@ -86,14 +88,29 @@ export const api = {
     }),
   liveSessions: (source: SourceFilter = "all") =>
     invoke<LiveSessionsSummary>("get_live_sessions", { source }),
-  // Others 请求日志折叠区：调用方 × 小时桶聚合 + 单桶逐条调用
-  othersLog: (range: Range) =>
-    invoke<OthersLogPayload>("get_others_log", { range: resolveRange(range) }),
-  othersCalls: (range: Range, client: string, hourStart: number) =>
-    invoke<OthersCall[]>("get_others_calls", {
+  // Others 同表页签（方案 03 + M2）：轻量汇总（<1ms）/ 自然波次分页 / 单波次展开逐条
+  othersSummary: (range: Range) =>
+    invoke<OthersSummaryPayload>("get_others_summary", { range: resolveRange(range) }),
+  othersBursts: (range: Range, page: number, pageSize = 20, filters?: OthersBurstFilters) =>
+    invoke<OthersBurstsPayload>("get_others_bursts", {
+      range: resolveRange(range),
+      page,
+      pageSize,
+      filters: filters ?? null,
+    }),
+  othersBurstCalls: (
+    range: Range,
+    client: string,
+    sessionId: string | null,
+    fromMs: number,
+    toMs: number,
+  ) =>
+    invoke<OthersCall[]>("get_others_burst_calls", {
       range: resolveRange(range),
       client,
-      hourStart,
+      sessionId,
+      fromMs,
+      toMs,
     }),
   // 界面偏好：与 pricing.json 同目录的 ui-prefs.json，跨 dev/release 与数据清理都稳定
   getUiPrefs: () => invoke<Record<string, unknown>>("get_ui_prefs"),

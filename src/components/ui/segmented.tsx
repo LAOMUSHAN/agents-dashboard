@@ -1,9 +1,13 @@
-import { useLayoutEffect, useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { cn } from "@/lib/utils";
 
 export type SegmentedOption<T extends string | number> = {
   value: T;
   label: string;
+  /** 可选富内容（如带微缩脉冲刻度或计数徽标）；未传时直接渲染 label */
+  content?: ReactNode;
+  /** 富内容宽度变化时触发滑块重测的稳定键 */
+  measureKey?: string | number;
   title?: string;
 };
 
@@ -31,7 +35,7 @@ export function Segmented<T extends string | number>({
   const trackRef = useRef<HTMLDivElement>(null);
   const [thumb, setThumb] = useState<{ left: number; width: number }>({ left: 1, width: 0 });
   const index = Math.max(0, options.findIndex((o) => o.value === value));
-  const optionsKey = options.map((o) => `${o.value}:${o.label}`).join("|");
+  const optionsKey = options.map((o) => `${o.value}:${o.label}:${o.measureKey ?? ""}`).join("|");
 
   useLayoutEffect(() => {
     const track = trackRef.current;
@@ -43,6 +47,7 @@ export function Segmented<T extends string | number>({
     update();
     const ro = new ResizeObserver(update);
     ro.observe(track);
+    track.querySelectorAll<HTMLButtonElement>("button").forEach((b) => ro.observe(b));
     return () => ro.disconnect();
   }, [index, optionsKey]);
 
@@ -82,13 +87,13 @@ export function Segmented<T extends string | number>({
             aria-selected={active}
             title={o.title}
             className={cn(
-              "relative z-10 whitespace-nowrap rounded-full font-medium transition-colors",
+              "relative z-10 inline-flex items-center whitespace-nowrap rounded-full font-medium transition-colors",
               size === "sm" ? "px-2 text-[10.5px]" : "px-2.5 text-[12px]",
               active ? "text-foreground" : "text-muted-foreground hover:text-foreground",
             )}
             onClick={() => onChange(o.value)}
           >
-            {o.label}
+            {o.content ?? o.label}
           </button>
         );
       })}

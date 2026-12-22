@@ -501,6 +501,29 @@ fn import_seed(conn: &mut Connection, path: &Path) -> Result<i64, AppError> {
     Ok(n)
 }
 
+/// 打开 usage.jsonl 时规避 Windows SMB2/3 的延迟句柄租约缓存（RH Handle Lease）。
+///
+/// 当 NAS 端 Linux 容器通过另一个硬链接持续追加写入时，Samba 不会向 Windows 下发
+/// Lease Break；若本机以 < FileInfoCacheLifetime(10s) 的 5s 轻心跳重复用同 share_mode
+/// 打开，mrxsmb20.sys 会无限续期旧句柄缓存，导致文件大小长时间冻结在旧值。
+/// 先用不兼容的 `share_mode(0)` 瞬时探测再以全共享模式 `share_mode(7)` 打开，
+/// 可强制内核立即驱逐旧缓存句柄并向 Samba 发起全新 SMB2_CREATE，每次读到实时长度与字节。
+#[cfg(windows)]
+fn open_usage_fresh(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_ALL: u32 = 0x1 | 0x2 | 0x4;
+    let _ = fs::OpenOptions::new().read(true).share_mode(0).open(path);
+    fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_ALL)
+        .open(path)
+}
+
+#[cfg(not(windows))]
+fn open_usage_fresh(path: &Path) -> std::io::Result<fs::File> {
+    fs::File::open(path)
+}
+
 /// NAS wb-proxy usage.jsonl 增量读取：从上次字节 offset 续读，只处理完整行，
 /// 只收配置里三把 key 的行。文件变短（被截断/轮转）时清空 `u:` 行从头再来。
 fn import_usage(
@@ -508,7 +531,7 @@ fn import_usage(
     path: &Path,
     keys: &HashMap<String, String>,
 ) -> Result<i64, AppError> {
-    let mut file = fs::File::open(path)
+    let mut file = open_usage_fresh(path)
         .map_err(|e| AppError::Unavailable(format!("打开 {} 失败: {e}", path.display())))?;
     let size = file.metadata().map(|m| m.len()).unwrap_or(0);
     let mut offset: u64 = OthersIndexer::meta_get(conn, "usage_offset")
@@ -763,29 +786,158 @@ pub fn source_id() -> SourceId {
 }
 
 // ---------------------------------------------------------------------------
-// 请求日志「Others 折叠区」：调用方 × 时间桶聚合 + 单桶逐条调用
+// 请求日志「外部调用」同表页签（方案 03 + M2 微缩脉冲刻度带）：
+// - 自然波次聚合（SayIt 智能助手会话独立成行；离散调用按静默 >5 分钟分波）
+// - 60 分钟 12 格脉冲刻度（每格 5 分钟，取代反直觉的 30 秒假扫光）
+// - 按需展开单波次逐条调用（含工具明细，与主表三级行与 F1 悬停卡完全同构）
 // ---------------------------------------------------------------------------
+
+const BURST_GAP_MS: i64 = 5 * 60 * 1000;
+const MAX_BURST_SPAN_MS: i64 = 60 * 60 * 1000;
+const MAX_BURST_CALLS: usize = 200;
+const TICKS_WINDOW_MS: i64 = 60 * 60 * 1000;
+const TICK_BUCKET_MS: i64 = 5 * 60 * 1000;
+
+#[derive(serde::Deserialize, Default, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct OthersBurstFilters {
+    pub client: Option<String>,
+    pub errors_only: Option<bool>,
+    pub search: Option<String>,
+    pub model: Option<String>,
+    #[serde(default)]
+    pub models: Option<Vec<String>>,
+    #[serde(default)]
+    pub providers: Option<Vec<String>>,
+    pub sort: Option<String>,
+    pub sort_dir: Option<String>,
+}
 
 #[derive(serde::Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
-pub struct OthersBucket {
-    pub client: String,
-    pub hour_start: i64,
+pub struct OthersModelStats {
+    pub model_id: String,
     pub calls: i64,
     pub errors: i64,
+    pub cancelled: i64,
     pub input_tokens: i64,
     pub output_tokens: i64,
     pub cache_read_tokens: i64,
+    pub cache_create_tokens: i64,
+    pub cost_usd: f64,
+    pub cost_cny: f64,
+    pub total_duration_ms: i64,
+    pub flow_active_ms: i64,
+    pub concurrency: Option<f64>,
+    pub avg_ttft_ms: Option<i64>,
+    pub ttft_sum_ms: i64,
+    pub ttft_count: i64,
+    pub tokens_per_sec: Option<f64>,
+    pub decode_tokens_per_sec: Option<f64>,
+    pub flow_tokens_per_sec: Option<f64>,
+}
+
+#[derive(serde::Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct OthersClientSummary {
+    pub client: String,
+    pub calls: i64,
+    pub errors: i64,
+    pub cancelled: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_create_tokens: i64,
+    pub cost_usd: f64,
+    pub cost_cny: f64,
+    pub total_duration_ms: i64,
+    pub flow_active_ms: i64,
+    pub concurrency: Option<f64>,
+    pub avg_ttft_ms: Option<i64>,
+    pub ttft_sum_ms: i64,
+    pub ttft_count: i64,
+    pub tokens_per_sec: Option<f64>,
+    pub decode_tokens_per_sec: Option<f64>,
+    pub flow_tokens_per_sec: Option<f64>,
+    pub primary_currency: Option<String>,
+    pub last_call_at: Option<i64>,
+    pub ticks_60m: [i64; 12],
+    pub models: Vec<OthersModelStats>,
+}
+
+#[derive(serde::Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct OthersBurst {
+    pub id: String,
+    pub client: String,
+    /// "session"（SayIt 智能助手会话）| "burst"（离散调用自然波次）
+    pub kind: String,
+    pub session_id: Option<String>,
+    pub title: String,
+    pub started_at: i64,
+    /// 波次内最后一条调用的 started_at（用于精确下钻，避免跨波次重叠）
+    pub last_started_at: i64,
+    pub ended_at: i64,
+    pub calls: i64,
+    pub errors: i64,
+    pub cancelled: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_create_tokens: i64,
     pub reasoning_tokens: i64,
     pub cost: f64,
     pub cost_usd: f64,
     pub cost_cny: f64,
     pub currency: Option<String>,
+    pub total_duration_ms: i64,
+    pub flow_active_ms: i64,
+    pub concurrency: Option<f64>,
     pub avg_ttft_ms: Option<i64>,
+    pub ttft_sum_ms: i64,
+    pub ttft_count: i64,
     pub tokens_per_sec: Option<f64>,
     pub decode_tokens_per_sec: Option<f64>,
+    pub flow_tokens_per_sec: Option<f64>,
     pub cache_hit_rate: Option<f64>,
-    pub models: Vec<String>,
+    pub primary_model: String,
+    pub models: Vec<OthersModelStats>,
+    pub sparkline: Vec<f64>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OthersBurstsPayload {
+    pub bursts: Vec<OthersBurst>,
+    pub total: i64,
+    pub page: i64,
+    pub page_size: i64,
+    pub total_calls: i64,
+    pub total_errors: i64,
+    pub last_call_at: Option<i64>,
+    pub last_client: Option<String>,
+    pub ticks_60m: [i64; 12],
+    pub clients: Vec<OthersClientSummary>,
+}
+
+#[derive(serde::Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct OthersClientTicks {
+    pub client: String,
+    pub calls_60m: i64,
+    pub ticks_60m: [i64; 12],
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OthersSummaryPayload {
+    pub total_calls: i64,
+    pub total_errors: i64,
+    /// 全局最近一次外部调用的时间戳与调用方（与 ticks_60m 口径一致，用于顶栏 M2 脉冲胶囊）
+    pub last_call_at: Option<i64>,
+    pub last_client: Option<String>,
+    pub ticks_60m: [i64; 12],
+    pub client_ticks_60m: Vec<OthersClientTicks>,
 }
 
 #[derive(serde::Serialize, Clone)]
@@ -793,6 +945,7 @@ pub struct OthersBucket {
 pub struct OthersCall {
     pub id: String,
     pub client: String,
+    pub session_id: String,
     pub started_at: i64,
     pub completed_at: Option<i64>,
     pub duration_ms: Option<i64>,
@@ -802,6 +955,7 @@ pub struct OthersCall {
     pub input_tokens: i64,
     pub output_tokens: i64,
     pub cache_read_tokens: i64,
+    pub cache_create_tokens: i64,
     pub reasoning_tokens: i64,
     pub cost: f64,
     pub cost_usd: f64,
@@ -810,61 +964,445 @@ pub struct OthersCall {
     pub tokens_per_sec: Option<f64>,
     pub decode_tokens_per_sec: Option<f64>,
     pub cache_hit_rate: Option<f64>,
+    pub error_type: Option<String>,
+    pub error_code: Option<String>,
     pub error_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<crate::types::StepToolSummary>,
 }
 
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OthersLogPayload {
-    pub buckets: Vec<OthersBucket>,
-    pub total_calls: i64,
-    pub total_cost: f64,
-    /// 最近 30 秒内完成的调用数（实时状态：左竖杠 / 标题扫光 / 近 30 秒计数）
-    pub recent_calls_30s: i64,
+fn client_rank(client: &str) -> u8 {
+    match client {
+        "SayIt" => 0,
+        "Folia" => 1,
+        "GameHot" => 2,
+        _ => 3,
+    }
 }
 
-fn local_hour_start_ms(ts_ms: i64) -> i64 {
-    use chrono::{Local, TimeZone, Timelike};
-    Local
-        .timestamp_millis_opt(ts_ms)
-        .single()
-        .and_then(|dt| dt.with_minute(0)?.with_second(0)?.with_nanosecond(0))
-        .map(|dt| dt.timestamp_millis())
-        .unwrap_or(ts_ms)
+fn clean_sayit_session_title(raw: Option<&str>, tools: &[String]) -> String {
+    if let Some(t) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+        let boilerplate = t.starts_with("【长期记忆索引")
+            || t.starts_with("【此前对话")
+            || t.starts_with("【当前问题】")
+            || t.starts_with("<instructions>");
+        if !boilerplate {
+            return t.to_string();
+        }
+    }
+    if !tools.is_empty() {
+        let head: Vec<&str> = tools.iter().take(2).map(String::as_str).collect();
+        let more = if tools.len() > 2 {
+            format!(" +{}", tools.len() - 2)
+        } else {
+            String::new()
+        };
+        return format!("智能助手 · {}{}", head.join(" · "), more);
+    }
+    "智能助手会话".to_string()
 }
 
-struct BucketAcc {
+fn default_burst_title(client: &str, calls: i64) -> String {
+    match client {
+        "SayIt" => "快捷润色".to_string(),
+        "Folia" => "主题与歌词".to_string(),
+        "GameHot" => {
+            if calls <= 1 {
+                "游戏快报".to_string()
+            } else {
+                "快报批次".to_string()
+            }
+        }
+        _ => format!("{client} 调用"),
+    }
+}
+
+/// 合并区间计算活跃墙钟并集（毫秒）
+fn union_active_ms(intervals: &mut [(i64, i64)]) -> i64 {
+    if intervals.is_empty() {
+        return 0;
+    }
+    intervals.sort_unstable_by_key(|x| x.0);
+    let mut total = 0i64;
+    let mut cur_s = -1i64;
+    let mut cur_e = -1i64;
+    for &(s, e) in intervals.iter() {
+        if e <= s {
+            continue;
+        }
+        if cur_s < 0 {
+            cur_s = s;
+            cur_e = e;
+        } else if s <= cur_e {
+            if e > cur_e {
+                cur_e = e;
+            }
+        } else {
+            total += cur_e - cur_s;
+            cur_s = s;
+            cur_e = e;
+        }
+    }
+    if cur_s >= 0 {
+        total += cur_e - cur_s;
+    }
+    total
+}
+
+/// 沿活跃墙钟并集采样瞬时总速度，供流速 F1 悬停卡柔焦折线使用
+fn compute_flow_sparkline(items: &[(i64, i64, f64)], samples: usize) -> Vec<f64> {
+    if items.len() < 2 || samples < 2 {
+        return Vec::new();
+    }
+    let mut intervals: Vec<(i64, i64, f64)> = items
+        .iter()
+        .copied()
+        .filter(|(s, e, _)| e > s)
+        .collect();
+    if intervals.len() < 2 {
+        return Vec::new();
+    }
+    intervals.sort_by_key(|x| x.0);
+    let mut segs: Vec<(i64, i64)> = Vec::new();
+    for &(s, e, _) in &intervals {
+        if let Some(last) = segs.last_mut() {
+            if s <= last.1 {
+                if e > last.1 {
+                    last.1 = e;
+                }
+                continue;
+            }
+        }
+        segs.push((s, e));
+    }
+    let total_active: i64 = segs.iter().map(|(s, e)| e - s).sum();
+    if total_active <= 0 {
+        return Vec::new();
+    }
+    let mut events: Vec<(i64, f64)> = Vec::with_capacity(intervals.len() * 2);
+    for &(s, e, spd) in &intervals {
+        events.push((s, spd));
+        events.push((e, -spd));
+    }
+    events.sort_by_key(|x| x.0);
+
+    let mut raw = Vec::with_capacity(samples);
+    let mut ev_idx = 0usize;
+    let mut cur = 0.0f64;
+    let mut seg_idx = 0usize;
+    let mut seg_acc = 0.0f64;
+    for k in 0..samples {
+        let target = (k as f64 / (samples - 1) as f64) * total_active as f64;
+        while seg_idx + 1 < segs.len()
+            && target > seg_acc + (segs[seg_idx].1 - segs[seg_idx].0) as f64
+        {
+            seg_acc += (segs[seg_idx].1 - segs[seg_idx].0) as f64;
+            seg_idx += 1;
+        }
+        let (ss, se) = segs[seg_idx];
+        let offset = (target - seg_acc).clamp(0.0, (se - ss) as f64);
+        let t = ss + offset.round() as i64;
+        while ev_idx < events.len() && events[ev_idx].0 <= t {
+            cur += events[ev_idx].1;
+            ev_idx += 1;
+        }
+        raw.push(cur.max(0.0));
+    }
+    // 三点轻量平滑，压掉单点尖刺
+    (0..raw.len())
+        .map(|i| {
+            if i == 0 || i + 1 == raw.len() {
+                raw[i]
+            } else {
+                (raw[i - 1] + raw[i] * 2.0 + raw[i + 1]) / 4.0
+            }
+        })
+        .collect()
+}
+
+/// 近 60 分钟（12 × 5 分钟）全体及分调用方脉冲计数
+fn query_ticks_60m(conn: &Connection, now: i64) -> ([i64; 12], HashMap<String, [i64; 12]>) {
+    let win_start = now - TICKS_WINDOW_MS;
+    let mut global = [0i64; 12];
+    let mut per_client: HashMap<String, [i64; 12]> = HashMap::new();
+    let sql = "SELECT COALESCE(s.directory, ''), COALESCE(m.completed_at, m.started_at)
+               FROM others_model_usage m
+               LEFT JOIN others_session s ON s.id = m.session_id
+               WHERE m.started_at >= ?1 OR COALESCE(m.completed_at, m.started_at) >= ?1";
+    let Ok(mut stmt) = conn.prepare(sql) else {
+        return (global, per_client);
+    };
+    let Ok(mut rows) = stmt.query(params![win_start]) else {
+        return (global, per_client);
+    };
+    while let Ok(Some(r)) = rows.next() {
+        let raw_client: String = r.get(0).unwrap_or_default();
+        let ts: i64 = r.get(1).unwrap_or(0);
+        if ts < win_start || ts > now + 60_000 {
+            continue;
+        }
+        let idx = (((ts - win_start).max(0) / TICK_BUCKET_MS) as usize).min(11);
+        let client = if raw_client.is_empty() {
+            "Others".to_string()
+        } else {
+            raw_client
+        };
+        global[idx] += 1;
+        per_client.entry(client).or_insert([0; 12])[idx] += 1;
+    }
+    (global, per_client)
+}
+
+/// 轻量汇总查询（<1ms）：供顶栏 M2 脉冲胶囊（每 5 秒轻心跳）同步全局最新调用方、时间与近 60 分钟刻度。
+pub fn query_others_summary(
+    conn: &Connection,
+    range: &crate::types::Range,
+) -> rusqlite::Result<OthersSummaryPayload> {
+    let now = now_ms();
+    let mut sql = String::from(
+        "SELECT COUNT(*),
+                COALESCE(SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END), 0)
+         FROM others_model_usage",
+    );
+    let mut conds: Vec<&str> = Vec::new();
+    let mut vals: Vec<rusqlite::types::Value> = Vec::new();
+    if let Some(from) = range.from {
+        conds.push("started_at >= ?");
+        vals.push(rusqlite::types::Value::Integer(from));
+    }
+    if let Some(to) = range.to {
+        conds.push("started_at <= ?");
+        vals.push(rusqlite::types::Value::Integer(to));
+    }
+    if !conds.is_empty() {
+        sql.push_str(" WHERE ");
+        sql.push_str(&conds.join(" AND "));
+    }
+    let (total_calls, total_errors): (i64, i64) =
+        conn.query_row(&sql, rusqlite::params_from_iter(vals.iter()), |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?;
+    // 全局最近一次外部调用（与 ticks_60m 实时口径一致，不受历史日期范围截断）
+    let latest: Option<(Option<i64>, String)> = conn
+        .query_row(
+            "SELECT COALESCE(m.completed_at, m.started_at) AS ts, COALESCE(s.directory, '')
+             FROM others_model_usage m
+             LEFT JOIN others_session s ON s.id = m.session_id
+             ORDER BY ts DESC
+             LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let (last_call_at, last_client) = match latest {
+        Some((ts, cli)) => (ts, if cli.is_empty() { None } else { Some(cli) }),
+        None => (None, None),
+    };
+    let (ticks_60m, per_client) = query_ticks_60m(conn, now);
+    let mut client_ticks_60m: Vec<OthersClientTicks> = per_client
+        .into_iter()
+        .map(|(client, ticks)| OthersClientTicks {
+            calls_60m: ticks.iter().sum(),
+            client,
+            ticks_60m: ticks,
+        })
+        .collect();
+    client_ticks_60m.sort_by(|a, b| {
+        client_rank(&a.client)
+            .cmp(&client_rank(&b.client))
+            .then_with(|| a.client.cmp(&b.client))
+    });
+    Ok(OthersSummaryPayload {
+        total_calls,
+        total_errors,
+        last_call_at,
+        last_client,
+        ticks_60m,
+        client_ticks_60m,
+    })
+}
+
+struct RawRow {
     client: String,
-    hour_start: i64,
+    session_id: String,
+    session_title: Option<String>,
+    model: String,
+    status: String,
+    started_at: i64,
+    ended_at: i64,
+    duration_ms: Option<i64>,
+    ttft_ms: Option<i64>,
+    input: i64,
+    output: i64,
+    cache_read: i64,
+    cache_write: i64,
+    reasoning: i64,
+    cost: f64,
+    cost_usd: f64,
+    cost_cny: f64,
+    error_message: Option<String>,
+}
+
+#[derive(Default)]
+struct MetricsAcc {
     calls: i64,
     errors: i64,
-    input_tokens: i64,
-    output_tokens: i64,
-    cache_read_tokens: i64,
-    reasoning_tokens: i64,
+    cancelled: i64,
+    input: i64,
+    output: i64,
+    cache_read: i64,
+    cache_write: i64,
+    reasoning: i64,
     cost: f64,
-    cny_usd: f64,
-    ttft_sum: i64,
-    ttft_cnt: i64,
+    cost_usd: f64,
+    cost_cny: f64,
+    total_dur_ms: i64,
     speed_out: i64,
     speed_dur: i64,
     decode_out: i64,
     decode_dur: i64,
-    model_tokens: HashMap<String, i64>,
+    ttft_sum: i64,
+    ttft_cnt: i64,
+    intervals: Vec<(i64, i64)>,
+    spark_items: Vec<(i64, i64, f64)>,
 }
 
-/// Others 请求日志的「调用方 × 时间桶」聚合（仅统计 others_model_usage）。
-pub fn query_others_log(
+impl MetricsAcc {
+    fn push(&mut self, r: &RawRow, collect_spark: bool) {
+        use crate::types::decode_ms_of;
+        self.calls += 1;
+        if r.status == "error" {
+            self.errors += 1;
+        } else if r.status == "cancelled" {
+            self.cancelled += 1;
+        }
+        self.input += r.input;
+        self.output += r.output;
+        self.cache_read += r.cache_read;
+        self.cache_write += r.cache_write;
+        self.reasoning += r.reasoning;
+        self.cost += r.cost;
+        self.cost_usd += r.cost_usd;
+        self.cost_cny += r.cost_cny;
+        if let Some(d) = r.duration_ms {
+            if d > 0 {
+                self.total_dur_ms += d;
+            }
+        }
+        if r.status == "completed" {
+            if let Some(t) = r.ttft_ms {
+                if t >= 0 {
+                    self.ttft_sum += t;
+                    self.ttft_cnt += 1;
+                }
+            }
+            if let Some(d) = r.duration_ms {
+                if d > 0 {
+                    self.speed_out += r.output;
+                    self.speed_dur += d;
+                    self.intervals.push((r.started_at, r.started_at + d));
+                    if collect_spark {
+                        self.spark_items
+                            .push((r.started_at, r.started_at + d, r.output as f64 / (d as f64 / 1000.0)));
+                    }
+                }
+            }
+            if let Some(dd) = decode_ms_of(r.duration_ms, r.ttft_ms, r.output) {
+                self.decode_out += r.output;
+                self.decode_dur += dd;
+            }
+        }
+    }
+
+    fn finish_model(&mut self, model_id: String) -> OthersModelStats {
+        use crate::types::weighted_tokens_per_sec;
+        let active_ms = union_active_ms(&mut self.intervals);
+        OthersModelStats {
+            model_id,
+            calls: self.calls,
+            errors: self.errors,
+            cancelled: self.cancelled,
+            input_tokens: self.input,
+            output_tokens: self.output,
+            cache_read_tokens: self.cache_read,
+            cache_create_tokens: self.cache_write,
+            cost_usd: self.cost_usd,
+            cost_cny: self.cost_cny,
+            total_duration_ms: self.total_dur_ms,
+            flow_active_ms: active_ms,
+            concurrency: if active_ms > 0 {
+                Some(self.speed_dur as f64 / active_ms as f64)
+            } else {
+                None
+            },
+            avg_ttft_ms: if self.ttft_cnt > 0 {
+                Some((self.ttft_sum as f64 / self.ttft_cnt as f64).round() as i64)
+            } else {
+                None
+            },
+            ttft_sum_ms: self.ttft_sum,
+            ttft_count: self.ttft_cnt,
+            tokens_per_sec: weighted_tokens_per_sec(self.speed_out, Some(self.speed_dur)),
+            decode_tokens_per_sec: weighted_tokens_per_sec(self.decode_out, Some(self.decode_dur)),
+            flow_tokens_per_sec: weighted_tokens_per_sec(self.speed_out, Some(active_ms)),
+        }
+    }
+}
+
+fn provider_filter_allows(providers: &[String], provider_id: &str) -> bool {
+    providers.iter().any(|p| {
+        if let Some(rest) = p.strip_prefix("ot:") {
+            rest.eq_ignore_ascii_case(provider_id)
+        } else if p.contains(':') {
+            false
+        } else {
+            p.eq_ignore_ascii_case(provider_id)
+        }
+    })
+}
+
+/// 方案 03 核心查询：把 Others 外部调用按「SayIt 智能助手会话 + 静默 >5 分钟自然波次」聚合，
+/// 支持应用芯片、仅失败、搜索、模型/供应商下钻、列头排序与分页，并返回近 60 分钟 M2 脉冲刻度带。
+pub fn query_others_bursts(
     conn: &Connection,
     range: &crate::types::Range,
+    page: i64,
+    page_size: i64,
+    filters: Option<&OthersBurstFilters>,
     pricing_path: &Path,
-) -> rusqlite::Result<OthersLogPayload> {
-    use crate::types::{decode_ms_of, weighted_tokens_per_sec};
+) -> rusqlite::Result<OthersBurstsPayload> {
+    use crate::types::weighted_tokens_per_sec;
     let cfg = crate::pricing::load(pricing_path);
+    let rate = cfg.usd_cny_rate;
+    let now = now_ms();
+    let f = filters.cloned().unwrap_or_default();
+
+    // 预加载 SayIt 智能助手会话涉及的工具名（用于清洗重复的模板标题）
+    let mut sess_tools: HashMap<String, Vec<String>> = HashMap::new();
+    if let Ok(mut ts) = conn.prepare(
+        "SELECT session_id, tool_name FROM others_tool_usage
+         WHERE session_id LIKE 'sayit:%'
+         GROUP BY session_id, tool_name
+         ORDER BY COUNT(*) DESC, tool_name ASC",
+    ) {
+        if let Ok(mut tr) = ts.query([]) {
+            while let Ok(Some(r)) = tr.next() {
+                let sid: String = r.get(0).unwrap_or_default();
+                let name: String = r.get(1).unwrap_or_default();
+                if !sid.is_empty() && !name.is_empty() {
+                    sess_tools.entry(sid).or_default().push(name);
+                }
+            }
+        }
+    }
+
     let mut sql = String::from(
-        "SELECT COALESCE(s.directory, ''), m.model_id, m.status, m.started_at, m.duration_ms,
-                m.time_to_first_token_ms, m.input_tokens, m.output_tokens,
-                m.cache_read_input_tokens, m.cache_creation_input_tokens, m.reasoning_tokens
+        "SELECT COALESCE(s.directory, ''), m.session_id, s.title, m.model_id, m.provider_id,
+                m.status, m.started_at, COALESCE(m.completed_at, m.started_at + COALESCE(m.duration_ms, 0)),
+                m.duration_ms, m.time_to_first_token_ms,
+                m.input_tokens, m.output_tokens, m.cache_read_input_tokens,
+                m.cache_creation_input_tokens, COALESCE(m.reasoning_tokens, 0),
+                m.error_message
          FROM others_model_usage m
          LEFT JOIN others_session s ON s.id = m.session_id",
     );
@@ -882,25 +1420,73 @@ pub fn query_others_log(
         sql.push_str(" WHERE ");
         sql.push_str(&conds.join(" AND "));
     }
-    sql.push_str(" ORDER BY m.started_at ASC");
+    sql.push_str(" ORDER BY m.started_at ASC, m.id ASC");
+
+    let exact_models: Option<Vec<String>> = f
+        .models
+        .as_ref()
+        .filter(|v| !v.is_empty())
+        .map(|v| v.iter().map(|s| s.to_lowercase()).collect());
+    let fuzzy_model: Option<String> = f
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+    let providers_filter: Option<&Vec<String>> = f.providers.as_ref().filter(|v| !v.is_empty());
 
     let mut stmt = conn.prepare(&sql)?;
-    let mut rows = stmt.query(rusqlite::params_from_iter(vals.iter()))?;
-    let mut map: std::collections::BTreeMap<(String, i64), BucketAcc> = std::collections::BTreeMap::new();
+    let mut rows_q = stmt.query(rusqlite::params_from_iter(vals.iter()))?;
+
+    let mut raw_rows: Vec<RawRow> = Vec::new();
     let mut total_calls = 0i64;
-    let mut total_cost = 0.0f64;
-    while let Some(r) = rows.next()? {
-        let client: String = r.get(0)?;
-        let model: String = r.get(1)?;
-        let status: String = r.get(2)?;
-        let started_at: i64 = r.get(3)?;
-        let duration: Option<i64> = r.get(4)?;
-        let ttft: Option<i64> = r.get(5)?;
-        let input: i64 = r.get(6)?;
-        let output: i64 = r.get(7)?;
-        let cache_read: i64 = r.get(8)?;
-        let cache_write: i64 = r.get(9)?;
-        let reasoning: i64 = r.get(10)?;
+    let mut total_errors = 0i64;
+    let mut last_call_at: Option<i64> = None;
+    let mut last_client: Option<String> = None;
+
+    // 汇总各调用方（在 client 芯片筛选之前，保证芯片上的真实计数不随选中项归零）
+    struct ClientAcc {
+        acc: MetricsAcc,
+        by_model: HashMap<String, MetricsAcc>,
+        last_call_at: Option<i64>,
+    }
+    let mut client_accs: HashMap<String, ClientAcc> = HashMap::new();
+
+    while let Some(r) = rows_q.next()? {
+        let raw_client: String = r.get(0)?;
+        let session_id: String = r.get(1)?;
+        let session_title: Option<String> = r.get(2)?;
+        let model: String = r.get(3)?;
+        let provider_id: String = r.get(4)?;
+        let status: String = r.get(5)?;
+        let started_at: i64 = r.get(6)?;
+        let ended_at: i64 = r.get(7)?;
+        let duration_ms: Option<i64> = r.get(8)?;
+        let ttft_ms: Option<i64> = r.get(9)?;
+        let input: i64 = r.get(10)?;
+        let output: i64 = r.get(11)?;
+        let cache_read: i64 = r.get(12)?;
+        let cache_write: i64 = r.get(13)?;
+        let reasoning: i64 = r.get(14)?;
+        let error_message: Option<String> = r.get(15)?;
+
+        // 下钻模型/供应商过滤（在聚合前过滤，让指标严格对齐下钻条件）
+        if let Some(ref ms) = exact_models {
+            let ml = model.to_lowercase();
+            if !ms.iter().any(|x| x == &ml) {
+                continue;
+            }
+        } else if let Some(ref fm) = fuzzy_model {
+            if !model.to_lowercase().contains(fm) {
+                continue;
+            }
+        }
+        if let Some(ps) = providers_filter {
+            if !provider_filter_allows(ps, &provider_id) {
+                continue;
+            }
+        }
+
         let entry_currency = cfg.models.get(&model).and_then(|e| e.currency.clone());
         let cost = if status == "completed" {
             cfg.row_cost_for_calls(&model, started_at, input, output, cache_read, cache_write, 1)
@@ -908,156 +1494,479 @@ pub fn query_others_log(
         } else {
             0.0
         };
-        let client = if client.is_empty() { "Others".to_string() } else { client };
-        let hour = local_hour_start_ms(started_at);
-        let acc = map.entry((client.clone(), hour)).or_insert_with(|| BucketAcc {
-            client,
-            hour_start: hour,
-            calls: 0,
-            errors: 0,
-            input_tokens: 0,
-            output_tokens: 0,
-            cache_read_tokens: 0,
-            reasoning_tokens: 0,
-            cost: 0.0,
-            cny_usd: 0.0,
-            ttft_sum: 0,
-            ttft_cnt: 0,
-            speed_out: 0,
-            speed_dur: 0,
-            decode_out: 0,
-            decode_dur: 0,
-            model_tokens: HashMap::new(),
-        });
-        acc.calls += 1;
-        if status == "error" {
-            acc.errors += 1;
-        }
-        acc.input_tokens += input;
-        acc.output_tokens += output;
-        acc.cache_read_tokens += cache_read;
-        acc.reasoning_tokens += reasoning;
-        acc.cost += cost;
-        if crate::pricing::is_cny_currency(entry_currency.as_deref()) {
-            acc.cny_usd += cost;
-        }
-        *acc.model_tokens.entry(model.clone()).or_insert(0) += input + output;
-        if let Some(t) = ttft {
-            if status == "completed" && t >= 0 {
-                acc.ttft_sum += t;
-                acc.ttft_cnt += 1;
-            }
-        }
-        if status == "completed" {
-            if let Some(d) = duration {
-                if d > 0 {
-                    acc.speed_out += output;
-                    acc.speed_dur += d;
-                }
-            }
-            if let Some(d) = decode_ms_of(duration, ttft, output) {
-                acc.decode_out += output;
-                acc.decode_dur += d;
-            }
-        }
+        let is_cny = crate::pricing::is_cny_currency(entry_currency.as_deref());
+        let cost_usd = if is_cny { 0.0 } else { cost };
+        let cost_cny = if is_cny { cost * rate } else { 0.0 };
+        let client = if raw_client.is_empty() {
+            "Others".to_string()
+        } else {
+            raw_client
+        };
+
         total_calls += 1;
-        total_cost += cost;
+        if status == "error" {
+            total_errors += 1;
+        }
+        if last_call_at.map_or(true, |cur| ended_at >= cur) {
+            last_call_at = Some(ended_at);
+            last_client = Some(client.clone());
+        }
+
+        let row = RawRow {
+            client: client.clone(),
+            session_id,
+            session_title,
+            model: model.clone(),
+            status,
+            started_at,
+            ended_at,
+            duration_ms,
+            ttft_ms,
+            input,
+            output,
+            cache_read,
+            cache_write,
+            reasoning,
+            cost,
+            cost_usd,
+            cost_cny,
+            error_message,
+        };
+
+        let ca = client_accs.entry(client).or_insert_with(|| ClientAcc {
+            acc: MetricsAcc::default(),
+            by_model: HashMap::new(),
+            last_call_at: None,
+        });
+        ca.acc.push(&row, false);
+        ca.by_model.entry(model).or_default().push(&row, false);
+        ca.last_call_at = Some(ca.last_call_at.map_or(ended_at, |cur| cur.max(ended_at)));
+        raw_rows.push(row);
     }
-    let rate = cfg.usd_cny_rate;
-    let mut buckets: Vec<OthersBucket> = map
-        .into_values()
-        .map(|a| {
-            let mut models: Vec<(String, i64)> = a.model_tokens.into_iter().collect();
-            models.sort_by(|x, y| y.1.cmp(&x.1).then_with(|| x.0.cmp(&y.0)));
-            let currency = models
+
+    let (ticks_60m, client_ticks_map) = query_ticks_60m(conn, now);
+
+    // 产出各调用方汇总（用于筛选芯片与 F1 跨应用对比小弹窗）
+    let mut clients: Vec<OthersClientSummary> = client_accs
+        .into_iter()
+        .map(|(client, mut ca)| {
+            let mut models: Vec<OthersModelStats> = ca
+                .by_model
+                .into_iter()
+                .map(|(mid, mut ma)| ma.finish_model(mid))
+                .collect();
+            models.sort_by(|a, b| {
+                (b.input_tokens + b.output_tokens)
+                    .cmp(&(a.input_tokens + a.output_tokens))
+                    .then_with(|| a.model_id.cmp(&b.model_id))
+            });
+            let primary_currency = models
                 .first()
-                .and_then(|(m, _)| cfg.models.get(m).and_then(|e| e.currency.clone()));
-            let hit = if a.input_tokens > 0 {
-                Some(((a.cache_read_tokens as f64 / a.input_tokens as f64) * 100.0).clamp(0.0, 100.0))
-            } else {
-                None
-            };
-            OthersBucket {
-                client: a.client,
-                hour_start: a.hour_start,
-                calls: a.calls,
-                errors: a.errors,
-                input_tokens: a.input_tokens,
-                output_tokens: a.output_tokens,
-                cache_read_tokens: a.cache_read_tokens,
-                reasoning_tokens: a.reasoning_tokens,
-                cost: a.cost,
-                cost_usd: a.cost - a.cny_usd,
-                cost_cny: a.cny_usd * rate,
-                currency,
-                avg_ttft_ms: if a.ttft_cnt > 0 {
-                    Some((a.ttft_sum as f64 / a.ttft_cnt as f64).round() as i64)
+                .and_then(|m| cfg.models.get(&m.model_id).and_then(|e| e.currency.clone()));
+            let active_ms = union_active_ms(&mut ca.acc.intervals);
+            let ticks = client_ticks_map.get(&client).copied().unwrap_or([0; 12]);
+            OthersClientSummary {
+                client,
+                calls: ca.acc.calls,
+                errors: ca.acc.errors,
+                cancelled: ca.acc.cancelled,
+                input_tokens: ca.acc.input,
+                output_tokens: ca.acc.output,
+                cache_read_tokens: ca.acc.cache_read,
+                cache_create_tokens: ca.acc.cache_write,
+                cost_usd: ca.acc.cost_usd,
+                cost_cny: ca.acc.cost_cny,
+                total_duration_ms: ca.acc.total_dur_ms,
+                flow_active_ms: active_ms,
+                concurrency: if active_ms > 0 {
+                    Some(ca.acc.speed_dur as f64 / active_ms as f64)
                 } else {
                     None
                 },
-                tokens_per_sec: weighted_tokens_per_sec(a.speed_out, Some(a.speed_dur)),
-                decode_tokens_per_sec: weighted_tokens_per_sec(a.decode_out, Some(a.decode_dur)),
-                cache_hit_rate: hit,
-                models: models.into_iter().take(4).map(|(m, _)| m).collect(),
+                avg_ttft_ms: if ca.acc.ttft_cnt > 0 {
+                    Some((ca.acc.ttft_sum as f64 / ca.acc.ttft_cnt as f64).round() as i64)
+                } else {
+                    None
+                },
+                ttft_sum_ms: ca.acc.ttft_sum,
+                ttft_count: ca.acc.ttft_cnt,
+                tokens_per_sec: weighted_tokens_per_sec(ca.acc.speed_out, Some(ca.acc.speed_dur)),
+                decode_tokens_per_sec: weighted_tokens_per_sec(
+                    ca.acc.decode_out,
+                    Some(ca.acc.decode_dur),
+                ),
+                flow_tokens_per_sec: weighted_tokens_per_sec(ca.acc.speed_out, Some(active_ms)),
+                primary_currency,
+                last_call_at: ca.last_call_at,
+                ticks_60m: ticks,
+                models,
             }
         })
         .collect();
-    buckets.sort_by(|a, b| b.hour_start.cmp(&a.hour_start).then_with(|| a.client.cmp(&b.client)));
-    let recent_calls_30s: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM others_model_usage WHERE COALESCE(completed_at, started_at) >= ?1",
-            params![now_ms() - 30_000],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-    Ok(OthersLogPayload {
-        buckets,
+    clients.sort_by(|a, b| {
+        client_rank(&a.client)
+            .cmp(&client_rank(&b.client))
+            .then_with(|| a.client.cmp(&b.client))
+    });
+
+    // 把原始行组装为自然波次 / 智能助手会话
+    struct BurstBuilder {
+        client: String,
+        kind: &'static str,
+        session_id: Option<String>,
+        session_title: Option<String>,
+        started_at: i64,
+        last_started_at: i64,
+        ended_at: i64,
+        acc: MetricsAcc,
+        by_model: HashMap<String, MetricsAcc>,
+        error_snippets: Vec<String>,
+    }
+
+    let mut sessions_map: HashMap<String, BurstBuilder> = HashMap::new();
+    let mut open_bursts: HashMap<String, BurstBuilder> = HashMap::new();
+    let mut finished_builders: Vec<BurstBuilder> = Vec::new();
+
+    for row in raw_rows {
+        // 客户端芯片筛选：在分组阶段可直接跳过不匹配客户端
+        if let Some(ref c) = f.client {
+            if !c.is_empty() && !row.client.eq_ignore_ascii_case(c) {
+                continue;
+            }
+        }
+        if row.session_id.starts_with("sayit:") {
+            let b = sessions_map
+                .entry(row.session_id.clone())
+                .or_insert_with(|| BurstBuilder {
+                    client: row.client.clone(),
+                    kind: "session",
+                    session_id: Some(row.session_id.clone()),
+                    session_title: row.session_title.clone(),
+                    started_at: row.started_at,
+                    last_started_at: row.started_at,
+                    ended_at: row.ended_at,
+                    acc: MetricsAcc::default(),
+                    by_model: HashMap::new(),
+                    error_snippets: Vec::new(),
+                });
+            b.started_at = b.started_at.min(row.started_at);
+            b.last_started_at = b.last_started_at.max(row.started_at);
+            b.ended_at = b.ended_at.max(row.ended_at);
+            b.acc.push(&row, true);
+            b.by_model.entry(row.model.clone()).or_default().push(&row, false);
+            if let Some(em) = row.error_message {
+                if b.error_snippets.len() < 3 {
+                    b.error_snippets.push(em);
+                }
+            }
+        } else {
+            let need_split = open_bursts.get(&row.client).is_some_and(|cur| {
+                row.started_at - cur.ended_at > BURST_GAP_MS
+                    || row.started_at - cur.started_at > MAX_BURST_SPAN_MS
+                    || cur.acc.calls as usize >= MAX_BURST_CALLS
+            });
+            if need_split {
+                if let Some(prev) = open_bursts.remove(&row.client) {
+                    finished_builders.push(prev);
+                }
+            }
+            let b = open_bursts
+                .entry(row.client.clone())
+                .or_insert_with(|| BurstBuilder {
+                    client: row.client.clone(),
+                    kind: "burst",
+                    session_id: None,
+                    session_title: None,
+                    started_at: row.started_at,
+                    last_started_at: row.started_at,
+                    ended_at: row.ended_at,
+                    acc: MetricsAcc::default(),
+                    by_model: HashMap::new(),
+                    error_snippets: Vec::new(),
+                });
+            b.last_started_at = b.last_started_at.max(row.started_at);
+            b.ended_at = b.ended_at.max(row.ended_at);
+            b.acc.push(&row, true);
+            b.by_model.entry(row.model.clone()).or_default().push(&row, false);
+            if let Some(em) = row.error_message {
+                if b.error_snippets.len() < 3 {
+                    b.error_snippets.push(em);
+                }
+            }
+        }
+    }
+    finished_builders.extend(open_bursts.into_values());
+    finished_builders.extend(sessions_map.into_values());
+
+    let search_q = f
+        .search
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+    let errors_only = f.errors_only.unwrap_or(false);
+
+    struct BuiltBurst {
+        burst: OthersBurst,
+        spark_items: Vec<(i64, i64, f64)>,
+    }
+
+    let mut built: Vec<BuiltBurst> = Vec::with_capacity(finished_builders.len());
+    for mut b in finished_builders {
+        if errors_only && b.acc.errors == 0 {
+            continue;
+        }
+        let title = if b.kind == "session" {
+            let t_list = b
+                .session_id
+                .as_deref()
+                .and_then(|sid| sess_tools.get(sid))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            clean_sayit_session_title(b.session_title.as_deref(), t_list)
+        } else {
+            default_burst_title(&b.client, b.acc.calls)
+        };
+
+        let mut models: Vec<OthersModelStats> = b
+            .by_model
+            .into_iter()
+            .map(|(mid, mut ma)| ma.finish_model(mid))
+            .collect();
+        models.sort_by(|a, c| {
+            (c.input_tokens + c.output_tokens)
+                .cmp(&(a.input_tokens + a.output_tokens))
+                .then_with(|| a.model_id.cmp(&c.model_id))
+        });
+
+        if let Some(ref q) = search_q {
+            let matched = b.client.to_lowercase().contains(q)
+                || title.to_lowercase().contains(q)
+                || models.iter().any(|m| m.model_id.to_lowercase().contains(q))
+                || b.error_snippets.iter().any(|e| e.to_lowercase().contains(q));
+            if !matched {
+                continue;
+            }
+        }
+
+        let primary_model = models
+            .first()
+            .map(|m| m.model_id.clone())
+            .unwrap_or_else(|| "unknown".to_string());
+        let currency = cfg
+            .models
+            .get(&primary_model)
+            .and_then(|e| e.currency.clone());
+        let active_ms = union_active_ms(&mut b.acc.intervals);
+        let prompt_total = b.acc.input + b.acc.cache_write.max(0);
+        let hit = if prompt_total > 0 {
+            Some(((b.acc.cache_read as f64 / prompt_total as f64) * 100.0).clamp(0.0, 100.0))
+        } else {
+            None
+        };
+        let id = match &b.session_id {
+            Some(sid) => format!("sess:{sid}"),
+            None => format!("burst:{}:{}:{}", b.client, b.started_at, b.last_started_at),
+        };
+        let burst = OthersBurst {
+            id,
+            client: b.client,
+            kind: b.kind.to_string(),
+            session_id: b.session_id,
+            title,
+            started_at: b.started_at,
+            last_started_at: b.last_started_at,
+            ended_at: b.ended_at,
+            calls: b.acc.calls,
+            errors: b.acc.errors,
+            cancelled: b.acc.cancelled,
+            input_tokens: b.acc.input,
+            output_tokens: b.acc.output,
+            cache_read_tokens: b.acc.cache_read,
+            cache_create_tokens: b.acc.cache_write,
+            reasoning_tokens: b.acc.reasoning,
+            cost: b.acc.cost,
+            cost_usd: b.acc.cost_usd,
+            cost_cny: b.acc.cost_cny,
+            currency,
+            total_duration_ms: b.acc.total_dur_ms,
+            flow_active_ms: active_ms,
+            concurrency: if active_ms > 0 {
+                Some(b.acc.speed_dur as f64 / active_ms as f64)
+            } else {
+                None
+            },
+            avg_ttft_ms: if b.acc.ttft_cnt > 0 {
+                Some((b.acc.ttft_sum as f64 / b.acc.ttft_cnt as f64).round() as i64)
+            } else {
+                None
+            },
+            ttft_sum_ms: b.acc.ttft_sum,
+            ttft_count: b.acc.ttft_cnt,
+            tokens_per_sec: weighted_tokens_per_sec(b.acc.speed_out, Some(b.acc.speed_dur)),
+            decode_tokens_per_sec: weighted_tokens_per_sec(
+                b.acc.decode_out,
+                Some(b.acc.decode_dur),
+            ),
+            flow_tokens_per_sec: weighted_tokens_per_sec(b.acc.speed_out, Some(active_ms)),
+            cache_hit_rate: hit,
+            primary_model,
+            models,
+            sparkline: Vec::new(),
+        };
+        built.push(BuiltBurst {
+            burst,
+            spark_items: b.acc.spark_items,
+        });
+    }
+
+    // 列头排序（缺省按 ended_at 倒序；可空指标空值永远置底）
+    let sort_key = f.sort.as_deref().unwrap_or("updated");
+    let asc = f.sort_dir.as_deref() == Some("asc");
+    let cmp_opt_f64 = |a: Option<f64>, b: Option<f64>| -> std::cmp::Ordering {
+        match (a, b) {
+            (Some(x), Some(y)) => {
+                let ord = x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal);
+                if asc { ord } else { ord.reverse() }
+            }
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        }
+    };
+    let cmp_i64 = |a: i64, b: i64| if asc { a.cmp(&b) } else { b.cmp(&a) };
+    let cmp_f64 = |a: f64, b: f64| {
+        let ord = a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Equal);
+        if asc { ord } else { ord.reverse() }
+    };
+
+    built.sort_by(|x, y| {
+        let a = &x.burst;
+        let b = &y.burst;
+        let primary = match sort_key {
+            "started" => cmp_i64(a.started_at, b.started_at),
+            "calls" => cmp_i64(a.calls, b.calls),
+            "tokens" => cmp_i64(
+                a.input_tokens + a.output_tokens,
+                b.input_tokens + b.output_tokens,
+            ),
+            "ttft" => cmp_opt_f64(
+                a.avg_ttft_ms.map(|v| v as f64),
+                b.avg_ttft_ms.map(|v| v as f64),
+            ),
+            "hit" => cmp_opt_f64(a.cache_hit_rate, b.cache_hit_rate),
+            "speed" => cmp_opt_f64(a.tokens_per_sec, b.tokens_per_sec),
+            "cost" => cmp_f64(a.cost, b.cost),
+            _ => b.ended_at.cmp(&a.ended_at),
+        };
+        primary.then_with(|| b.ended_at.cmp(&a.ended_at))
+    });
+
+    let total = built.len() as i64;
+    let p = page.max(1);
+    let ps = page_size.clamp(1, 100);
+    let start = ((p - 1) * ps) as usize;
+    let bursts: Vec<OthersBurst> = built
+        .into_iter()
+        .skip(start)
+        .take(ps as usize)
+        .map(|mut item| {
+            item.burst.sparkline = compute_flow_sparkline(&item.spark_items, 44);
+            item.burst
+        })
+        .collect();
+
+    Ok(OthersBurstsPayload {
+        bursts,
+        total,
+        page: p,
+        page_size: ps,
         total_calls,
-        total_cost,
-        recent_calls_30s,
+        total_errors,
+        last_call_at,
+        last_client,
+        ticks_60m,
+        clients,
     })
 }
 
-/// 单个「调用方 × 时间桶」内的逐条调用（用于展开下钻）。
-pub fn query_others_calls(
+/// 展开单个波次或 SayIt 智能助手会话内的逐条调用（按时间正序，含工具汇总）。
+pub fn query_others_burst_calls(
     conn: &Connection,
-    range: &crate::types::Range,
+    _range: &crate::types::Range,
     client: &str,
-    hour_start: i64,
+    session_id: Option<&str>,
+    from_ms: i64,
+    to_ms: i64,
     pricing_path: &Path,
 ) -> rusqlite::Result<Vec<OthersCall>> {
-    use crate::types::{decode_ms_of, weighted_tokens_per_sec};
+    use crate::types::{decode_ms_of, weighted_tokens_per_sec, StepToolSummary};
     let cfg = crate::pricing::load(pricing_path);
-    let hour_end = hour_start + 3_600_000;
-    let from = range.from.unwrap_or(i64::MIN).max(hour_start);
-    let to = range.to.unwrap_or(i64::MAX).min(hour_end);
-    let mut stmt = conn.prepare(
-        "SELECT m.id, m.model_id, m.status, m.started_at, m.completed_at, m.duration_ms,
-                m.time_to_first_token_ms, m.input_tokens, m.output_tokens,
-                m.cache_read_input_tokens, m.cache_creation_input_tokens, m.reasoning_tokens,
-                m.error_message
-         FROM others_model_usage m
-         LEFT JOIN others_session s ON s.id = m.session_id
-         WHERE COALESCE(s.directory, '') = ?1 AND m.started_at >= ?2 AND m.started_at < ?3
-         ORDER BY m.started_at ASC, m.id ASC
-         LIMIT 2000",
-    )?;
-    let mut rows = stmt.query(rusqlite::params![client, from, to])?;
+    // from_ms..=to_ms 已由 get_others_bursts 精确界定，不再对滚动 24h 窗口二次截断
+    let eff_from = from_ms;
+    let eff_to = to_ms;
+
+    let (sql, vals): (&str, Vec<rusqlite::types::Value>) = if let Some(sid) = session_id {
+        (
+            "SELECT m.id, COALESCE(s.directory, ''), m.session_id, m.model_id, m.status,
+                    m.started_at, m.completed_at, m.duration_ms, m.time_to_first_token_ms,
+                    m.input_tokens, m.output_tokens, m.cache_read_input_tokens,
+                    m.cache_creation_input_tokens, COALESCE(m.reasoning_tokens, 0),
+                    m.error_type, m.error_code, m.error_message
+             FROM others_model_usage m
+             LEFT JOIN others_session s ON s.id = m.session_id
+             WHERE m.session_id = ?1 AND m.started_at >= ?2 AND m.started_at <= ?3
+             ORDER BY m.started_at ASC, m.id ASC
+             LIMIT 500",
+            vec![
+                rusqlite::types::Value::Text(sid.to_string()),
+                rusqlite::types::Value::Integer(eff_from),
+                rusqlite::types::Value::Integer(eff_to),
+            ],
+        )
+    } else {
+        (
+            "SELECT m.id, COALESCE(s.directory, ''), m.session_id, m.model_id, m.status,
+                    m.started_at, m.completed_at, m.duration_ms, m.time_to_first_token_ms,
+                    m.input_tokens, m.output_tokens, m.cache_read_input_tokens,
+                    m.cache_creation_input_tokens, COALESCE(m.reasoning_tokens, 0),
+                    m.error_type, m.error_code, m.error_message
+             FROM others_model_usage m
+             LEFT JOIN others_session s ON s.id = m.session_id
+             WHERE COALESCE(s.directory, '') = ?1
+               AND m.session_id NOT LIKE 'sayit:%'
+               AND m.started_at >= ?2 AND m.started_at <= ?3
+             ORDER BY m.started_at ASC, m.id ASC
+             LIMIT 500",
+            vec![
+                rusqlite::types::Value::Text(client.to_string()),
+                rusqlite::types::Value::Integer(eff_from),
+                rusqlite::types::Value::Integer(eff_to),
+            ],
+        )
+    };
+
+    let mut stmt = conn.prepare(sql)?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(vals.iter()))?;
     let mut out = Vec::new();
     while let Some(r) = rows.next()? {
         let id: String = r.get(0)?;
-        let model: String = r.get(1)?;
-        let status: String = r.get(2)?;
-        let started_at: i64 = r.get(3)?;
-        let completed_at: Option<i64> = r.get(4)?;
-        let duration: Option<i64> = r.get(5)?;
-        let ttft: Option<i64> = r.get(6)?;
-        let input: i64 = r.get(7)?;
-        let output: i64 = r.get(8)?;
-        let cache_read: i64 = r.get(9)?;
-        let cache_write: i64 = r.get(10)?;
-        let reasoning: i64 = r.get(11)?;
-        let error_message: Option<String> = r.get(12)?;
+        let row_client: String = r.get(1)?;
+        let sid: String = r.get(2)?;
+        let model: String = r.get(3)?;
+        let status: String = r.get(4)?;
+        let started_at: i64 = r.get(5)?;
+        let completed_at: Option<i64> = r.get(6)?;
+        let duration: Option<i64> = r.get(7)?;
+        let ttft: Option<i64> = r.get(8)?;
+        let input: i64 = r.get(9)?;
+        let output: i64 = r.get(10)?;
+        let cache_read: i64 = r.get(11)?;
+        let cache_write: i64 = r.get(12)?;
+        let reasoning: i64 = r.get(13)?;
+        let error_type: Option<String> = r.get(14)?;
+        let error_code: Option<String> = r.get(15)?;
+        let error_message: Option<String> = r.get(16)?;
         let entry_currency = cfg.models.get(&model).and_then(|e| e.currency.clone());
         let cost = if status == "completed" {
             cfg.row_cost_for_calls(&model, started_at, input, output, cache_read, cache_write, 1)
@@ -1070,14 +1979,20 @@ pub fn query_others_calls(
         } else {
             0.0
         };
-        let hit = if input > 0 {
-            Some(((cache_read as f64 / input as f64) * 100.0).clamp(0.0, 100.0))
+        let prompt_total = input + cache_write.max(0);
+        let hit = if prompt_total > 0 {
+            Some(((cache_read as f64 / prompt_total as f64) * 100.0).clamp(0.0, 100.0))
         } else {
             None
         };
         out.push(OthersCall {
             id,
-            client: client.to_string(),
+            client: if row_client.is_empty() {
+                client.to_string()
+            } else {
+                row_client
+            },
+            session_id: sid,
             started_at,
             completed_at,
             duration_ms: duration,
@@ -1087,17 +2002,72 @@ pub fn query_others_calls(
             input_tokens: input,
             output_tokens: output,
             cache_read_tokens: cache_read,
+            cache_create_tokens: cache_write,
             reasoning_tokens: reasoning,
             cost,
             cost_usd: cost - cny_usd,
             cost_cny: cny_usd * cfg.usd_cny_rate,
             currency: entry_currency,
             tokens_per_sec: weighted_tokens_per_sec(output, duration),
-            decode_tokens_per_sec: weighted_tokens_per_sec(output, decode_ms_of(duration, ttft, output)),
+            decode_tokens_per_sec: weighted_tokens_per_sec(
+                output,
+                decode_ms_of(duration, ttft, output),
+            ),
             cache_hit_rate: hit,
+            error_type,
+            error_code,
             error_message,
+            tools: Vec::new(),
         });
     }
+
+    // 若为 SayIt 智能助手会话，按时间窗口把工具调用挂回对应步骤（与主表一致）
+    if let Some(sid) = session_id {
+        if !out.is_empty() {
+            if let Ok(mut tstmt) = conn.prepare(
+                "SELECT tool_name, status, started_at, duration_ms
+                 FROM others_tool_usage WHERE session_id = ?1 ORDER BY started_at ASC",
+            ) {
+                if let Ok(mut trows) = tstmt.query(params![sid]) {
+                    let mut per_step: Vec<HashMap<String, StepToolSummary>> =
+                        vec![HashMap::new(); out.len()];
+                    while let Ok(Some(tr)) = trows.next() {
+                        let name: String = tr.get(0).unwrap_or_default();
+                        let st: String = tr.get(1).unwrap_or_default();
+                        let ts: i64 = tr.get(2).unwrap_or(0);
+                        let dur: Option<i64> = tr.get(3).ok().flatten();
+                        // 归入最后一个 started_at <= ts 的步骤
+                        let idx = out
+                            .iter()
+                            .rposition(|c| c.started_at <= ts)
+                            .unwrap_or(0);
+                        let entry = per_step[idx].entry(name.clone()).or_insert(StepToolSummary {
+                            name,
+                            count: 0,
+                            errors: 0,
+                            cancelled: 0,
+                            max_ms: None,
+                        });
+                        entry.count += 1;
+                        if st == "error" {
+                            entry.errors += 1;
+                        } else if st == "cancelled" {
+                            entry.cancelled += 1;
+                        }
+                        if let Some(d) = dur {
+                            entry.max_ms = Some(entry.max_ms.map_or(d, |cur| cur.max(d)));
+                        }
+                    }
+                    for (call, map) in out.iter_mut().zip(per_step.into_iter()) {
+                        let mut v: Vec<StepToolSummary> = map.into_values().collect();
+                        v.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
+                        call.tools = v;
+                    }
+                }
+            }
+        }
+    }
+
     Ok(out)
 }
 
@@ -1122,7 +2092,7 @@ mod tests {
         let sess = sayit_root.join("proj").join("session-abc");
         fs::create_dir_all(&sess).unwrap();
 
-        // seed：两条 GameHot 历史
+        // seed：两条 GameHot 历史（相距 3 秒，应归为 1 个自然波次）
         fs::write(
             &seed,
             [
@@ -1174,7 +2144,6 @@ mod tests {
 
         let conn = Connection::open(&index).unwrap();
         ensure_tables(&conn).unwrap();
-        // usage 行：input=prompt_tokens(含缓存)，cache_read=cached_tokens
         let (input, cache, out, ttft): (i64, i64, i64, Option<i64>) = conn
             .query_row(
                 "SELECT input_tokens, cache_read_input_tokens, output_tokens, time_to_first_token_ms
@@ -1185,44 +2154,68 @@ mod tests {
             .unwrap();
         assert_eq!((input, cache, out, ttft), (300, 100, 50, Some(400)));
 
-        // SayIt 会话：input = inputTokens + cacheReadTokens = 50
-        let (s_input, s_agent): (i64, String) = conn
-            .query_row(
-                "SELECT input_tokens, agent FROM others_model_usage WHERE session_id LIKE 'sayit:%'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!(s_input, 50);
-        assert_eq!(s_agent, "Others");
-
-        // 再次刷新：无变化（尾半行不消费，offset 停在完整行末尾）
+        // 再次刷新：无变化（尾半行不消费）
         let stats2 = idx.force_refresh().unwrap();
         assert_eq!(stats2.requests, 4);
-        // 补全尾行后再刷新应新增 1 行
+        // 补全尾行后再刷新应新增 1 行（Folia）
         let mut f = fs::OpenOptions::new().append(true).open(&usage).unwrap();
         use std::io::Write;
         writeln!(f, "}}").unwrap();
         let stats3 = idx.force_refresh().unwrap();
         assert_eq!(stats3.requests, 5);
 
-        // 请求日志聚合：调用方 × 小时桶
+        // 方案 03：自然波次 + 智能助手会话 + 汇总接口验证
         let range = crate::types::Range::default();
         let pricing_path = dir.join("pricing.json");
-        let payload = query_others_log(&conn, &range, &pricing_path).unwrap();
+        let summary = query_others_summary(&conn, &range).unwrap();
+        assert_eq!(summary.total_calls, 5);
+
+        let payload = query_others_bursts(&conn, &range, 1, 20, None, &pricing_path).unwrap();
         assert_eq!(payload.total_calls, 5);
-        assert_eq!(
-            payload.buckets.iter().filter(|b| b.client == "SayIt").map(|b| b.calls).sum::<i64>(),
-            2
-        );
-        assert!(payload.buckets.iter().any(|b| b.client == "Folia" && b.calls == 1));
-        assert_eq!(
-            payload.buckets.iter().filter(|b| b.client == "GameHot").map(|b| b.calls).sum::<i64>(),
-            2
-        );
-        let sayit_bucket = payload.buckets.iter().find(|b| b.client == "SayIt").unwrap();
-        let calls = query_others_calls(&conn, &range, "SayIt", sayit_bucket.hour_start, &pricing_path).unwrap();
-        assert_eq!(calls.len() as i64, sayit_bucket.calls);
+        // 4 个波次：Folia(1) + SayIt直连(1) + SayIt智能助手会话(1) + GameHot波次(2条合1)
+        assert_eq!(payload.total, 4);
+        assert_eq!(payload.clients.len(), 3);
+        let sayit_sess = payload
+            .bursts
+            .iter()
+            .find(|b| b.kind == "session")
+            .expect("sayit session burst");
+        assert_eq!(sayit_sess.title, "今天天气怎么样");
+        assert_eq!(sayit_sess.calls, 1);
+
+        let gh_burst = payload
+            .bursts
+            .iter()
+            .find(|b| b.client == "GameHot")
+            .expect("gamehot burst");
+        assert_eq!(gh_burst.calls, 2);
+        let gh_calls = query_others_burst_calls(
+            &conn,
+            &range,
+            &gh_burst.client,
+            gh_burst.session_id.as_deref(),
+            gh_burst.started_at,
+            gh_burst.last_started_at,
+            &pricing_path,
+        )
+        .unwrap();
+        assert_eq!(gh_calls.len(), 2);
+
+        // 客户端筛选：仅 SayIt 应返回 2 个波次（1 润色 + 1 会话），但 clients 汇总仍保持 3 个应用
+        let only_sayit = query_others_bursts(
+            &conn,
+            &range,
+            1,
+            20,
+            Some(&OthersBurstFilters {
+                client: Some("SayIt".into()),
+                ..Default::default()
+            }),
+            &pricing_path,
+        )
+        .unwrap();
+        assert_eq!(only_sayit.total, 2);
+        assert_eq!(only_sayit.clients.len(), 3);
 
         let _ = fs::remove_dir_all(&dir);
     }

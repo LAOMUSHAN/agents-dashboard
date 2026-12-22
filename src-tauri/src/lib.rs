@@ -713,37 +713,73 @@ async fn get_dashboard(
     .map_err(|e| AppError::Task(e.to_string()))?
 }
 
-/// Others 请求日志折叠区：调用方 × 时间桶聚合（只在运行期由界面查询触发）。
+/// Others 轻量汇总（<1ms）：顶栏「外部调用」页签计数与 M2 60 分钟脉冲刻度带。
 #[tauri::command]
-async fn get_others_log(
+async fn get_others_summary(
     state: tauri::State<'_, AppState>,
     range: types::Range,
-) -> Result<others::OthersLogPayload, AppError> {
+) -> Result<others::OthersSummaryPayload, AppError> {
     let inner = state.inner.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let _ = inner.ensure_others(false);
         let conn = unified::open_index_query(&inner.index_path, SourceFilter::Others)?;
-        others::query_others_log(&conn, &range, &inner.pricing_path)
-            .map_err(|e| AppError::Task(e.to_string()))
+        others::query_others_summary(&conn, &range).map_err(|e| AppError::Task(e.to_string()))
     })
     .await
     .map_err(|e| AppError::Task(e.to_string()))?
 }
 
-/// Others 请求日志下钻：单个「调用方 × 时间桶」内的逐条调用。
+/// Others 同表页签（方案 03）：自然波次与 SayIt 智能助手会话列表（支持筛选/排序/分页/60m 脉冲刻度）。
 #[tauri::command]
-async fn get_others_calls(
+async fn get_others_bursts(
+    state: tauri::State<'_, AppState>,
+    range: types::Range,
+    page: i64,
+    page_size: i64,
+    filters: Option<others::OthersBurstFilters>,
+) -> Result<others::OthersBurstsPayload, AppError> {
+    let inner = state.inner.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = inner.ensure_others(false);
+        let conn = unified::open_index_query(&inner.index_path, SourceFilter::Others)?;
+        others::query_others_bursts(
+            &conn,
+            &range,
+            page,
+            page_size,
+            filters.as_ref(),
+            &inner.pricing_path,
+        )
+        .map_err(|e| AppError::Task(e.to_string()))
+    })
+    .await
+    .map_err(|e| AppError::Task(e.to_string()))?
+}
+
+/// Others 单波次/单智能助手会话展开：按时间正序返回逐条调用与工具汇总。
+#[tauri::command]
+async fn get_others_burst_calls(
     state: tauri::State<'_, AppState>,
     range: types::Range,
     client: String,
-    hour_start: i64,
+    session_id: Option<String>,
+    from_ms: i64,
+    to_ms: i64,
 ) -> Result<Vec<others::OthersCall>, AppError> {
     let inner = state.inner.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let _ = inner.ensure_others(false);
         let conn = unified::open_index_query(&inner.index_path, SourceFilter::Others)?;
-        others::query_others_calls(&conn, &range, &client, hour_start, &inner.pricing_path)
-            .map_err(|e| AppError::Task(e.to_string()))
+        others::query_others_burst_calls(
+            &conn,
+            &range,
+            &client,
+            session_id.as_deref(),
+            from_ms,
+            to_ms,
+            &inner.pricing_path,
+        )
+        .map_err(|e| AppError::Task(e.to_string()))
     })
     .await
     .map_err(|e| AppError::Task(e.to_string()))?
@@ -1499,8 +1535,9 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_dashboard,
-            get_others_log,
-            get_others_calls,
+            get_others_summary,
+            get_others_bursts,
+            get_others_burst_calls,
             get_summary,
             get_trend,
             get_trend_by_model,
