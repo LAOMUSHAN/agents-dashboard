@@ -10,7 +10,7 @@ export type DashboardSnapshot = Committed<DashboardRequest, DashboardPayload>;
 export const dashboardKeys = {
   all: ["dashboard"] as const,
   /**
-   * 查询身份 = 请求描述。范围、自定义日期、数据源、实时速度窗口任何一项变化
+   * 查询身份 = 请求描述。范围、自定义日期、数据源、数据范围、实时速度窗口任何一项变化
    * 都会得到新 key；同一 key 的定时刷新不会触发视图重挂载。
    * rateWindowSec 也在 key 里：改刷新间隔要立刻按新窗口取一次数，
    * 但视图重挂载用的是 dashboardViewKey（不含它），所以不会重播入场动画。
@@ -19,6 +19,7 @@ export const dashboardKeys = {
     [
       "dashboard",
       request.source,
+      request.dataScope,
       request.preset,
       request.range.from ?? null,
       request.range.to ?? null,
@@ -39,6 +40,7 @@ export const dashboardKeys = {
       kind,
       granularity,
       request.source,
+      request.dataScope,
       request.preset,
       request.range.from ?? null,
       request.range.to ?? null,
@@ -49,12 +51,13 @@ export const dashboardKeys = {
 };
 
 /**
- * 视图重挂载用的稳定 key（包含数据源，因为「全部」范围的行数也可能随源变化）。
- * 只有范围/数据源变化才变；改刷新间隔、同一请求的后台刷新都不会重播入场动画。
+ * 视图重挂载用的稳定 key（包含数据源与全局数据范围，因为「全部」范围的行数也可能随源/范围变化）。
+ * 只有范围/数据源/数据范围变化才变；改刷新间隔、同一请求的后台刷新都不会重播入场动画。
  */
 export function dashboardViewKey(request: DashboardRequest): string {
   return JSON.stringify([
     request.source,
+    request.dataScope,
     request.preset,
     request.range.from ?? null,
     request.range.to ?? null,
@@ -76,6 +79,7 @@ export function dashboardQuery(request: DashboardRequest) {
         request.source,
         request.rateWindowSec,
         request.rateWindowAuto,
+        request.dataScope,
       ),
     }),
     placeholderData: keepPreviousData,

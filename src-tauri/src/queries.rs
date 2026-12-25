@@ -15,6 +15,32 @@ const FROM_CLAUSE: &str = "
 const PROJECT_DIR: &str = "COALESCE(p.directory, s.directory)";
 const SESSION_KEY: &str = "COALESCE(s.parent_id, mu.session_id)";
 
+/// AI Bench 会话 ID 的合法前缀：裸 `bench:` + 统一视图的六个源命名空间。
+/// 用前缀白名单而不是宽泛的 `%:bench:%`，避免把恰好包含该片段的原生会话误判成 benchmark。
+const BENCH_SESSION_PREFIXES: [&str; 7] = [
+    "bench:",
+    "zc:bench:",
+    "dsh:bench:",
+    "cc:bench:",
+    "cx:bench:",
+    "ag:bench:",
+    "ot:bench:",
+];
+
+/// 判断根会话是否来自 AI Bench。
+fn is_benchmark_session_id(id: &str) -> bool {
+    BENCH_SESSION_PREFIXES.iter().any(|p| id.starts_with(p))
+}
+
+/// SQL 侧与 `is_benchmark_session_id` 同口径的 benchmark 会话谓词。
+fn benchmark_scope_cond(col: &str) -> String {
+    let parts: Vec<String> = BENCH_SESSION_PREFIXES
+        .iter()
+        .map(|p| format!("{col} LIKE '{p}%'"))
+        .collect();
+    format!("({})", parts.join(" OR "))
+}
+
 /// 组合键分隔符(bucket × model 等);控制字符不会出现在模型名/供应商名里
 const KEY_SEP: char = '\x1f';
 
@@ -1795,6 +1821,7 @@ pub fn get_request_log(
         page,
         page_size,
         pricing_path,
+        DataScope::All,
         &RequestLogFilters::default(),
         None,
         None,
@@ -1805,6 +1832,7 @@ pub fn get_request_log(
 /// - 放行 completed / error / cancelled 与 10 分钟内新鲜 running 行（含 Claude 合成在途）；
 /// - 活跃会话置顶（running / L2 宽限优先，其次按最近活动倒序）；
 /// - 支持服务端全量筛选（search / status / model / project / sessionId）；
+/// - 支持全局数据范围 `data_scope`（全部 / benchmark / 原生）；
 /// - 支持传入内存分析引擎预计算的分页 `(total, root_ids)`，并按来源前缀走底层 `idx_*_session`
 ///   索引点查，全量范围从 ~2.9s 降至 ~15ms；
 /// - 仅对本页 ~15 个会话回填逐步骤工具调用摘要（< 2 ms）。
@@ -1815,6 +1843,7 @@ pub fn get_request_log_filtered(
     page: i64,
     page_size: i64,
     pricing_path: &std::path::Path,
+    data_scope: DataScope,
     filters: &RequestLogFilters,
     live_summary: Option<LiveSessionsSummary>,
     precomputed_page: Option<(i64, Vec<String>)>,
@@ -1840,6 +1869,17 @@ pub fn get_request_log_filtered(
     // 外部调用混进对话分组与分页。
     let mut base_conds: Vec<String> = vec!["mu.source <> 'others'".into()];
     let mut base_vals: Vec<SqlVal> = Vec::new();
+
+    // 全局数据范围：统一视图中 bench 会话带源前缀（如 dsh:bench:...），
+    // 因此 benchmark 谓词同时匹配裸 bench: 与带前缀形式；Native 取反。
+    let scope_cond = match data_scope {
+        DataScope::All => None,
+        DataScope::Benchmark => Some(benchmark_scope_cond("mu.session_id")),
+        DataScope::Native => Some(format!("NOT {}", benchmark_scope_cond("mu.session_id"))),
+    };
+    if let Some(cond) = &scope_cond {
+        base_conds.push(cond.clone());
+    }
 
     if let Some(from) = range.from {
         base_conds.push("mu.started_at >= ?".into());
@@ -2225,10 +2265,14 @@ pub fn get_request_log_filtered(
             let mut seq_vals: Vec<SqlVal> =
                 root_ids.iter().map(|id| SqlVal::Text(id.clone())).collect();
             seq_vals.push(SqlVal::Integer(live_floor));
+            let scope_and = scope_cond
+                .as_deref()
+                .map(|cond| format!(" AND {cond}"))
+                .unwrap_or_default();
             let mut seq_stmt = conn.prepare(&format!(
                 "SELECT {SESSION_KEY} AS rootId, mu.id
                  {FROM_CLAUSE}
-                 WHERE {SESSION_KEY} IN ({root_ph})
+                 WHERE {SESSION_KEY} IN ({root_ph}){scope_and}
                    AND (mu.status IN ('completed', 'error', 'cancelled') OR (mu.status = 'running' AND mu.started_at >= ?))
                  ORDER BY mu.started_at ASC, mu.id ASC"
             ))?;
@@ -2273,6 +2317,7 @@ pub fn get_request_log_filtered(
                 session_id: id.clone(),
                 title,
                 project: base_name(&dir),
+                benchmark: is_benchmark_session_id(id),
                 requests: vec![],
                 collab_sources: vec![],
                 delegated_from: None,
@@ -2398,6 +2443,12 @@ fn fetch_group_rows_indexed(
     live_floor: i64,
 ) -> rusqlite::Result<Option<Vec<RawReqRow>>> {
     use rusqlite::types::Value as SqlVal;
+
+    // bench 行只存在于 bench_model_usage；索引快路径只直查原生 *_model_usage 表，
+    // 遇到 benchmark 根会话必须回退统一 model_usage 视图，否则会漏行。
+    if root_ids.iter().any(|id| is_benchmark_session_id(id)) {
+        return Ok(None);
+    }
 
     // 仅在 open_index_query 连接上启用（该连接一定存在 zcode_live_model_usage 且无 zc ATTACH）
     let has_index_mode: bool = conn
@@ -3774,6 +3825,179 @@ mod tests {
             }
         }
         let _ = saw_child;
+    }
+
+    /// 构造一个带原生会话 + benchmark 会话的最小查询连接。
+    /// 默认不建 `tool_usage_with_session`，用于验证统一视图 fallback；
+    /// `with_index_tool_view=true` 时模拟 `open_index_query` 的索引快路径连接。
+    fn request_log_scope_conn(with_index_tool_view: bool) -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session(
+                source TEXT, id TEXT PRIMARY KEY, parent_id TEXT,
+                directory TEXT, title TEXT, task_type TEXT
+             );
+             CREATE TABLE model_usage(
+                source TEXT, id TEXT, session_id TEXT, model_id TEXT, provider_id TEXT,
+                agent TEXT, status TEXT, started_at INTEGER, duration_ms INTEGER,
+                time_to_first_token_ms INTEGER, input_tokens INTEGER, output_tokens INTEGER,
+                reasoning_tokens INTEGER, cache_read_input_tokens INTEGER,
+                cache_creation_input_tokens INTEGER, retry_count INTEGER,
+                cancelled_by_user INTEGER, context_exceeded INTEGER,
+                error_type TEXT, error_code TEXT, error_message TEXT,
+                call_count INTEGER
+             );
+             INSERT INTO session VALUES
+                ('zcode','zc:native-1',NULL,'C:\\work\\native','Native chat','interactive'),
+                ('dsh','dsh:bench:r1:slot1',NULL,'D:\\ai-bench\\telemetry\\runs\\r1','AI Bench · r1 · DSH · 12-25 10:00','interactive');
+             INSERT INTO model_usage VALUES
+                ('zcode','zc:native-1:mu:1','zc:native-1','native-model','zc:native','main','completed',
+                 1000,100,10,10,20,0,0,0,0,0,0,NULL,NULL,NULL,1),
+                ('dsh','dsh:bench:r1:slot1:mu:1','dsh:bench:r1:slot1','bench-model','dsh:bench','main','completed',
+                 2000,100,10,10,20,0,0,0,0,0,0,NULL,NULL,NULL,1);",
+        )
+        .unwrap();
+        if with_index_tool_view {
+            conn.execute_batch(
+                "CREATE TEMP TABLE tool_usage_fixture(
+                    source TEXT, session_id TEXT, tool_name TEXT, status TEXT,
+                    started_at INTEGER, duration_ms INTEGER
+                 );
+                 INSERT INTO tool_usage_fixture VALUES
+                    ('dsh','dsh:bench:r1:slot1','read_file','completed',2050,10);
+                 CREATE TEMP VIEW tool_usage_with_session AS
+                    SELECT source, session_id, tool_name, status, started_at, duration_ms
+                    FROM tool_usage_fixture;",
+            )
+            .unwrap();
+        }
+        conn
+    }
+
+    #[test]
+    fn request_log_data_scope_filters_and_marks_benchmark() {
+        let conn = request_log_scope_conn(false);
+        let path = pricing_path();
+        let range = Range::default();
+        let filters = RequestLogFilters::default();
+
+        let all = get_request_log_filtered(
+            &conn, &range, 1, 10, &path, DataScope::All, &filters, None, None,
+        )
+        .expect("all scope");
+        assert_eq!(all.total, 2);
+        let native = all
+            .groups
+            .iter()
+            .find(|g| g.session_id == "zc:native-1")
+            .expect("native group");
+        assert!(!native.benchmark);
+        assert_eq!(native.requests.len(), 1);
+        let bench = all
+            .groups
+            .iter()
+            .find(|g| g.session_id == "dsh:bench:r1:slot1")
+            .expect("bench group");
+        assert!(bench.benchmark);
+        assert_eq!(bench.requests.len(), 1);
+
+        let bench_only = get_request_log_filtered(
+            &conn, &range, 1, 10, &path, DataScope::Benchmark, &filters, None, None,
+        )
+        .expect("benchmark scope");
+        assert_eq!(bench_only.total, 1);
+        assert_eq!(bench_only.groups.len(), 1);
+        assert_eq!(bench_only.groups[0].session_id, "dsh:bench:r1:slot1");
+        assert!(bench_only.groups[0].benchmark);
+        assert_eq!(bench_only.groups[0].requests.len(), 1);
+
+        // 带范围子筛选时会走 seq_stmt；benchmark scope 条件也必须能正常参与序号计算。
+        let narrow = Range { from: Some(2000), to: Some(2000) };
+        let bench_narrow = get_request_log_filtered(
+            &conn, &narrow, 1, 10, &path, DataScope::Benchmark, &filters, None, None,
+        )
+        .expect("benchmark scope with range subfilter");
+        assert_eq!(bench_narrow.total, 1);
+        assert_eq!(bench_narrow.groups[0].requests.len(), 1);
+        assert_eq!(bench_narrow.groups[0].requests[0].seq, 1);
+
+        let native_only = get_request_log_filtered(
+            &conn, &range, 1, 10, &path, DataScope::Native, &filters, None, None,
+        )
+        .expect("native scope");
+        assert_eq!(native_only.total, 1);
+        assert_eq!(native_only.groups.len(), 1);
+        assert_eq!(native_only.groups[0].session_id, "zc:native-1");
+        assert!(!native_only.groups[0].benchmark);
+
+        // 预计算分页只给根会话 id 时，fallback 明细也必须遵守 scope 并保留分组。
+        let pre = Some((1, vec!["dsh:bench:r1:slot1".to_string()]));
+        let bench_pre = get_request_log_filtered(
+            &conn, &range, 1, 10, &path, DataScope::Benchmark, &filters, None, pre,
+        )
+        .expect("benchmark precomputed page");
+        assert_eq!(bench_pre.groups.len(), 1);
+        assert_eq!(bench_pre.groups[0].requests.len(), 1);
+        assert_eq!(bench_pre.groups[0].requests[0].id, "dsh:bench:r1:slot1:mu:1");
+        assert!(bench_pre.groups[0].benchmark);
+
+        // 即使预计算页意外混入越界根会话，fallback 明细仍必须按 scope 过滤，不能泄露原生行。
+        let mixed_pre = Some((
+            2,
+            vec!["zc:native-1".to_string(), "dsh:bench:r1:slot1".to_string()],
+        ));
+        let mixed = get_request_log_filtered(
+            &conn,
+            &range,
+            1,
+            10,
+            &path,
+            DataScope::Benchmark,
+            &filters,
+            None,
+            mixed_pre,
+        )
+        .expect("benchmark precomputed page with out-of-scope root");
+        let mixed_native = mixed
+            .groups
+            .iter()
+            .find(|g| g.session_id == "zc:native-1")
+            .expect("out-of-scope root group");
+        assert!(mixed_native.requests.is_empty());
+        let mixed_bench = mixed
+            .groups
+            .iter()
+            .find(|g| g.session_id == "dsh:bench:r1:slot1")
+            .expect("benchmark root group");
+        assert_eq!(mixed_bench.requests.len(), 1);
+    }
+
+    #[test]
+    fn request_log_indexed_fast_path_falls_back_for_benchmark_roots() {
+        let conn = request_log_scope_conn(true);
+        let range = Range::default();
+        let filters = RequestLogFilters::default();
+        let pre = Some((1, vec!["dsh:bench:r1:slot1".to_string()]));
+        let resp = get_request_log_filtered(
+            &conn,
+            &range,
+            1,
+            10,
+            &pricing_path(),
+            DataScope::Benchmark,
+            &filters,
+            None,
+            pre,
+        )
+        .expect("benchmark root should use unified view fallback");
+        assert_eq!(resp.groups.len(), 1);
+        let group = &resp.groups[0];
+        assert_eq!(group.session_id, "dsh:bench:r1:slot1");
+        assert!(group.benchmark);
+        assert_eq!(group.requests.len(), 1);
+        assert_eq!(group.requests[0].seq, 1);
+        assert_eq!(group.requests[0].tools.len(), 1);
+        assert_eq!(group.requests[0].tools[0].name, "read_file");
     }
 
     fn entry(input: f64, output: f64, cache_read: f64) -> crate::types::PriceEntry {

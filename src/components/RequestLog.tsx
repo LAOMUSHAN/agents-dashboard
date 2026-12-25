@@ -9,6 +9,7 @@ import {
 } from "react";
 import { keepPreviousData, useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import type {
+  DataScope,
   LiveSessionStatus,
   LiveSessionsSummary,
   LiveSubagentStatus,
@@ -36,6 +37,7 @@ import {
   moneyRate,
 } from "../format";
 import { SOURCE_ORDER, sourceColorVar, sourceLabel, sourceMeta } from "@/lib/sourceRegistry";
+import { normalizeModelKey, pickCanonicalModelLabel } from "../lib/modelNormalize";
 import type { DrillTimeRange } from "@/lib/trendGranularity";
 import { CalendarClock, ChevronDown, ChevronRight, GitBranch, ScrollText, X } from "lucide-react";
 import { Panel } from "./ui/panel";
@@ -43,6 +45,7 @@ import { Hint, HintText } from "./ui/hint";
 import { Segmented, type SegmentedOption } from "./ui/segmented";
 import { SearchInput } from "./ui/search-input";
 import { SourceDot, SourceDotStack } from "./SourceBadge";
+import { BenchmarkTag } from "./ui/benchmark-tag";
 import { OthersPulsePill } from "./request-log/ActivityTicks";
 import { OthersBurstRow, OthersFilterStrip, othersClientColor } from "./request-log/OthersBurstRows";
 import { StatusDot, type StatusKind } from "./ui/status-dot";
@@ -89,7 +92,7 @@ import { cn } from "@/lib/utils";
 const PAGE_SIZE = 15;
 /** 外部调用波次分页大小 */
 const OTHERS_PAGE_SIZE = 20;
-const OTHERS_CLIENT_PROJECTS = new Set(["SayIt", "Folia", "GameHot"]);
+const OTHERS_CLIENT_PROJECTS = new Set(["SayIt", "Folia", "GameHot", "WorkBuddy", "豆包工作"]);
 type RequestLogTab = "all" | "running" | "others";
 
 export interface RequestLogDrillFilter {
@@ -210,19 +213,41 @@ function shortAgentName(agent: string | null | undefined): string | null {
   return clean;
 }
 
+interface ModelUsageGroup {
+  source: string;
+  canonicalKey: string;
+  members: Map<string, number>;
+}
+
 function modelBreakdown(requests: RequestRow[]): ModelBreakdown {
-  const main = new Map<string, ModelUsage>();
-  const sub = new Map<string, ModelUsage>();
+  const main = new Map<string, ModelUsageGroup>();
+  const sub = new Map<string, ModelUsageGroup>();
   for (const r of requests) {
     const bucket = isSubagentRow(r) ? sub : main;
-    const key = `${r.source}:${r.modelId}`;
-    const usage = bucket.get(key) ?? { modelId: r.modelId, source: r.source, tokens: 0 };
-    usage.tokens += r.inputTokens + r.outputTokens;
-    bucket.set(key, usage);
+    const canonicalKey = normalizeModelKey(r.modelId);
+    const key = `${r.source}:${canonicalKey}`;
+    const group =
+      bucket.get(key) ??
+      { source: r.source, canonicalKey, members: new Map<string, number>() };
+    group.members.set(
+      r.modelId,
+      (group.members.get(r.modelId) ?? 0) + r.inputTokens + r.outputTokens,
+    );
+    bucket.set(key, group);
   }
-  const byTokens = (a: ModelUsage, b: ModelUsage) => b.tokens - a.tokens;
-  const mainModels = [...main.values()].sort(byTokens);
-  const subModels = [...sub.values()].sort(byTokens);
+  const toUsage = (groups: Map<string, ModelUsageGroup>): ModelUsage[] =>
+    [...groups.values()]
+      .map((group) => {
+        const members = [...group.members.entries()].map(([modelId, tokens]) => ({ modelId, tokens }));
+        return {
+          modelId: pickCanonicalModelLabel(group.canonicalKey, members),
+          source: group.source,
+          tokens: members.reduce((sum, member) => sum + member.tokens, 0),
+        };
+      })
+      .sort((a, b) => b.tokens - a.tokens);
+  const mainModels = toUsage(main);
+  const subModels = toUsage(sub);
   const primary = mainModels[0] ?? subModels[0] ?? null;
   const distinct = new Set([...mainModels, ...subModels].map((m) => m.modelId));
   return {
@@ -467,14 +492,30 @@ function buildChildModelMeta(
 
 /** 一组请求里 Token 用量最多的模型（含其计价币种） */
 function dominantModel(rows: RequestRow[]): { modelId: string; tokens: number; cny: boolean } | null {
-  const byModel = new Map<string, { modelId: string; tokens: number; cny: boolean }>();
+  const byModel = new Map<
+    string,
+    { canonicalKey: string; members: Map<string, number>; cny: boolean }
+  >();
   for (const r of rows) {
-    const cur = byModel.get(r.modelId) ?? { modelId: r.modelId, tokens: 0, cny: isCnyCurrency(r.currency) };
-    cur.tokens += r.inputTokens + r.outputTokens;
-    byModel.set(r.modelId, cur);
+    const canonicalKey = normalizeModelKey(r.modelId);
+    const cur =
+      byModel.get(canonicalKey) ??
+      { canonicalKey, members: new Map<string, number>(), cny: isCnyCurrency(r.currency) };
+    cur.members.set(r.modelId, (cur.members.get(r.modelId) ?? 0) + r.inputTokens + r.outputTokens);
+    byModel.set(canonicalKey, cur);
   }
   let best: { modelId: string; tokens: number; cny: boolean } | null = null;
-  for (const v of byModel.values()) if (!best || v.tokens > best.tokens) best = v;
+  for (const group of byModel.values()) {
+    const members = [...group.members.entries()].map(([modelId, tokens]) => ({ modelId, tokens }));
+    const tokens = members.reduce((sum, member) => sum + member.tokens, 0);
+    if (!best || tokens > best.tokens) {
+      best = {
+        modelId: pickCanonicalModelLabel(group.canonicalKey, members),
+        tokens,
+        cny: group.cny,
+      };
+    }
+  }
   return best;
 }
 
@@ -763,29 +804,50 @@ function isGroupChildRow(g: RequestGroup, r: RequestRow): boolean {
 
 /** 模型分组（模型用量卡）：按 Token 降序；超过 4 个时保留前 3 个，其余合并为「其他 N 个模型」 */
 function modelGroups(rows: RequestRow[]): BreakdownModelGroup[] {
-  const byModel = new Map<string, RequestRow[]>();
+  const byModel = new Map<
+    string,
+    { canonicalKey: string; members: Map<string, number>; rows: RequestRow[] }
+  >();
   for (const r of rows) {
-    const list = byModel.get(r.modelId) ?? [];
-    list.push(r);
-    byModel.set(r.modelId, list);
+    const canonicalKey = normalizeModelKey(r.modelId);
+    const group = byModel.get(canonicalKey) ?? {
+      canonicalKey,
+      members: new Map<string, number>(),
+      rows: [],
+    };
+    group.members.set(
+      r.modelId,
+      (group.members.get(r.modelId) ?? 0) + r.inputTokens + r.outputTokens,
+    );
+    group.rows.push(r);
+    byModel.set(canonicalKey, group);
   }
-  const tokens = (list: RequestRow[]) => list.reduce((s, r) => s + r.inputTokens + r.outputTokens, 0);
+  const labelOf = (group: { canonicalKey: string; members: Map<string, number> }) =>
+    pickCanonicalModelLabel(
+      group.canonicalKey,
+      [...group.members.entries()].map(([modelId, tokens]) => ({ modelId, tokens })),
+    );
+  const tokens = (group: { members: Map<string, number> }) =>
+    [...group.members.values()].reduce((sum, value) => sum + value, 0);
   const sorted = [...byModel.entries()].sort((a, b) => tokens(b[1]) - tokens(a[1]));
   const head = sorted.length > 4 ? sorted.slice(0, 3) : sorted;
-  const groups: BreakdownModelGroup[] = head.map(([id, list]) => ({
-    key: id,
-    label: id,
-    title: id,
-    stats: groupStats(list),
-  }));
+  const groups: BreakdownModelGroup[] = head.map(([key, group]) => {
+    const label = labelOf(group);
+    return {
+      key: `model-group:${key}`,
+      label,
+      title: label,
+      stats: groupStats(group.rows),
+    };
+  });
   if (sorted.length > 4) {
     const rest = sorted.slice(3);
     groups.push({
       key: "__other__",
       label: `其他 ${rest.length} 个模型`,
-      title: rest.map(([id]) => id).join("\n"),
+      title: rest.map(([, group]) => labelOf(group)).join("\n"),
       other: true,
-      stats: groupStats(rest.flatMap(([, list]) => list)),
+      stats: groupStats(rest.flatMap(([, group]) => group.rows)),
     });
   }
   return groups;
@@ -1083,12 +1145,14 @@ function buildGroupTimeline(
 export function RequestLog({
   range,
   source,
+  dataScope,
   refreshSec = 30,
   visible = true,
   prefsReady = true,
   showTime = true,
   dashboardLiveSummary = null,
   dashboardLiveSource = null,
+  dashboardLiveScope = null,
   drillFilter = null,
   onUpdateDrillFilter,
   onClearDrillFilter,
@@ -1096,6 +1160,7 @@ export function RequestLog({
 }: {
   range: Range;
   source: SourceFilter;
+  dataScope: DataScope;
   refreshSec?: number;
   visible?: boolean;
   prefsReady?: boolean;
@@ -1104,6 +1169,8 @@ export function RequestLog({
   dashboardLiveSummary?: LiveSessionsSummary | null;
   /** 顶部运行态心跳当前对应的数据源；相同则直接复用，避免重复轮询 */
   dashboardLiveSource?: SourceFilter | null;
+  /** 顶部运行态心跳对应的数据范围；与当前 dataScope 一致时才复用，避免跨 scope 误用旧快照 */
+  dashboardLiveScope?: DataScope | null;
   drillFilter?: RequestLogDrillFilter | null;
   onUpdateDrillFilter?: (next: RequestLogDrillFilter | null) => void;
   onClearDrillFilter?: () => void;
@@ -1126,6 +1193,7 @@ export function RequestLog({
     rangeSig: string;
     totalCalls: number;
     lastCallAt: number;
+    running: number;
     clients: Record<string, { calls: number; lastCallAt: number }>;
   } | null>(null);
 
@@ -1219,7 +1287,7 @@ export function RequestLog({
     }
     return range;
   }, [drillFilter?.timeRange, statusTab, range]);
-  // 移除「项目：SayIt/Folia/GameHot」下钻芯片时同步清除对应的应用芯片选中态
+  // 移除「项目：外部调用方」下钻芯片时同步清除对应的应用芯片选中态
   const prevDrillProjectRef = useRef<string | undefined>(drillFilter?.project);
   useEffect(() => {
     const prev = prevDrillProjectRef.current;
@@ -1247,7 +1315,7 @@ export function RequestLog({
     }
     return range;
   }, [drillFilter?.timeRange, range]);
-  const othersRangeSig = `${othersRange.from ?? ""}:${othersRange.to ?? ""}:${othersRange.lastHours ?? ""}`;
+  const othersRangeSig = `${dataScope}:${othersRange.from ?? ""}:${othersRange.to ?? ""}:${othersRange.lastHours ?? ""}`;
 
   const filters = useMemo<RequestLogFilters>(() => {
     const f: RequestLogFilters = {};
@@ -1306,7 +1374,7 @@ export function RequestLog({
   const sortKey = sort.key ? `${sort.key}:${sort.dir}` : "default";
 
   const filterKey = JSON.stringify(filters);
-  const scopeKey = `${effectiveSource}:${effectiveRange.from ?? ""}:${effectiveRange.to ?? ""}:${effectiveRange.lastHours ?? ""}:${filterKey}`;
+  const scopeKey = `${dataScope}:${effectiveSource}:${effectiveRange.from ?? ""}:${effectiveRange.to ?? ""}:${effectiveRange.lastHours ?? ""}:${filterKey}`;
 
   // 切换范围/数据源/筛选时重置展开状态与增量基线（防止切筛选触发假增量飞入）
   useEffect(() => {
@@ -1317,6 +1385,7 @@ export function RequestLog({
     baselineReadyRef.current = false;
     setFlyingDeltas({});
   }, [
+    dataScope,
     effectiveRange.from,
     effectiveRange.to,
     effectiveRange.lastHours,
@@ -1334,6 +1403,7 @@ export function RequestLog({
       "dashboard",
       "requests",
       effectiveSource,
+      dataScope,
       effectiveRange.from ?? null,
       effectiveRange.to ?? null,
       effectiveRange.lastHours ?? null,
@@ -1342,7 +1412,7 @@ export function RequestLog({
     ],
     initialPageParam: 1,
     queryFn: ({ pageParam }) =>
-      api.requests(effectiveRange, pageParam, PAGE_SIZE, effectiveSource, apiFilters),
+      api.requests(effectiveRange, pageParam, PAGE_SIZE, effectiveSource, apiFilters, dataScope),
     getNextPageParam: (lastPage) =>
       lastPage.page * lastPage.pageSize < lastPage.total ? lastPage.page + 1 : undefined,
     placeholderData: keepPreviousData,
@@ -1354,12 +1424,15 @@ export function RequestLog({
 
   // 2) 轻量实时运行态心跳：顶部已按当前源做 2 秒/5 秒自适应轮询时直接复用；
   //    仅当局部下钻切到别的源（sourceOverride）时才补一条本页自己的 5 秒心跳。
-  const sameLiveSource = dashboardLiveSource != null && effectiveSource === dashboardLiveSource;
+  const sameLiveSource =
+    dashboardLiveSource != null &&
+    effectiveSource === dashboardLiveSource &&
+    dashboardLiveScope === dataScope;
   const localLiveEnabled =
     visible && prefsReady && effectiveSource !== "others" && !sameLiveSource;
   const liveQuery = useQuery({
-    queryKey: ["dashboard", "liveSessions", effectiveSource],
-    queryFn: () => api.liveSessions(effectiveSource),
+    queryKey: ["dashboard", "liveSessions", effectiveSource, dataScope],
+    queryFn: () => api.liveSessions(effectiveSource, dataScope),
     enabled: localLiveEnabled,
     refetchInterval: localLiveEnabled ? Math.min(refreshSec, 5) * 1000 : false,
     refetchIntervalInBackground: true,
@@ -1370,11 +1443,12 @@ export function RequestLog({
     queryKey: [
       "dashboard",
       "othersSummary",
+      dataScope,
       othersRange.from ?? null,
       othersRange.to ?? null,
       othersRange.lastHours ?? null,
     ],
-    queryFn: () => api.othersSummary(othersRange),
+    queryFn: () => api.othersSummary(othersRange, dataScope),
     enabled: visible && prefsReady && (supportsOthersTab || effectiveSource === "others"),
     refetchInterval:
       visible && prefsReady && (supportsOthersTab || effectiveSource === "others")
@@ -1383,7 +1457,7 @@ export function RequestLog({
     refetchIntervalInBackground: true,
   });
 
-  // 4) Others 同表页签（方案 03）：自然波次与智能助手会话分页流
+  // 4) Others 同表页签（方案 03）：自然波次、智能助手与 Benchmark 会话分页流
   const othersFilters = useMemo<OthersBurstFilters>(() => {
     const f: OthersBurstFilters = {};
     if (othersClient) f.client = othersClient;
@@ -1413,6 +1487,7 @@ export function RequestLog({
     queryKey: [
       "dashboard",
       "othersBursts",
+      dataScope,
       othersRange.from ?? null,
       othersRange.to ?? null,
       othersRange.lastHours ?? null,
@@ -1420,7 +1495,7 @@ export function RequestLog({
     ],
     initialPageParam: 1,
     queryFn: ({ pageParam }) =>
-      api.othersBursts(othersRange, pageParam, OTHERS_PAGE_SIZE, othersFilters),
+      api.othersBursts(othersRange, pageParam, OTHERS_PAGE_SIZE, othersFilters, dataScope),
     getNextPageParam: (lastPage) =>
       lastPage.page * lastPage.pageSize < lastPage.total ? lastPage.page + 1 : undefined,
     placeholderData: keepPreviousData,
@@ -1461,6 +1536,18 @@ export function RequestLog({
     [othersTicks60m],
   );
   const othersClients = othersFirstPage?.clients ?? [];
+  const hasOthersNarrowFilter =
+    Boolean(othersClient) ||
+    othersErrorsOnly ||
+    Boolean(debouncedSearch) ||
+    Boolean(drillFilter?.models?.length) ||
+    Boolean(drillFilter?.model) ||
+    Boolean(drillFilter?.providers?.length);
+  const othersRunning = hasOthersNarrowFilter
+    ? (othersFirstPage?.running ?? 0)
+    : (othersSummaryQuery.data?.running ??
+      othersFirstPage?.running ??
+      othersClients.reduce((sum, c) => sum + (c.running ?? 0), 0));
   const othersClientTicksHint: OthersClientTicks[] = useMemo(() => {
     if (othersSummaryQuery.data?.clientTicks60m && othersSummaryQuery.data.clientTicks60m.length > 0) {
       return othersSummaryQuery.data.clientTicks60m;
@@ -1484,6 +1571,7 @@ export function RequestLog({
   useEffect(() => {
     if (!othersDataStamp) return;
     const lastTs = othersLastCallAt ?? 0;
+    const runningNow = othersRunning;
     const nextClients: Record<string, { calls: number; lastCallAt: number }> = {};
     for (const c of othersClients) {
       nextClients[c.client] = { calls: c.calls, lastCallAt: c.lastCallAt ?? 0 };
@@ -1494,22 +1582,24 @@ export function RequestLog({
         rangeSig: othersRangeSig,
         totalCalls: othersTotalCalls,
         lastCallAt: lastTs,
+        running: runningNow,
         clients: nextClients,
       };
       return;
     }
     const hasNewGlobal = lastTs > prev.lastCallAt || othersTotalCalls > prev.totalCalls;
+    const runningChanged = runningNow !== prev.running;
     if (hasNewGlobal) {
       setGlobalPulseSeq((n) => n + 1);
-      if (isOthersView && !othersBurstsFetchingRef.current) {
-        void refetchOthersBursts();
-      }
       if (othersLastClient) {
         setClientPulseSeqs((cur) => ({
           ...cur,
           [othersLastClient]: (cur[othersLastClient] ?? 0) + 1,
         }));
       }
+    }
+    if ((hasNewGlobal || runningChanged) && isOthersView && !othersBurstsFetchingRef.current) {
+      void refetchOthersBursts();
     }
     const bumpedClients: string[] = [];
     for (const [cli, cur] of Object.entries(nextClients)) {
@@ -1529,6 +1619,7 @@ export function RequestLog({
       rangeSig: othersRangeSig,
       totalCalls: othersTotalCalls,
       lastCallAt: lastTs,
+      running: runningNow,
       clients: Object.keys(nextClients).length > 0 ? nextClients : prev.clients,
     };
   }, [
@@ -1537,6 +1628,7 @@ export function RequestLog({
     othersTotalCalls,
     othersLastCallAt,
     othersLastClient,
+    othersRunning,
     othersClients,
     isOthersView,
     refetchOthersBursts,
@@ -1794,9 +1886,14 @@ export function RequestLog({
   const rangeExcludesNow = Boolean(
     statusTab !== "running" && effectiveRange.to != null && effectiveRange.to < nowMs,
   );
-  const activeThreads = liveSummary?.totalActiveThreads ?? 0;
-  const activeMain = liveSummary?.mainActiveCount ?? 0;
-  const activeSubs = liveSummary?.subagentActiveCount ?? 0;
+  // 主对话表与外部调用页签是两套视图：主表运行态只计原生源，避免把豆包运行中算进主表却无对应行。
+  const nativeLiveSessions = (liveSummary?.sessions ?? []).filter((s) => s.source !== "others");
+  const activeThreads = nativeLiveSessions.reduce(
+    (sum, s) => sum + (s.mainRunning ? 1 : 0) + s.activeSubagents,
+    0,
+  );
+  const activeMain = nativeLiveSessions.reduce((sum, s) => sum + (s.mainRunning ? 1 : 0), 0);
+  const activeSubs = nativeLiveSessions.reduce((sum, s) => sum + s.activeSubagents, 0);
 
   // 多维可独立清除的下钻芯片列表（时间 / 来源 / 模型 / 供应商 / 项目 / 会话 / 状态）
   const drillChips = useMemo(() => {
@@ -1913,7 +2010,7 @@ export function RequestLog({
   const titleNode = (
     <span className="inline-flex min-w-0 items-center gap-2 whitespace-nowrap">
       <span className="shrink-0">请求日志</span>
-      {effectiveSource !== "others" && activeThreads > 0 && (
+      {!isOthersView && activeThreads > 0 && (
         <Hint
           className="w-[230px]"
           openDelay={180}
@@ -1949,6 +2046,15 @@ export function RequestLog({
           </button>
         </Hint>
       )}
+      {isOthersView && othersRunning > 0 && (
+        <span
+          className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-clay/14 px-2.5 py-0.5 text-[11px] font-medium text-clay"
+          title="外部调用页签中正在运行的调用"
+        >
+          <StatusDot kind="running" />
+          <span className="tabular-nums">{othersRunning} 个运行中</span>
+        </span>
+      )}
       {supportsOthersTab && othersRecent60m > 0 && (
         <OthersPulsePill
           ticks={othersTicks60m}
@@ -1967,6 +2073,27 @@ export function RequestLog({
   );
 
   const segmentedOptions = supportsOthersTab ? ALL_STATUS_TABS : BASE_STATUS_TABS;
+  const scopeEmptyLabel =
+    dataScope === "benchmark" ? " benchmark " : dataScope === "native" ? "原生" : null;
+  const emptyMessage = isOthersView
+    ? othersClient || othersErrorsOnly || searchInput || drillChips.length > 0
+      ? scopeEmptyLabel
+        ? `没有匹配当前筛选条件的${scopeEmptyLabel}外部调用波次`
+        : "没有匹配当前筛选条件的外部调用波次"
+      : scopeEmptyLabel
+        ? `该时间范围内没有${scopeEmptyLabel}外部调用`
+        : "该时间范围内没有外部调用"
+    : statusTab === "running"
+      ? scopeEmptyLabel
+        ? `当前没有正在运行的${scopeEmptyLabel}对话`
+        : "当前没有正在运行的对话"
+      : searchInput || drillChips.length > 0
+        ? scopeEmptyLabel
+          ? `没有匹配当前筛选条件的${scopeEmptyLabel}会话`
+          : "没有匹配当前筛选条件的会话"
+        : scopeEmptyLabel
+          ? `该时间范围内没有${scopeEmptyLabel}调用`
+          : "该时间范围内没有数据";
 
   const headerActions = (
     <div
@@ -2030,6 +2157,7 @@ export function RequestLog({
           clients={othersClients}
           totalCalls={othersTotalCalls}
           totalErrors={othersTotalErrors}
+          runningCount={othersRunning}
           totalBursts={othersTotalBursts}
           lastCallAt={othersLastCallAt}
           nowMs={nowMs}
@@ -2126,6 +2254,7 @@ export function RequestLog({
                       expanded={expandedBursts.has(b.id)}
                       onToggle={() => toggleBurst(b.id)}
                       range={othersRange}
+                      dataScope={dataScope}
                       visible={visible && prefsReady}
                       refreshSec={refreshSec}
                       showTime={showTime}
@@ -2572,6 +2701,7 @@ export function RequestLog({
                         >
                           {g.title ?? "(无标题会话)"}
                         </ShimmerTitle>
+                        {g.benchmark && <BenchmarkTag />}
                         {/* 单源子视图（如「仅 DSH」）：完整显示「由 Antigravity 派发」，点击跳转「全部」查看完整协作 */}
                         {g.delegatedFrom && (
                           <button
@@ -3334,18 +3464,7 @@ export function RequestLog({
             {!activeQuery.isPending &&
               loadedCount === 0 &&
               !error &&
-              emptyState(
-                isOthersView
-                  ? othersClient || othersErrorsOnly || searchInput || drillChips.length > 0
-                    ? "没有匹配当前筛选条件的外部调用波次"
-                    : "该时间范围内没有外部调用"
-                  : statusTab === "running"
-                    ? "当前没有正在运行的对话"
-                    : searchInput || drillChips.length > 0
-                      ? "没有匹配当前筛选条件的会话"
-                      : "该时间范围内没有数据",
-                true,
-              )}
+              emptyState(emptyMessage, true)}
             {error && emptyState(`加载失败：${error}`)}
           </tbody>
         </table>

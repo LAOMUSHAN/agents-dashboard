@@ -94,6 +94,20 @@ fn source_from_index(idx: usize) -> SourceId {
     }
 }
 
+fn bench_live_source(target: &str) -> Option<(SourceId, &'static str)> {
+    match target {
+        "dsh" => Some((SourceId::Dsh, "dsh:")),
+        "claude" => Some((SourceId::Claude, "cc:")),
+        "zcode" => Some((SourceId::Zcode, "zc:")),
+        "codex" => Some((SourceId::Codex, "cx:")),
+        "antigravity" => Some((SourceId::Antigravity, "ag:")),
+        // 豆包工作等无 proxy 的云槽位：让活跃 benchmark 在完整运行期内保持 strict 运行态；
+        // 请求日志主表会跳过 Others 分区，外部调用页签单独消费 OthersBurst.running。
+        "others" => Some((SourceId::Others, "ot:")),
+        _ => None,
+    }
+}
+
 const STATUS_COMPLETED: u8 = 0;
 const STATUS_ERROR: u8 = 1;
 const STATUS_CANCELLED: u8 = 2;
@@ -562,6 +576,7 @@ struct DashboardCacheKey {
     versions: [u64; PART_COUNT],
     delegation_version: u64,
     filter: SourceFilter,
+    data_scope: DataScope,
     range: Range,
     pricing_stamp: Option<(SystemTime, u64)>,
     provider_names_hash: u64,
@@ -576,6 +591,8 @@ struct CachedDashboard {
 
 pub struct AnalyticsEngine {
     partitions: [PartitionData; PART_COUNT],
+    /// 当前分区快照对应的数据范围（all / benchmark / native）；切换范围时强制重载分区
+    loaded_scope: DataScope,
     zcode_sessions: SessionTable,
     zcode_history_sess_hash: u64,
     time_cache: LocalTimeCache,
@@ -586,6 +603,8 @@ pub struct AnalyticsEngine {
     hm_live: crate::hermes::HermesLiveSnapshot,
     /// ZCode 权威子智能体运行态快照（workflow 运行节点 + 未完成 assistant 消息）
     zc_live: crate::zcode_live::ZcodeLiveSnapshot,
+    /// AI Bench 进行中槽位快照（由活跃 proxy 推导，不依赖 summary.json）
+    bench_live: crate::bench::BenchLiveSnapshot,
     /// 跨源多 Agent 委托拓扑只读快照（变更时零分区重载）
     delegations: Arc<DelegationSnapshot>,
     /// 请求日志默认排序用：根会话进入运行态的时刻（root -> (since, last_seen)）。
@@ -607,6 +626,7 @@ impl AnalyticsEngine {
                 PartitionData::empty(PartId::Mimo),
                 PartitionData::empty(PartId::Others),
             ],
+            loaded_scope: DataScope::All,
             zcode_sessions: SessionTable::default(),
             zcode_history_sess_hash: 0,
             time_cache: LocalTimeCache::new(),
@@ -614,6 +634,7 @@ impl AnalyticsEngine {
             ag_live: crate::antigravity::AgLiveSnapshot::default(),
             hm_live: crate::hermes::HermesLiveSnapshot::default(),
             zc_live: crate::zcode_live::ZcodeLiveSnapshot::default(),
+            bench_live: crate::bench::BenchLiveSnapshot::default(),
             delegations: Arc::new(DelegationSnapshot::default()),
             live_since: HashMap::new(),
         }
@@ -704,33 +725,44 @@ impl AnalyticsEngine {
         self.zc_live = snap;
     }
 
+    /// 注入最新的 AI Bench 进行中槽位快照（纯内存覆盖，零磁盘写、零分区重载）。
+    pub fn set_bench_live(&mut self, snap: crate::bench::BenchLiveSnapshot) {
+        self.bench_live = snap;
+    }
+
     /// 仅重载版本号发生变化的分区；未变化的源零 SQLite 读取。
     /// 冷启动时多分区并发从紧凑索引库加载。
     pub fn sync_partitions(
         &mut self,
         index_path: &Path,
         versions: [u64; PART_COUNT],
+        scope: DataScope,
     ) -> Result<(), AppError> {
+        let scope_changed = self.loaded_scope != scope;
         let mut dirty = [false; PART_COUNT];
         for id in PartId::ALL {
             let i = id as usize;
-            if self.partitions[i].loaded_version != versions[i] {
+            if scope_changed || self.partitions[i].loaded_version != versions[i] {
                 dirty[i] = true;
             }
         }
         if !dirty.iter().any(|&d| d) {
             return Ok(());
         }
+        self.loaded_scope = scope;
 
-        // 若 ZcodeLive 变了或 ZcodeHistory 首次加载，先刷一次 ZCode 共享会话表（~1.5ms）
-        if dirty[PartId::ZcodeLive as usize]
-            || (dirty[PartId::ZcodeHistory as usize] && self.zcode_sessions.by_id.is_empty())
+        // 若数据范围切换或任一 ZCode 分区变脏，先刷一次 ZCode 共享会话表（~1.5ms）。
+        // 共享表变化时必须同时重载 ZcodeLive 与 ZcodeHistory，避免仅 bench 会话变化时两个分区编号错位。
+        if scope_changed
+            || dirty[PartId::ZcodeLive as usize]
+            || dirty[PartId::ZcodeHistory as usize]
         {
             let conn = open_index_ro(index_path)?;
-            let new_sess = load_session_table(&conn, "zcode_live_session", "zc:")?;
+            let new_sess = load_session_table(&conn, "zcode_live_session", "zc:", scope, Some("zcode"))?;
             let sess_changed = new_sess.hash != self.zcode_history_sess_hash;
             self.zcode_sessions = new_sess;
-            if sess_changed && self.partitions[PartId::ZcodeHistory as usize].loaded_version != 0 {
+            if sess_changed {
+                dirty[PartId::ZcodeLive as usize] = true;
                 dirty[PartId::ZcodeHistory as usize] = true;
             }
         }
@@ -743,14 +775,14 @@ impl AnalyticsEngine {
         let zc_sess_ref = &self.zcode_sessions;
         let loaded: Vec<Result<PartitionData, AppError>> = if dirty_ids.len() == 1 {
             let id = dirty_ids[0];
-            vec![load_partition(index_path, id, versions[id as usize], zc_sess_ref)]
+            vec![load_partition(index_path, id, versions[id as usize], zc_sess_ref, scope)]
         } else {
             std::thread::scope(|s| {
                 let handles: Vec<_> = dirty_ids
                     .iter()
                     .map(|&id| {
                         let ver = versions[id as usize];
-                        s.spawn(move || load_partition(index_path, id, ver, zc_sess_ref))
+                        s.spawn(move || load_partition(index_path, id, ver, zc_sess_ref, scope))
                     })
                     .collect();
                 handles
@@ -780,6 +812,7 @@ impl AnalyticsEngine {
         versions: [u64; PART_COUNT],
         range: &Range,
         filter: SourceFilter,
+        data_scope: DataScope,
         pricing_path: &Path,
         provider_names: &HashMap<String, String>,
         rate_window_sec: Option<i64>,
@@ -804,6 +837,7 @@ impl AnalyticsEngine {
             versions,
             delegation_version: self.delegations.version,
             filter,
+            data_scope,
             range: *range,
             pricing_stamp,
             provider_names_hash,
@@ -2456,9 +2490,11 @@ impl AnalyticsEngine {
             slot.strict |= strict;
         }
 
+        let native_live_allowed = self.loaded_scope.includes_native();
         let ag_auth_available =
-            filter.includes(SourceId::Antigravity) && self.ag_live.available;
-        let zc_auth_available = filter.includes(SourceId::Zcode) && self.zc_live.available;
+            native_live_allowed && filter.includes(SourceId::Antigravity) && self.ag_live.available;
+        let zc_auth_available =
+            native_live_allowed && filter.includes(SourceId::Zcode) && self.zc_live.available;
         let ag_auth_ids: HashSet<String> = if ag_auth_available {
             self.ag_live
                 .active
@@ -2693,7 +2729,10 @@ impl AnalyticsEngine {
         }
 
         // Step C2: Hermes 租约运行态（state.db session_turn_leases + 最新消息推导 thinking/tool）
-        if filter.includes(SourceId::Hermes) && self.hm_live.available {
+        if self.loaded_scope.includes_native()
+            && filter.includes(SourceId::Hermes)
+            && self.hm_live.available
+        {
             for s in &self.hm_live.active {
                 if s.lease_expires_at_ms <= now || s.phase_started_at_ms <= 0 {
                     continue;
@@ -2749,6 +2788,39 @@ impl AnalyticsEngine {
                     None,
                     0.0,
                     0,
+                    true,
+                );
+            }
+        }
+
+        // Step C4: AI Bench 进行中槽位（由活跃 proxy 推导；strict 运行态，不进入 token_rate 估算）
+        if self.loaded_scope.includes_benchmark() {
+            for slot in &self.bench_live.slots {
+                let Some((source_id, prefix)) = bench_live_source(&slot.target_source) else {
+                    continue;
+                };
+                if !filter.includes(source_id) {
+                    continue;
+                }
+                let root_sid = format!("{prefix}{}", slot.session_id);
+                let started_at = if slot.started_at > 0 {
+                    slot.started_at
+                } else {
+                    slot.last_activity_at
+                };
+                let elapsed = (now - started_at).max(0);
+                upsert_thread(
+                    &mut by_root,
+                    source_id.as_str(),
+                    source_id.as_str(),
+                    root_sid.clone(),
+                    root_sid,
+                    false,
+                    Some(slot.client_name.clone()),
+                    ThreadPhase::Thinking,
+                    None,
+                    0.0,
+                    elapsed,
                     true,
                 );
             }
@@ -3045,7 +3117,8 @@ impl AnalyticsEngine {
             .iter()
             .map(|s| s.root_session_id.as_str())
             .collect();
-        let ag_live_roots: HashSet<String> = if filter.includes(SourceId::Antigravity)
+        let ag_live_roots: HashSet<String> = if self.loaded_scope.includes_native()
+            && filter.includes(SourceId::Antigravity)
             && self.ag_live.available
         {
             self.ag_live
@@ -4879,18 +4952,62 @@ fn load_session_table(
     conn: &Connection,
     table: &str,
     prefix: &str,
+    scope: DataScope,
+    bench_target: Option<&str>,
 ) -> Result<SessionTable, AppError> {
     let mut tbl = SessionTable::default();
-    let sql = format!("SELECT id, parent_id, directory FROM {table}");
-    let Ok(mut st) = conn.prepare(&sql) else {
-        return Ok(tbl);
-    };
     let mut rows_vec: Vec<(String, Option<String>, Option<String>)> = Vec::new();
-    let mut q = st.query([])?;
-    while let Some(r) = q.next()? {
-        rows_vec.push((r.get(0)?, r.get(1)?, r.get(2)?));
+
+    let mut collect = |sql: &str, bind_target: Option<&str>| {
+        let Ok(mut st) = conn.prepare(sql) else { return };
+        let mapped = if let Some(target) = bind_target {
+            st.query_map(rusqlite::params![target], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?))
+            })
+        } else {
+            // 无绑定参数与有绑定参数分支类型不同，分别收集
+            let mut out = Vec::new();
+            if let Ok(mut q) = st.query([]) {
+                while let Ok(Some(r)) = q.next() {
+                    if let (Ok(id), Ok(parent), Ok(dir)) =
+                        (r.get::<_, String>(0), r.get::<_, Option<String>>(1), r.get::<_, Option<String>>(2))
+                    {
+                        out.push((id, parent, dir));
+                    }
+                }
+            }
+            rows_vec.extend(out);
+            return;
+        };
+        if let Ok(rows) = mapped {
+            for row in rows.flatten() {
+                rows_vec.push(row);
+            }
+        }
+    };
+
+    if table == "others_session" {
+        let filter = match scope {
+            DataScope::All => "",
+            DataScope::Benchmark => " WHERE id LIKE 'bench:%'",
+            DataScope::Native => " WHERE id NOT LIKE 'bench:%'",
+        };
+        collect(&format!("SELECT id, parent_id, directory FROM others_session{filter}"), None);
+    } else {
+        if scope.includes_native() {
+            collect(&format!("SELECT id, parent_id, directory FROM {table}"), None);
+        }
+        if scope.includes_benchmark() {
+            if let Some(target) = bench_target {
+                collect(
+                    "SELECT id, parent_id, directory FROM bench_session WHERE target_source = ?1",
+                    Some(target),
+                );
+            }
+        }
     }
     rows_vec.sort_by(|a, b| a.0.cmp(&b.0));
+    rows_vec.dedup_by(|a, b| a.0 == b.0);
 
     let mut hasher = DefaultHasher::new();
     for (id, parent_id, dir) in rows_vec {
@@ -4917,16 +5034,18 @@ fn load_partition(
     part_id: PartId,
     version: u64,
     zcode_sessions: &SessionTable,
+    scope: DataScope,
 ) -> Result<PartitionData, AppError> {
     let conn = open_index_ro(index_path)?;
 
-    let (sess_table, mu_table, tu_table, prefix, has_call_count) = match part_id {
+    let (sess_table, mu_table, tu_table, prefix, has_call_count, bench_target) = match part_id {
         PartId::ZcodeLive => (
             None,
             "zcode_live_model_usage",
             "zcode_live_tool_usage",
             "zc:",
             false,
+            None,
         ),
         PartId::ZcodeHistory => (
             None,
@@ -4934,6 +5053,7 @@ fn load_partition(
             "zcode_history_tool_usage",
             "zc:",
             false,
+            Some("zcode"),
         ),
         PartId::Codex => (
             Some("codex_session"),
@@ -4941,6 +5061,7 @@ fn load_partition(
             "codex_tool_usage",
             "cx:",
             false,
+            Some("codex"),
         ),
         PartId::Dsh => (
             Some("dsh_session"),
@@ -4948,6 +5069,7 @@ fn load_partition(
             "dsh_tool_usage",
             "dsh:",
             false,
+            Some("dsh"),
         ),
         PartId::Claude => (
             Some("claude_session"),
@@ -4955,6 +5077,7 @@ fn load_partition(
             "claude_tool_usage",
             "cc:",
             false,
+            Some("claude"),
         ),
         PartId::Antigravity => (
             Some("antigravity_session"),
@@ -4962,6 +5085,7 @@ fn load_partition(
             "antigravity_tool_usage",
             "ag:",
             false,
+            Some("antigravity"),
         ),
         PartId::Hermes => (
             Some("hermes_session"),
@@ -4969,6 +5093,7 @@ fn load_partition(
             "hermes_tool_usage",
             "hm:",
             true,
+            None,
         ),
         PartId::Mimo => (
             Some("mimo_session"),
@@ -4976,6 +5101,7 @@ fn load_partition(
             "mimo_tool_usage",
             "mm:",
             false,
+            None,
         ),
         PartId::Others => (
             Some("others_session"),
@@ -4983,12 +5109,13 @@ fn load_partition(
             "others_tool_usage",
             "ot:",
             false,
+            None,
         ),
     };
 
     let owned_sessions;
     let sessions: &SessionTable = if let Some(stbl) = sess_table {
-        owned_sessions = load_session_table(&conn, stbl, prefix)?;
+        owned_sessions = load_session_table(&conn, stbl, prefix, scope, bench_target)?;
         &owned_sessions
     } else {
         zcode_sessions
@@ -5013,7 +5140,7 @@ fn load_partition(
     let call_col = if has_call_count { "call_count" } else { "1" };
     // 仅 Claude 分区追踪每会话最新落库 started_at，用于 O(1) 筛出尾部未匹配的 claude_api_request
     let mut claude_max_mu_start: HashMap<String, i64> = HashMap::new();
-    let mu_sql = format!(
+    let native_mu_select = format!(
         "SELECT session_id, model_id, provider_id, agent, status,
                 started_at, duration_ms, time_to_first_token_ms,
                 input_tokens, output_tokens, reasoning_tokens,
@@ -5022,6 +5149,35 @@ fn load_partition(
                 error_type, error_code, error_message, {call_col}
          FROM {mu_table}"
     );
+    let bench_mu_select = |target: &str| {
+        format!(
+            "SELECT session_id, model_id, provider_id, agent, status,
+                    started_at, duration_ms, time_to_first_token_ms,
+                    input_tokens, output_tokens, reasoning_tokens,
+                    cache_read_input_tokens, cache_creation_input_tokens,
+                    retry_count, cancelled_by_user, context_exceeded,
+                    error_type, error_code, error_message, 1
+             FROM bench_model_usage WHERE target_source = '{target}'"
+        )
+    };
+    let mu_sql = if part_id == PartId::Others {
+        let scope_where = match scope {
+            DataScope::All => "",
+            DataScope::Benchmark => " WHERE session_id LIKE 'bench:%'",
+            DataScope::Native => " WHERE session_id NOT LIKE 'bench:%'",
+        };
+        format!("{native_mu_select}{scope_where}")
+    } else {
+        match (scope, bench_target) {
+            (DataScope::Native, _) => native_mu_select,
+            (DataScope::Benchmark, Some(target)) => bench_mu_select(target),
+            (DataScope::Benchmark, None) => format!("{native_mu_select} WHERE 0"),
+            (DataScope::All, Some(target)) => {
+                format!("{native_mu_select} UNION ALL {}", bench_mu_select(target))
+            }
+            (DataScope::All, None) => native_mu_select,
+        }
+    };
     if let Ok(mut st) = conn.prepare(&mu_sql) {
         let mut q = st.query([])?;
         while let Some(r) = q.next()? {
@@ -5212,8 +5368,9 @@ fn load_partition(
     }
     part.rows.sort_unstable_by_key(|r| r.started_at);
 
-    // Claude 在途感知：线性扫描 claude_api_request（每会话只留最新一条），仅对晚于最新落库行的极少数候选校验 request_ref
-    if part_id == PartId::Claude {
+    // Claude 在途感知：线性扫描 claude_api_request（每会话只留最新一条），仅对晚于最新落库行的极少数候选校验 request_ref。
+    // 该表是原生实时表，Benchmark-only 范围下必须跳过，避免把原生在途调用漏进 benchmark 视图。
+    if part_id == PartId::Claude && scope.includes_native() {
         let mut latest_api_by_sess: HashMap<String, (String, i64, String)> = HashMap::new();
         if let Ok(mut st) = conn.prepare(
             "SELECT id, session_id, started_at, COALESCE(model, 'unknown') FROM claude_api_request",
@@ -5296,10 +5453,35 @@ fn load_partition(
     // 加载 tool_usage（顺手将极少数 status='running'/'pending' 行提取到 active_tools，CompactToolRow 体积零增长）
     let mut tool_intern: HashMap<String, u16> = HashMap::new();
     let has_tool_session = !matches!(part_id, PartId::ZcodeHistory | PartId::Hermes);
-    let tu_sql = if has_tool_session {
+    let native_tool_select = if has_tool_session {
         format!("SELECT tool_name, status, started_at, duration_ms, COALESCE(session_id, '') FROM {tu_table}")
     } else {
         format!("SELECT tool_name, status, started_at, duration_ms FROM {tu_table}")
+    };
+    let bench_tool_select = |target: &str| {
+        if has_tool_session {
+            format!("SELECT tool_name, status, started_at, duration_ms, session_id FROM bench_tool_usage WHERE target_source = '{target}'")
+        } else {
+            format!("SELECT tool_name, status, started_at, duration_ms FROM bench_tool_usage WHERE target_source = '{target}'")
+        }
+    };
+    let tu_sql = if part_id == PartId::Others {
+        let scope_where = match scope {
+            DataScope::All => "",
+            DataScope::Benchmark => " WHERE session_id LIKE 'bench:%'",
+            DataScope::Native => " WHERE session_id NOT LIKE 'bench:%'",
+        };
+        format!("{native_tool_select}{scope_where}")
+    } else {
+        match (scope, bench_target) {
+            (DataScope::Native, _) => native_tool_select,
+            (DataScope::Benchmark, Some(target)) => bench_tool_select(target),
+            (DataScope::Benchmark, None) => format!("{native_tool_select} WHERE 0"),
+            (DataScope::All, Some(target)) => {
+                format!("{native_tool_select} UNION ALL {}", bench_tool_select(target))
+            }
+            (DataScope::All, None) => native_tool_select,
+        }
     };
     if let Ok(mut st) = conn.prepare(&tu_sql) {
         let mut q = st.query([])?;
@@ -5700,7 +5882,7 @@ mod tests {
         let mut engine = AnalyticsEngine::new();
         let versions = [1u64; PART_COUNT];
         let t_load = std::time::Instant::now();
-        engine.sync_partitions(&index_copy, versions).unwrap();
+        engine.sync_partitions(&index_copy, versions, DataScope::All).unwrap();
         eprintln!("AnalyticsEngine cold load (8 partitions): {:?}", t_load.elapsed());
         let total_rows: usize = engine.partitions.iter().map(|p| p.rows.len()).sum();
         let total_tools: usize = engine.partitions.iter().map(|p| p.tools.len()).sum();
@@ -5732,6 +5914,7 @@ mod tests {
                 versions,
                 &range,
                 filter,
+                DataScope::All,
                 &pricing_path,
                 &names,
                 Some(30),
@@ -5746,6 +5929,7 @@ mod tests {
                 versions,
                 &range,
                 filter,
+                DataScope::All,
                 &pricing_path,
                 &names,
                 Some(30),
@@ -6232,7 +6416,7 @@ mod tests {
         let pricing_path = dir.join("pricing.json");
         let mut engine = AnalyticsEngine::new();
         let versions = [2u64; PART_COUNT];
-        engine.sync_partitions(&index_path, versions).unwrap();
+        engine.sync_partitions(&index_path, versions, DataScope::All).unwrap();
 
         let now = crate::queries::now_ms();
         let range = Range::default(); // ALL TIME (441k rows!)
@@ -6271,6 +6455,7 @@ mod tests {
             1,
             15,
             &pricing_path,
+            DataScope::All,
             &filters,
             Some(live.clone()),
             pre,
@@ -6413,6 +6598,7 @@ mod tests {
                 agent: Some(format!("analyst-{i}")),
                 last_activity_ms: now - 2_000,
                 background_task_count: 0,
+                root_idx: 0,
             });
         }
         ag_active.push(crate::antigravity::AgLiveSession {
@@ -6423,6 +6609,7 @@ mod tests {
             last_activity_ms: now - 5_000,
             // 即使同时存在后台任务，也不应覆盖 active_tools 给出的具体工具名 `run_command`
             background_task_count: 1,
+            root_idx: 0,
         });
         ag_active.push(crate::antigravity::AgLiveSession {
             session_id: "bg-cmd-single".into(),
@@ -6431,6 +6618,7 @@ mod tests {
             agent: None,
             last_activity_ms: now - 12_000,
             background_task_count: 1,
+            root_idx: 0,
         });
         ag_active.push(crate::antigravity::AgLiveSession {
             session_id: "bg-cmd-multi".into(),
@@ -6439,6 +6627,7 @@ mod tests {
             agent: None,
             last_activity_ms: now - 20_000,
             background_task_count: 2,
+            root_idx: 0,
         });
         engine.set_ag_live(crate::antigravity::AgLiveSnapshot {
             available: true,

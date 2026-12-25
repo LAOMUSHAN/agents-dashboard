@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import type { LiveStatePayload, SourceFilter } from "../../shared/types";
+import type { DataScope, LiveStatePayload, SourceFilter } from "../../shared/types";
 import { api } from "../api";
 
 /** 活跃线程存在时的运行态刷新周期（秒） */
@@ -29,17 +29,18 @@ export function isLiveStateActive(data: LiveStatePayload | undefined): boolean {
  */
 export function useLiveStateQuery(options: {
   source: SourceFilter;
+  dataScope: DataScope;
   rateWindowSec: number;
   rateWindowAuto: boolean;
   enabled: boolean;
 }) {
-  const { source, rateWindowSec, rateWindowAuto, enabled } = options;
+  const { source, dataScope, rateWindowSec, rateWindowAuto, enabled } = options;
   const fastUntilRef = useRef(0);
   const [fast, setFast] = useState(false);
 
   const query = useQuery({
-    queryKey: ["dashboard", "liveState", source, rateWindowSec, rateWindowAuto],
-    queryFn: () => api.liveState(source, rateWindowSec, rateWindowAuto),
+    queryKey: ["dashboard", "liveState", source, dataScope, rateWindowSec, rateWindowAuto],
+    queryFn: () => api.liveState(source, rateWindowSec, rateWindowAuto, dataScope),
     enabled,
     refetchInterval: (q) => {
       if (!enabled) return false;

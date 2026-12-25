@@ -59,7 +59,7 @@ export const SOURCE_REGISTRY: Record<SourceId, SourceMeta> = {
     textVar: "var(--src-codex-text)",
     softVar: "var(--src-codex-soft)",
     borderVar: "var(--src-codex-border)",
-    hex: { dark: "#2ec29b", light: "#138a6d" },
+    hex: { dark: "#8ba4a7", light: "#4e6467" },
     partialNote: "（Codex 未提供）",
   },
   dsh: {
@@ -136,7 +136,7 @@ export const SOURCE_REGISTRY: Record<SourceId, SourceMeta> = {
     id: "others",
     label: "Others",
     shortLabel: "OT",
-    description: "外部调用：SayIt / Folia / GameHot（WorkBuddy 反代独立 key + SayIt 智能助手会话）",
+    description: "外部调用：SayIt / Folia / GameHot + AI Bench WorkBuddy / 豆包工作（反代独立 key + 外部会话）",
     indexed: true,
     tone: "others",
     colorVar: "var(--src-others)",

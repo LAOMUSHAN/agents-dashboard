@@ -336,6 +336,19 @@ header[data-scrolled="true"] .header-hairline {
   background-clip: padding-box;
 }
 
+/* 主内容区：隐藏视觉滚动条并稳定占位，避免「全部 / 运行中」切换时内容横向跳动。
+   侧栏、下拉菜单、命令面板、表格等嵌套滚动区继续使用 .app-scroll 的细滚动条。 */
+.app-main-scroll {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+  scrollbar-gutter: stable;
+}
+.app-main-scroll::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
 /* ==========================================================================
    请求日志实时动效：
    1) 垂直 28px 细光柱左→右扫光（不倾斜、全对话等宽、速度由实时吞吐驱动）

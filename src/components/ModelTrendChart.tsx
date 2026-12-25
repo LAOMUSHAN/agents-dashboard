@@ -84,7 +84,7 @@ export function ModelTrendChart({
 
   const fetchByGranularity = useCallback(
     async (req: DashboardRequest, grain: TrendGranularity): Promise<TrendDatum[]> => {
-      const rows = await api.modelTrend(req.range, req.source, grain);
+      const rows = await api.modelTrend(req.range, req.source, grain, req.dataScope);
       return rows.map((p) => ({ bucket: p.bucket, values: p.models }));
     },
     [],

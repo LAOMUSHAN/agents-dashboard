@@ -436,7 +436,8 @@ impl CodexIndexer {
             return Ok(st);
         }
 
-        let state_meta = load_state_metadata(&self.codex_home);
+        let (state_meta, state_read_ok) = load_state_metadata(&self.codex_home);
+        let state_applied = state_changed && state_read_ok;
 
         // LPT 调度：大文件排前面，避免 600MB 巨型文件落到最后一个线程形成长尾
         dirty.sort_by(|a, b| b.size.cmp(&a.size));
@@ -681,8 +682,9 @@ impl CodexIndexer {
                 }
             }
 
-            // state_5.sqlite 变动时同步已有会话的标题、目录和子代理父子边
-            if state_changed {
+            // state_5.sqlite / session_index.jsonl 变动时同步已有会话的标题、目录和子代理父子边；
+            // 瞬时读取失败不消费指纹，下一轮刷新会重试。
+            if state_applied {
                 let mut upd = tx
                     .prepare(
                         "UPDATE codex_session
@@ -730,16 +732,18 @@ impl CodexIndexer {
                 [now.to_string()],
             )
             .map_err(db_err)?;
-            if let Some(ref st_stamp) = cur_state_stamp {
-                tx.execute(
-                    "INSERT INTO codex_meta(key, value) VALUES('state_stamp', ?1)
-                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    [st_stamp.as_str()],
-                )
-                .map_err(db_err)?;
-            } else {
-                tx.execute("DELETE FROM codex_meta WHERE key = 'state_stamp'", [])
+            if state_read_ok {
+                if let Some(ref st_stamp) = cur_state_stamp {
+                    tx.execute(
+                        "INSERT INTO codex_meta(key, value) VALUES('state_stamp', ?1)
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        [st_stamp.as_str()],
+                    )
                     .map_err(db_err)?;
+                } else {
+                    tx.execute("DELETE FROM codex_meta WHERE key = 'state_stamp'", [])
+                        .map_err(db_err)?;
+                }
             }
 
             tx.commit()
@@ -747,12 +751,14 @@ impl CodexIndexer {
         }
 
         self.last_check = Some(Instant::now());
-        self.last_state_stamp = cur_state_stamp;
+        if state_read_ok {
+            self.last_state_stamp = cur_state_stamp;
+        }
         let data_mutated = full_rebuild
             || provider_scope_migrated
             || !parsed.is_empty()
             || !migrated_old_paths.is_empty()
-            || state_changed;
+            || state_applied;
         if data_mutated {
             self.data_version += 1;
         }
@@ -1007,36 +1013,114 @@ fn canonical_key(path: &Path) -> String {
     p.to_string_lossy().replace('\\', "/")
 }
 
-/// 仅用文件元数据计算 state_5.sqlite (+ wal) 的指纹，避免无变更时打开 SQLite。
-fn compute_state_stamp(codex_home: &Path) -> Option<String> {
-    let state_path = codex_home.join("state_5.sqlite");
-    let m = fs::metadata(&state_path).ok()?;
+fn file_fingerprint(path: &Path) -> Option<(u64, i64)> {
+    let m = fs::metadata(path).ok()?;
     let mtime = m
         .modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as i64)
+        .map(|d| d.as_nanos() as i64)
         .unwrap_or(0);
+    Some((m.len(), mtime))
+}
+
+/// 用文件元数据计算 state_5.sqlite (+ wal) 与 session_index.jsonl 的联合指纹，
+/// 避免无变更时打开 SQLite；Codex 改名会同时更新这两处，任一变化都必须触发标题同步。
+fn compute_state_stamp(codex_home: &Path) -> Option<String> {
+    let state_path = codex_home.join("state_5.sqlite");
     let wal_path = PathBuf::from(format!("{}-wal", state_path.display()));
-    let (wlen, wmtime) = fs::metadata(&wal_path)
+    let index_path = codex_home.join("session_index.jsonl");
+    if !state_path.exists() && !wal_path.exists() && !index_path.exists() {
+        return None;
+    }
+    let (slen, smtime) = file_fingerprint(&state_path).unwrap_or((0, 0));
+    let (wlen, wmtime) = file_fingerprint(&wal_path).unwrap_or((0, 0));
+    let (ilen, imtime) = file_fingerprint(&index_path).unwrap_or((0, 0));
+    // v2 前缀强制旧版只含 state_5 的持久化指纹失效，首次升级时完整同步一次标题。
+    Some(format!("v2:{slen}:{smtime}|{wlen}:{wmtime}|{ilen}:{imtime}"))
+}
+
+fn parse_index_timestamp(raw: &str) -> Option<i64> {
+    DateTime::parse_from_rfc3339(raw.trim())
         .ok()
-        .map(|wm| {
-            let mt = wm
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_millis() as i64)
-                .unwrap_or(0);
-            (wm.len(), mt)
-        })
-        .unwrap_or((0, 0));
-    Some(format!("{}:{mtime}|{wlen}:{wmtime}", m.len()))
+        .and_then(|dt| dt.timestamp_nanos_opt())
+}
+
+/// 解析 Codex 的 `session_index.jsonl`，返回每个线程最新的非空名称。
+/// 该文件是改名/名称索引快照（通常按事件追加，也可能原子重写）；同一 id 取较新的
+/// `updated_at`，任一侧缺时间戳时按文件顺序后写覆盖前写。
+fn load_session_index_titles(codex_home: &Path) -> (HashMap<String, String>, bool) {
+    let path = codex_home.join("session_index.jsonl");
+    if !path.exists() {
+        return (HashMap::new(), true);
+    }
+    let Ok(file) = File::open(&path) else {
+        return (HashMap::new(), false);
+    };
+    let mut read_ok = true;
+    let mut latest: HashMap<String, (String, Option<i64>)> = HashMap::new();
+    for line in BufReader::new(file).lines() {
+        let line = match line {
+            Ok(line) => line,
+            Err(_) => {
+                read_ok = false;
+                break;
+            }
+        };
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let Some(id) = v
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(name) = v
+            .get("thread_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let ts = v
+            .get("updated_at")
+            .and_then(Value::as_str)
+            .and_then(parse_index_timestamp);
+        let replace = match latest.get(id) {
+            None => true,
+            Some((_, old_ts)) => match (old_ts, ts) {
+                (Some(old), Some(new)) => new >= *old,
+                // 任一侧缺时间戳时以文件顺序为准：append-only 文件后面的行更新。
+                _ => true,
+            },
+        };
+        if replace {
+            latest.insert(id.to_string(), (name.to_string(), ts));
+        }
+    }
+    (
+        latest
+            .into_iter()
+            .map(|(id, (title, _))| (id, title))
+            .collect(),
+        read_ok,
+    )
 }
 
 /// 只读加载 `state_5.sqlite` 以及 `backups_state/provider-sync` 最早快照，
 /// 用于恢复官方会话真实 provider、补齐会话标题与子代理父子关系。
-fn load_state_metadata(codex_home: &Path) -> StateMeta {
+fn load_state_metadata(codex_home: &Path) -> (StateMeta, bool) {
     let mut meta = StateMeta::default();
+    let (index_titles, index_read_ok) = load_session_index_titles(codex_home);
+    let mut read_ok = index_read_ok;
 
     // 1. 按目录名升序（最早优先）读取 provider-sync 备份，记住每个历史线程最早记录的 model_provider
     let sync_root = codex_home.join("backups_state").join("provider-sync");
@@ -1063,7 +1147,7 @@ fn load_state_metadata(codex_home: &Path) -> StateMeta {
         }
     }
 
-    // 2. 只读当前 state_5.sqlite
+    // 2. 只读当前 state_5.sqlite；名称索引已在上方加载，供 threads.name 为空时回退。
     let state_path = codex_home.join("state_5.sqlite");
     if let Ok(m) = fs::metadata(&state_path) {
         let mtime = m
@@ -1074,46 +1158,107 @@ fn load_state_metadata(codex_home: &Path) -> StateMeta {
             .unwrap_or(0);
         meta.state_stamp = Some((m.len(), mtime));
     }
-    if let Ok(conn) = open_ro_sqlite(&state_path) {
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT id, title, first_user_message, cwd, model_provider, thread_source, agent_nickname, agent_role
-               FROM threads",
-        ) {
-            if let Ok(rows) = stmt.query_map([], |r| {
-                let title: String = r.get::<_, Option<String>>(1)?.unwrap_or_default();
-                let first_msg: String = r.get::<_, Option<String>>(2)?.unwrap_or_default();
-                let effective_title = if !title.trim().is_empty() { title } else { first_msg };
-                Ok((
-                    r.get::<_, String>(0)?,
-                    ThreadMeta {
-                        title: effective_title,
-                        cwd: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
-                        model_provider: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
-                        thread_source: r.get::<_, Option<String>>(5)?,
-                        agent_nickname: r.get::<_, Option<String>>(6)?,
-                        agent_role: r.get::<_, Option<String>>(7)?,
+    if state_path.exists() {
+        match open_ro_sqlite(&state_path) {
+            Err(_) => read_ok = false,
+            Ok(conn) => {
+                // 新版 Codex 把用户改名写入 threads.name，title 仍保留首条消息生成的旧标题；
+                // 旧库没有 name 列时退回 title -> first_user_message。
+                let has_name = match conn.prepare("PRAGMA table_info(threads)") {
+                    Ok(mut stmt) => match stmt.query_map([], |r| r.get::<_, String>(1)) {
+                        Ok(rows) => rows.flatten().any(|col| col == "name"),
+                        Err(_) => {
+                            read_ok = false;
+                            false
+                        }
                     },
-                ))
-            }) {
-                for row in rows.flatten() {
-                    meta.threads.insert(row.0, row.1);
+                    Err(_) => {
+                        read_ok = false;
+                        false
+                    }
+                };
+                let sql = if has_name {
+                    "SELECT id, title, name, first_user_message, cwd, model_provider, thread_source, agent_nickname, agent_role
+                       FROM threads"
+                } else {
+                    "SELECT id, title, NULL AS name, first_user_message, cwd, model_provider, thread_source, agent_nickname, agent_role
+                       FROM threads"
+                };
+                match conn.prepare(sql) {
+                    Ok(mut stmt) => match stmt.query_map([], |r| {
+                        let id: String = r.get(0)?;
+                        let title: String = r.get::<_, Option<String>>(1)?.unwrap_or_default();
+                        let name: String = r.get::<_, Option<String>>(2)?.unwrap_or_default();
+                        let first_msg: String = r.get::<_, Option<String>>(3)?.unwrap_or_default();
+                        // 优先级：用户改名 threads.name > 名称索引最新值 > 自动标题 title > 首条用户消息。
+                        // 不把 session_index 无条件覆盖在 threads.name 上，避免索引快照短暂滞后时倒退。
+                        let effective_title = if !name.trim().is_empty() {
+                            name
+                        } else if let Some(index_title) = index_titles
+                            .get(&id)
+                            .map(String::as_str)
+                            .filter(|t| !t.trim().is_empty())
+                        {
+                            index_title.to_string()
+                        } else if !title.trim().is_empty() {
+                            title
+                        } else {
+                            first_msg
+                        };
+                        Ok((
+                            id,
+                            ThreadMeta {
+                                title: effective_title,
+                                cwd: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                                model_provider: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                                thread_source: r.get::<_, Option<String>>(6)?,
+                                agent_nickname: r.get::<_, Option<String>>(7)?,
+                                agent_role: r.get::<_, Option<String>>(8)?,
+                            },
+                        ))
+                    }) {
+                        Ok(rows) => {
+                            for row in rows {
+                                match row {
+                                    Ok((id, thread)) => {
+                                        meta.threads.insert(id, thread);
+                                    }
+                                    Err(_) => read_ok = false,
+                                }
+                            }
+                        }
+                        Err(_) => read_ok = false,
+                    },
+                    Err(_) => read_ok = false,
                 }
-            }
-        }
-        if let Ok(mut stmt) =
-            conn.prepare("SELECT parent_thread_id, child_thread_id FROM thread_spawn_edges")
-        {
-            if let Ok(rows) = stmt.query_map([], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            }) {
-                for (parent, child) in rows.flatten() {
-                    meta.spawn_parents.insert(child, parent);
+                if let Ok(mut stmt) =
+                    conn.prepare("SELECT parent_thread_id, child_thread_id FROM thread_spawn_edges")
+                {
+                    if let Ok(rows) = stmt.query_map([], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    }) {
+                        for (parent, child) in rows.flatten() {
+                            meta.spawn_parents.insert(child, parent);
+                        }
+                    }
                 }
             }
         }
     }
 
-    meta
+    // 3. 索引中独有的线程只补标题，不伪造其他元数据；state_5 已有线程沿用上面的优先级。
+    for (id, title) in index_titles {
+        meta.threads.entry(id).or_insert_with(|| ThreadMeta {
+            title,
+            cwd: String::new(),
+            model_provider: String::new(),
+            thread_source: None,
+            agent_nickname: None,
+            agent_role: None,
+        });
+    }
+
+    (meta, read_ok)
 }
 
 fn open_ro_sqlite(path: &Path) -> rusqlite::Result<Connection> {
@@ -2900,6 +3045,109 @@ mod tests {
         assert_eq!(st3.sessions, 1, "历史会话不应被孤儿清理删除");
         assert_eq!(st3.requests, 1, "历史模型用量必须保留");
         assert_eq!(st3.tools, 1, "历史工具记录必须保留");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn syncs_thread_renames_from_state_name_and_session_index() {
+        let dir = temp_dir("rename-sync");
+        let codex_home = dir.join(".codex");
+        let index_db = dir.join("index.sqlite");
+        let sid = "01a2ad0e-61d9-77e2-ae97-6e39bcb49e06";
+
+        make_state_db(
+            &codex_home.join("state_5.sqlite"),
+            &format!(
+                "INSERT INTO threads VALUES('{sid}','旧标题','','C:\\proj','openai','user',NULL,NULL);"
+            ),
+        );
+        {
+            let conn = Connection::open(codex_home.join("state_5.sqlite")).unwrap();
+            conn.execute("ALTER TABLE threads ADD COLUMN name TEXT", [])
+                .unwrap();
+        }
+
+        let rollout = codex_home.join(format!(
+            "sessions/2026/12/25/rollout-2026-12-25-{sid}.jsonl"
+        ));
+        write_jsonl(
+            &rollout,
+            &[
+                &format!(r#"{{"timestamp":"2026-12-25T01:00:00.000Z","type":"session_meta","payload":{{"id":"{sid}","cwd":"C:\\proj","model_provider":"openai"}}}}"#),
+                r#"{"timestamp":"2026-12-25T01:00:00.100Z","type":"turn_context","payload":{"model":"gpt-5.2-codex"}}"#,
+                r#"{"timestamp":"2026-12-25T01:00:00.200Z","type":"event_msg","payload":{"type":"task_started"}}"#,
+                r#"{"timestamp":"2026-12-25T01:00:02.000Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000,"cached_input_tokens":400,"output_tokens":200,"reasoning_output_tokens":50,"total_tokens":1200},"last_token_usage":{"input_tokens":1000,"cached_input_tokens":400,"output_tokens":200,"reasoning_output_tokens":50,"total_tokens":1200}}}}"#,
+            ],
+        );
+
+        let read_title = |db: &Path| -> String {
+            Connection::open(db)
+                .unwrap()
+                .query_row(
+                    "SELECT title FROM codex_session WHERE id = ?1",
+                    [sid],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+
+        let mut indexer = CodexIndexer::new(codex_home.clone(), index_db.clone());
+        indexer.ensure_fresh(true).unwrap();
+        assert_eq!(read_title(&index_db), "旧标题");
+
+        // 1) 新版 Codex 改名写入 state_5.threads.name；仅改这一列也必须刷新标题。
+        let v1 = indexer.data_version();
+        std::thread::sleep(Duration::from_millis(10));
+        {
+            let conn = Connection::open(codex_home.join("state_5.sqlite")).unwrap();
+            conn.execute(
+                "UPDATE threads SET name = ?1 WHERE id = ?2",
+                params!["用户改名", sid],
+            )
+            .unwrap();
+        }
+        indexer.last_check = None;
+        indexer.ensure_fresh(false).unwrap();
+        assert_eq!(read_title(&index_db), "用户改名");
+        assert!(indexer.data_version() > v1, "state rename must bump data_version");
+
+        // 2) threads.name 是用户改名的真源；session_index 同时变化也不能反向覆盖它。
+        let v2 = indexer.data_version();
+        let index_path = codex_home.join("session_index.jsonl");
+        write_jsonl(
+            &index_path,
+            &[
+                &format!(r#"{{"id":"{sid}","thread_name":"索引最新标题","updated_at":"2026-12-25T12:00:00.0000000Z"}}"#),
+                &format!(r#"{{"id":"{sid}","thread_name":"过期旧标题","updated_at":"2026-12-25T11:00:00.0000000Z"}}"#),
+            ],
+        );
+        indexer.last_check = None;
+        indexer.ensure_fresh(false).unwrap();
+        assert_eq!(read_title(&index_db), "用户改名");
+        assert!(indexer.data_version() > v2, "index rename must bump data_version");
+
+        // 3) 旧版 state 尚未回写 threads.name 时，回退到 session_index 最新时间戳；
+        //    乱序旧行不能覆盖较新标题。
+        std::thread::sleep(Duration::from_millis(10));
+        {
+            let conn = Connection::open(codex_home.join("state_5.sqlite")).unwrap();
+            conn.execute("UPDATE threads SET name = NULL WHERE id = ?1", [sid])
+                .unwrap();
+        }
+        indexer.last_check = None;
+        indexer.ensure_fresh(false).unwrap();
+        assert_eq!(read_title(&index_db), "索引最新标题");
+
+        // 4) 缺时间戳时以文件顺序为准，后追加行覆盖前值。
+        let mut body = fs::read_to_string(&index_path).unwrap();
+        body.push_str(&format!(
+            "{{\"id\":\"{sid}\",\"thread_name\":\"最终改名\"}}\n"
+        ));
+        fs::write(&index_path, body).unwrap();
+        indexer.last_check = None;
+        indexer.ensure_fresh(false).unwrap();
+        assert_eq!(read_title(&index_db), "最终改名");
 
         let _ = fs::remove_dir_all(&dir);
     }

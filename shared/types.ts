@@ -336,6 +336,8 @@ export interface RequestRow {
   delegationRole?: string | null;
   /** 跨源委托任务摘要标题（如 [worker:voice-act·项目]） */
   delegationLabel?: string | null;
+  /** 是否属于 AI Bench（benchmark）隔离评测调用 */
+  benchmark?: boolean;
 }
 
 /** 单个运行中子智能体的实时阶段详情 */
@@ -444,6 +446,8 @@ export interface RequestGroup {
   delegatedFrom?: DelegationParentInfo | null;
   /** 单源父视图中未计入本视图统计的外部协作源计数 */
   delegatedChildren?: DelegatedSourceCount[];
+  /** 该根会话属于 AI Bench（benchmark）隔离评测调用 */
+  benchmark?: boolean;
 }
 
 export interface RequestLogResponse {
@@ -459,6 +463,14 @@ export interface RequestLogResponse {
 /** 数据源：zcode / Codex / DSH / Claude Code / Antigravity / Hermes / MiMo / Others；"all" 是查询范围而不是一个源 */
 export type SourceId = "zcode" | "codex" | "dsh" | "claude" | "antigravity" | "hermes" | "mimo" | "others";
 export type SourceFilter = "all" | SourceId;
+
+/**
+ * 全局数据范围：与「数据源」筛选正交。
+ * - all：日常原生调用 + benchmark 隔离评测调用合并展示（原生源的日常总量含 benchmark）
+ * - benchmark：只看 AI Bench 隔离评测调用
+ * - native：只看日常原生调用（排除 benchmark）
+ */
+export type DataScope = "all" | "benchmark" | "native";
 
 /** 各数据源的可用性 / 新鲜度 */
 export interface SourceStatus {
@@ -572,6 +584,7 @@ export interface OthersModelStats {
   modelId: string;
   calls: number;
   errors: number;
+  running: number;
   cancelled: number;
   inputTokens: number;
   outputTokens: number;
@@ -588,6 +601,8 @@ export interface OthersModelStats {
   tokensPerSec: number | null;
   decodeTokensPerSec: number | null;
   flowTokensPerSec: number | null;
+  /** 其中 token 用量未知（如豆包无 token 账本）的调用数 */
+  unknownCalls?: number;
 }
 
 /** Others 各调用方在当前范围内的汇总与近 60 分钟脉冲刻度 */
@@ -595,6 +610,7 @@ export interface OthersClientSummary {
   client: string;
   calls: number;
   errors: number;
+  running: number;
   cancelled: number;
   inputTokens: number;
   outputTokens: number;
@@ -616,6 +632,8 @@ export interface OthersClientSummary {
   /** 近 60 分钟 12 格脉冲计数（每格 5 分钟，index 11 最新） */
   ticks60m: number[];
   models: OthersModelStats[];
+  /** 其中 token 用量未知（如豆包无 token 账本）的调用数 */
+  unknownCalls?: number;
 }
 
 /** Others 请求日志波次行（SayIt 智能助手会话，或静默 >5 分钟自然波次） */
@@ -630,6 +648,7 @@ export interface OthersBurst {
   endedAt: number;
   calls: number;
   errors: number;
+  running: number;
   cancelled: number;
   inputTokens: number;
   outputTokens: number;
@@ -653,6 +672,10 @@ export interface OthersBurst {
   primaryModel: string;
   models: OthersModelStats[];
   sparkline: number[];
+  /** 该行是否属于 AI Bench（benchmark）隔离评测调用 */
+  benchmark?: boolean;
+  /** 其中 token 用量未知（如豆包无 token 账本）的调用数 */
+  unknownCalls?: number;
 }
 
 export interface OthersBurstsPayload {
@@ -662,6 +685,7 @@ export interface OthersBurstsPayload {
   pageSize: number;
   totalCalls: number;
   totalErrors: number;
+  running: number;
   lastCallAt: number | null;
   lastClient: string | null;
   ticks60m: number[];
@@ -677,6 +701,7 @@ export interface OthersClientTicks {
 export interface OthersSummaryPayload {
   totalCalls: number;
   totalErrors: number;
+  running: number;
   lastCallAt: number | null;
   lastClient: string | null;
   ticks60m: number[];
@@ -710,6 +735,10 @@ export interface OthersCall {
   errorCode: string | null;
   errorMessage: string | null;
   tools?: StepToolSummary[];
+  /** 该调用是否属于 AI Bench（benchmark）隔离评测调用 */
+  benchmark?: boolean;
+  /** token 用量未知（如豆包无 token 账本），展示时不应按 0 处理 */
+  tokensUnknown?: boolean;
 }
 
 /** 一次刷新返回的全部面板数据(后端 get_dashboard 合并命令,同一数据库快照) */

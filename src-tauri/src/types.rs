@@ -147,6 +147,25 @@ pub fn decode_ms_of(duration_ms: Option<i64>, ttft_ms: Option<i64>, output_token
     }
 }
 
+/// 数据范围：全部（原生 + benchmark）/ 只看 benchmark / 只看原生调用。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DataScope {
+    #[default]
+    All,
+    Benchmark,
+    Native,
+}
+
+impl DataScope {
+    pub fn includes_benchmark(self) -> bool {
+        !matches!(self, DataScope::Native)
+    }
+    pub fn includes_native(self) -> bool {
+        !matches!(self, DataScope::Benchmark)
+    }
+}
+
 /// 时间范围(epoch ms,闭区间),来自前端筛选
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Deserialize)]
 pub struct Range {
@@ -654,6 +673,9 @@ pub struct RequestGroup {
     pub session_id: String,
     pub title: Option<String>,
     pub project: String,
+    /// true = 该根会话来自 AI Bench 隔离评测（session id 带 :bench:）
+    #[serde(default)]
+    pub benchmark: bool,
     pub requests: Vec<RequestRow>,
     /// 参与跨源多 Agent 协作的完整有序源列表（主源在前，外部协作源在后；三态视图保持一致）
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

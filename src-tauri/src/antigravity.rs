@@ -49,8 +49,12 @@ const MAX_LIVE_FILE_IDLE_MS: i64 = 30 * 60 * 1000;
 const MAX_LIVE_NEW_SESSION_MS: i64 = 5 * 60 * 1000;
 /// 工具步骤 running 态新鲜度上限（15 分钟）
 const MAX_RUNNING_TOOL_MS: i64 = 15 * 60 * 1000;
-/// `CascadeTrajectorySummary.#29`（`uint32 background_task_count`）：Antigravity 摘要记录的活跃后台任务数
+/// `CascadeTrajectorySummary.#29`（`uint32 background_task_count`）：Antigravity 摘要记录的活跃后台任务数。
+/// 实测后台命令运行期可为 `status=IDLE + not_fully_idle=0 + #29>=1`，因此以该字段本身作为后台任务判据。
 const SUMMARY_FIELD_BACKGROUND_TASK_COUNT: u32 = 29;
+/// Antigravity 会话摘要中唯一代表“会话自身正在执行”的状态值。
+/// 空字符串/未知状态不得按“非 IDLE 即运行中”处理（Antigravity CLI 摘要库的 status 为空）。
+const RUN_STATUS_RUNNING: &str = "CASCADE_RUN_STATUS_RUNNING";
 
 /// 发现本机 Antigravity 根目录列表（桌面端 / CLI / IDE / backup）。
 /// 支持通过 `ANTIGRAVITY_HOME` 或 `GEMINI_HOME` 覆盖，用于测试与自定义目录。
@@ -217,6 +221,8 @@ pub struct AgLiveSession {
     pub last_activity_ms: i64,
     /// Antigravity 摘要中记录的运行中后台任务数（`CascadeTrajectorySummary.#29 background_task_count`）
     pub background_task_count: u32,
+    /// 该活跃行来自哪个 Antigravity 根目录（用于按根复核 summaries 新鲜度）
+    pub root_idx: usize,
 }
 
 /// Antigravity 权威运行态快照。
@@ -281,7 +287,8 @@ impl AntigravityIndexer {
                 return self.live_cache.clone();
             }
         }
-        let (stamp, summaries_mtime_ms) = self.compute_summaries_stamp_and_mtime();
+        let (stamp, root_summaries_mtimes) = self.compute_summaries_stamp_and_mtime();
+        let summaries_mtime_ms = root_summaries_mtimes.iter().copied().max().unwrap_or(0);
         if stamp.is_empty() {
             self.live_stamp.clear();
             self.live_cache = AgLiveSnapshot::default();
@@ -298,11 +305,15 @@ impl AntigravityIndexer {
             for item in &self.live_cache.active {
                 let file_ts = self.session_file_activity_ms(&item.session_id);
                 let eff_ts = item.last_activity_ms.max(file_ts);
+                let root_mtime = root_summaries_mtimes
+                    .get(item.root_idx)
+                    .copied()
+                    .unwrap_or(0);
                 let fresh = if file_ts > 0 {
                     now.saturating_sub(eff_ts) <= MAX_LIVE_FILE_IDLE_MS
                 } else {
-                    summaries_mtime_ms > 0
-                        && now.saturating_sub(summaries_mtime_ms) <= MAX_LIVE_NEW_SESSION_MS
+                    root_mtime > 0
+                        && now.saturating_sub(root_mtime) <= MAX_LIVE_NEW_SESSION_MS
                 };
                 if fresh {
                     let mut cloned = item.clone();
@@ -315,7 +326,7 @@ impl AntigravityIndexer {
             return self.live_cache.clone();
         }
 
-        match self.read_live_states_from_summaries(now, summaries_mtime_ms) {
+        match self.read_live_states_from_summaries(now, &root_summaries_mtimes, summaries_mtime_ms) {
             Some(snap) => {
                 self.live_stamp = stamp;
                 self.live_cache = snap.clone();
@@ -330,10 +341,10 @@ impl AntigravityIndexer {
         }
     }
 
-    fn compute_summaries_stamp_and_mtime(&self) -> (String, i64) {
+    fn compute_summaries_stamp_and_mtime(&self) -> (String, Vec<i64>) {
         let mut stamps = Vec::new();
-        let mut max_mtime = 0i64;
-        for root in &self.roots {
+        let mut root_mtimes = vec![0i64; self.roots.len()];
+        for (idx, root) in self.roots.iter().enumerate() {
             let db_path = root.join("conversation_summaries.db");
             let Ok(meta) = fs::metadata(&db_path) else {
                 continue;
@@ -341,7 +352,7 @@ impl AntigravityIndexer {
             let mt = mtime_ms(&meta);
             let (ws, wm) = wal_stamp(&db_path);
             let shm_sig = shm_header_stamp(&db_path);
-            max_mtime = max_mtime.max(mt).max(wm);
+            root_mtimes[idx] = mt.max(wm);
             stamps.push(format!(
                 "{}:{}:{}:{}:{}:{}",
                 db_path.display(),
@@ -352,7 +363,7 @@ impl AntigravityIndexer {
                 shm_sig
             ));
         }
-        (stamps.join("|"), max_mtime)
+        (stamps.join("|"), root_mtimes)
     }
 
     fn session_file_activity_ms(&self, session_id: &str) -> i64 {
@@ -370,7 +381,12 @@ impl AntigravityIndexer {
         best
     }
 
-    fn read_live_states_from_summaries(&self, now: i64, summaries_mtime_ms: i64) -> Option<AgLiveSnapshot> {
+    fn read_live_states_from_summaries(
+        &self,
+        now: i64,
+        root_summaries_mtimes: &[i64],
+        summaries_mtime_ms: i64,
+    ) -> Option<AgLiveSnapshot> {
         struct RawLiveRow {
             root_idx: usize,
             session_id: String,
@@ -378,7 +394,6 @@ impl AntigravityIndexer {
             agent: Option<String>,
             nesting_depth: i64,
             self_running: bool,
-            not_fully_idle: bool,
             killed: bool,
             summary_lmt_ms: i64,
             background_task_count: u32,
@@ -400,19 +415,22 @@ impl AntigravityIndexer {
                 continue;
             };
             available = true;
+            // 只取：精确 RUNNING 状态，或 raw_summary 含 protobuf 字段 #29（tag 0xE8 0x01）的候选行；
+            // 空字符串/未知状态绝不按运行中处理。instr 仅作粗筛，最终仍由 PbMsg 解析确认 #29 的值。
             let Ok(mut stmt) = src
                 .prepare(
                     "SELECT conversation_id, parent_conversation_id, agent_name, nesting_depth,
-                            status, not_fully_idle, killed, last_modified_time, raw_summary
+                            status, killed, last_modified_time, raw_summary
                      FROM conversation_summaries
-                     WHERE status != 'CASCADE_RUN_STATUS_IDLE' OR not_fully_idle != 0",
+                     WHERE status = 'CASCADE_RUN_STATUS_RUNNING'
+                        OR instr(raw_summary, X'E801') > 0",
                 )
                 .or_else(|_| {
                     src.prepare(
                         "SELECT conversation_id, parent_conversation_id, agent_name, nesting_depth,
-                                status, not_fully_idle, killed, last_modified_time, NULL
+                                status, killed, last_modified_time, NULL
                          FROM conversation_summaries
-                         WHERE status != 'CASCADE_RUN_STATUS_IDLE' OR not_fully_idle != 0",
+                         WHERE status = 'CASCADE_RUN_STATUS_RUNNING'",
                     )
                 })
             else {
@@ -426,15 +444,14 @@ impl AntigravityIndexer {
                     r.get::<_, Option<i64>>(3)?.unwrap_or(0),
                     r.get::<_, Option<String>>(4)?.unwrap_or_default(),
                     r.get::<_, Option<i64>>(5)?.unwrap_or(0),
-                    r.get::<_, Option<i64>>(6)?.unwrap_or(0),
-                    r.get::<_, Option<String>>(7)?.unwrap_or_default(),
-                    r.get::<_, Option<Vec<u8>>>(8).ok().flatten(),
+                    r.get::<_, Option<String>>(6)?.unwrap_or_default(),
+                    r.get::<_, Option<Vec<u8>>>(7).ok().flatten(),
                 ))
             }) else {
                 continue;
             };
             for row in rows.flatten() {
-                let (id, parent, agent_name, depth, status, nfi, killed, lmt, raw_summary) = row;
+                let (id, parent, agent_name, depth, status, killed, lmt, raw_summary) = row;
                 if id.is_empty() {
                     continue;
                 }
@@ -458,7 +475,7 @@ impl AntigravityIndexer {
                 let summary_lmt_ms = parse_datetime_ms(&lmt)
                     .filter(|&ts| ts > 1_000_000_000_000)
                     .unwrap_or(0);
-                let self_running = status != "CASCADE_RUN_STATUS_IDLE";
+                let self_running = status == RUN_STATUS_RUNNING;
                 let background_task_count = raw_summary
                     .as_deref()
                     .and_then(|bytes| {
@@ -473,7 +490,6 @@ impl AntigravityIndexer {
                     agent,
                     nesting_depth: depth,
                     self_running,
-                    not_fully_idle: nfi != 0,
                     killed: killed != 0,
                     summary_lmt_ms,
                     background_task_count,
@@ -482,10 +498,8 @@ impl AntigravityIndexer {
                 let replace = match by_id.get(&id) {
                     None => true,
                     Some(cur) => {
-                        let cand_active = cand.self_running
-                            || (cand.not_fully_idle && cand.background_task_count > 0);
-                        let cur_active = cur.self_running
-                            || (cur.not_fully_idle && cur.background_task_count > 0);
+                        let cand_active = cand.self_running || cand.background_task_count > 0;
+                        let cur_active = cur.self_running || cur.background_task_count > 0;
                         (cand_active && !cur_active)
                             || (cand_active == cur_active && cand.self_running && !cur.self_running)
                             || (cand_active == cur_active
@@ -574,29 +588,32 @@ impl AntigravityIndexer {
         };
 
         // 保留通过防僵死校验的活跃会话：
-        // - `self_running`（`status != CASCADE_RUN_STATUS_IDLE`）：会话自身正在执行/吐字/思考；
-        // - `not_fully_idle && background_task_count > 0`：主/子会话结束当前 turn 等待异步后台命令通知，
-        //   无子会话行向上点亮，必须直接保留；
-        // - 纯等待子智能体的父对话（`IDLE + not_fully_idle=1 + background_task_count=0`）仍跳过，
+        // - `self_running`（仅精确 `CASCADE_RUN_STATUS_RUNNING`）：会话自身正在执行/吐字/思考；
+        // - `background_task_count > 0`：后台命令运行中（实测可为 `IDLE + not_fully_idle=0 + #29>=1`，
+        //   无子会话行向上点亮，必须直接保留，不再以 `not_fully_idle` 作为前置条件）；
+        // - 仅等待子智能体、无后台任务的 `IDLE + not_fully_idle=1 + #29=0` 行不会被 SQL 选出，
         //   由旗下活跃子会话自然向上点亮（同时防父对话历史脏标记误报）。
         let mut active: Vec<AgLiveSession> = Vec::new();
         for row in by_id.values() {
-            let has_bg_task = row.not_fully_idle && row.background_task_count > 0;
+            let has_bg_task = row.background_task_count > 0;
             if row.killed || (!row.self_running && !has_bg_task) {
-                let _ = row.root_idx;
                 continue;
             }
+            let root_mtime = root_summaries_mtimes
+                .get(row.root_idx)
+                .copied()
+                .unwrap_or(0);
             let file_ts = self.session_file_activity_ms(&row.session_id);
             let last_activity_ms = if file_ts > 0 {
                 file_ts.max(row.summary_lmt_ms)
             } else {
-                row.summary_lmt_ms.max(summaries_mtime_ms)
+                row.summary_lmt_ms.max(root_mtime)
             };
             let fresh = if file_ts > 0 {
                 now.saturating_sub(last_activity_ms) <= MAX_LIVE_FILE_IDLE_MS
             } else {
-                summaries_mtime_ms > 0
-                    && now.saturating_sub(summaries_mtime_ms) <= MAX_LIVE_NEW_SESSION_MS
+                root_mtime > 0
+                    && now.saturating_sub(root_mtime) <= MAX_LIVE_NEW_SESSION_MS
             };
             if !fresh {
                 continue;
@@ -609,11 +626,8 @@ impl AntigravityIndexer {
                 is_subagent,
                 agent: row.agent.clone(),
                 last_activity_ms,
-                background_task_count: if has_bg_task {
-                    row.background_task_count
-                } else {
-                    0
-                },
+                background_task_count: row.background_task_count,
+                root_idx: row.root_idx,
             });
         }
 
@@ -765,10 +779,10 @@ impl AntigravityIndexer {
                     .map(|s| !s.has_error && stored_file_matches(s, f))
                     .unwrap_or(false)
             });
-        let summaries = if summaries_changed || has_dirty {
-            self.load_all_summaries().0
+        let (summaries, summaries_read_ok) = if summaries_changed || has_dirty {
+            self.load_all_summaries()
         } else {
-            HashMap::new()
+            (HashMap::new(), true)
         };
         let archive_catalog = if has_dirty {
             self.load_archive_catalog_fallbacks()
@@ -848,7 +862,9 @@ impl AntigravityIndexer {
 
         let mutated_data = parsed_files > 0 || summaries_updated > 0 || effective_full;
         let files_changed = relocated_files > 0 || had_gone;
-        if summaries_changed || mutated_data {
+        // 摘要库瞬时打开/读取失败时绝不推进 summaries_stamp，下一轮刷新会重试，
+        // 避免改名恰好撞上锁竞争时被永久跳过。
+        if summaries_read_ok && (summaries_changed || mutated_data) {
             conn.execute(
                 "INSERT INTO antigravity_meta(key,value) VALUES('summaries_stamp',?1)
                  ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -990,24 +1006,16 @@ impl AntigravityIndexer {
         self.compute_summaries_stamp_and_mtime().0
     }
 
-    fn load_all_summaries(&self) -> (HashMap<String, SummaryInfo>, String) {
+    fn load_all_summaries(&self) -> (HashMap<String, SummaryInfo>, bool) {
         let mut map: HashMap<String, SummaryInfo> = HashMap::new();
-        let mut stamps = Vec::new();
+        let mut read_ok = true;
         for root in &self.roots {
             let db_path = root.join("conversation_summaries.db");
-            let Ok(meta) = fs::metadata(&db_path) else {
+            if !db_path.exists() {
                 continue;
-            };
-            let (ws, wm) = wal_stamp(&db_path);
-            stamps.push(format!(
-                "{}:{}:{}:{}:{}",
-                db_path.display(),
-                meta.len(),
-                mtime_ms(&meta),
-                ws,
-                wm
-            ));
+            }
             let Ok(src) = open_source_ro(&db_path) else {
+                read_ok = false;
                 continue;
             };
             let Ok(mut stmt) = src.prepare(
@@ -1015,6 +1023,7 @@ impl AntigravityIndexer {
                         agent_name, parent_conversation_id, nesting_depth, last_modified_time
                  FROM conversation_summaries",
             ) else {
+                read_ok = false;
                 continue;
             };
             let Ok(rows) = stmt.query_map([], |r| {
@@ -1030,10 +1039,14 @@ impl AntigravityIndexer {
                     r.get::<_, String>(8)?,
                 ))
             }) else {
+                read_ok = false;
                 continue;
             };
-            for row in rows.flatten() {
-                let (id, title, preview, ws_uris, project_id, agent_name, parent, depth, lmt) = row;
+            for row in rows {
+                let Ok((id, title, preview, ws_uris, project_id, agent_name, parent, depth, lmt)) = row else {
+                    read_ok = false;
+                    continue;
+                };
                 if id.is_empty() {
                     continue;
                 }
@@ -1068,7 +1081,7 @@ impl AntigravityIndexer {
                 );
             }
         }
-        (map, stamps.join("|"))
+        (map, read_ok)
     }
 
     /// 从 `conversations_archive/.last-catalog-index.json` 读取归档会话的兜底元数据（仅作低优先级补充）。
@@ -4049,7 +4062,15 @@ mod tests {
         let sum_path = dir.join("conversation_summaries.db");
         let index_path = dir.join("index.sqlite");
 
-        for sid in ["bg-main", "bg-sub", "wait-subs", "killed-bg", "idle-clean"] {
+        for sid in [
+            "bg-main",
+            "bg-sub",
+            "wait-subs",
+            "killed-bg",
+            "idle-clean",
+            "bg-idle-flag-off",
+            "empty-status",
+        ] {
             fs::write(conv_dir.join(format!("{sid}.db")), b"x").unwrap();
         }
 
@@ -4057,6 +4078,7 @@ mod tests {
         let pb_bg1 = [pb_varint(21, 1), pb_varint(29, 1)].concat();
         let pb_bg2 = [pb_varint(21, 1), pb_varint(29, 2)].concat();
         let pb_subs_only = [pb_varint(21, 1), pb_varint(30, 1)].concat();
+        let pb_no_bg = pb_varint(30, 1);
 
         let sc = Connection::open(&sum_path).unwrap();
         sc.execute_batch(
@@ -4087,8 +4109,12 @@ mod tests {
             ("wait-subs", "", "", 0, "CASCADE_RUN_STATUS_IDLE", 1, 0, Some(pb_subs_only.as_slice())),
             // 已 killed 的后台命令会话 → 必须过滤
             ("killed-bg", "", "", 0, "CASCADE_RUN_STATUS_IDLE", 1, 1, Some(pb_bg1.as_slice())),
-            // 完全空闲（nfi=0）即使 raw_summary 残留 #29 也绝不误报
-            ("idle-clean", "", "", 0, "CASCADE_RUN_STATUS_IDLE", 0, 0, Some(pb_bg1.as_slice())),
+            // 完全空闲且无后台任务（nfi=0, #29=0）→ 不保留
+            ("idle-clean", "", "", 0, "CASCADE_RUN_STATUS_IDLE", 0, 0, Some(pb_no_bg.as_slice())),
+            // 实测 2026-12-25：后台命令运行期可为 IDLE + nfi=0 + #29=1 → 必须保留为后台命令
+            ("bg-idle-flag-off", "", "", 0, "CASCADE_RUN_STATUS_IDLE", 0, 0, Some(pb_bg1.as_slice())),
+            // Antigravity CLI 摘要库的空 status（无 raw_summary）→ 即使有新鲜 .db 也绝不当作运行中
+            ("empty-status", "", "", 0, "", 0, 0, None),
         ];
         for (cid, agent, pid, depth, status, nfi, killed, raw) in rows {
             sc.execute(
@@ -4102,12 +4128,13 @@ mod tests {
         let mut indexer = AntigravityIndexer::new(vec![dir.clone()], index_path);
         let snap = indexer.poll_live_states();
         assert!(snap.available);
-        assert_eq!(snap.active.len(), 2);
+        assert_eq!(snap.active.len(), 3);
 
         let bg_main = snap.active.iter().find(|s| s.session_id == "bg-main").unwrap();
         assert_eq!(bg_main.root_session_id, "bg-main");
         assert!(!bg_main.is_subagent);
         assert_eq!(bg_main.background_task_count, 1);
+        assert_eq!(bg_main.root_idx, 0);
 
         let bg_sub = snap.active.iter().find(|s| s.session_id == "bg-sub").unwrap();
         assert_eq!(bg_sub.root_session_id, "wait-subs");
@@ -4115,10 +4142,98 @@ mod tests {
         assert_eq!(bg_sub.agent.as_deref(), Some("worker"));
         assert_eq!(bg_sub.background_task_count, 2);
 
-        // wait-subs / killed-bg / idle-clean 均不应出现在 active 中
+        let bg_no_nfi = snap
+            .active
+            .iter()
+            .find(|s| s.session_id == "bg-idle-flag-off")
+            .unwrap();
+        assert!(!bg_no_nfi.is_subagent);
+        assert_eq!(bg_no_nfi.background_task_count, 1);
+
+        // wait-subs / killed-bg / idle-clean / empty-status 均不应出现在 active 中
         assert!(snap.active.iter().all(|s| s.session_id != "wait-subs"));
         assert!(snap.active.iter().all(|s| s.session_id != "killed-bg"));
         assert!(snap.active.iter().all(|s| s.session_id != "idle-clean"));
+        assert!(snap.active.iter().all(|s| s.session_id != "empty-status"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn poll_live_states_ignores_empty_status_and_scopes_freshness_per_root() {
+        let dir = temp_dir("live-multi-root");
+        let desktop = dir.join("antigravity");
+        let cli = dir.join("antigravity-cli");
+        fs::create_dir_all(desktop.join("conversations")).unwrap();
+        fs::create_dir_all(cli.join("conversations")).unwrap();
+        for sid in ["shared", "desktop-bg"] {
+            fs::write(desktop.join("conversations").join(format!("{sid}.db")), b"x").unwrap();
+        }
+
+        let schema = "CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            title TEXT,
+            preview TEXT,
+            workspace_uris TEXT,
+            project_id TEXT,
+            agent_name TEXT,
+            parent_conversation_id TEXT,
+            nesting_depth INTEGER,
+            status TEXT,
+            not_fully_idle INTEGER,
+            killed INTEGER,
+            last_modified_time TEXT,
+            raw_summary BLOB
+        );";
+        let insert = |sc: &Connection,
+                      cid: &str,
+                      status: &str,
+                      nfi: i64,
+                      raw: Option<&[u8]>| {
+            sc.execute(
+                "INSERT INTO conversation_summaries VALUES (?1,'','','','','','',0,?2,?3,0,'2026-12-25 10:32:00+00:00',?4)",
+                params![cid, status, nfi, raw],
+            )
+            .unwrap();
+        };
+
+        let desktop_db = desktop.join("conversation_summaries.db");
+        let sc = Connection::open(&desktop_db).unwrap();
+        sc.execute_batch(schema).unwrap();
+        insert(&sc, "shared", "CASCADE_RUN_STATUS_IDLE", 0, None);
+        let pb_bg1 = pb_varint(29, 1);
+        insert(
+            &sc,
+            "desktop-bg",
+            "CASCADE_RUN_STATUS_IDLE",
+            0,
+            Some(pb_bg1.as_slice()),
+        );
+        drop(sc);
+
+        let cli_db = cli.join("conversation_summaries.db");
+        let sc = Connection::open(&cli_db).unwrap();
+        sc.execute_batch(schema).unwrap();
+        // CLI 摘要库空 status 的同 ID 行不得覆盖 desktop 的权威 IDLE
+        insert(&sc, "shared", "", 0, None);
+        // CLI 自己的一条 RUNNING 行（无会话 .db），但 CLI summaries 已过期 → 不应借 desktop 的 mtime 续命
+        insert(&sc, "cli-running", "CASCADE_RUN_STATUS_RUNNING", 0, None);
+        drop(sc);
+
+        let stale = SystemTime::now() - Duration::from_secs(10 * 60);
+        let cli_file = fs::OpenOptions::new().write(true).open(&cli_db).unwrap();
+        cli_file.set_modified(stale).unwrap();
+        drop(cli_file);
+
+        let mut indexer = AntigravityIndexer::new(vec![desktop, cli], dir.join("index.sqlite"));
+        let snap = indexer.poll_live_states();
+        assert!(snap.available);
+        assert_eq!(snap.active.len(), 1);
+        assert_eq!(snap.active[0].session_id, "desktop-bg");
+        assert_eq!(snap.active[0].background_task_count, 1);
+        assert_eq!(snap.active[0].root_idx, 0);
+        assert!(snap.active.iter().all(|s| s.session_id != "shared"));
+        assert!(snap.active.iter().all(|s| s.session_id != "cli-running"));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -4431,6 +4546,32 @@ mod tests {
         assert_eq!(st1.sessions, 1, "历史会话必须保留");
         assert_eq!(st1.requests, 1, "历史用量必须保留");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn summary_read_failure_does_not_advance_stamp() {
+        let dir = temp_dir("summaries-read-fail");
+        let root = dir.join("antigravity");
+        fs::create_dir_all(root.join("conversations")).unwrap();
+        // 非 SQLite 文件：元数据指纹存在，但读取摘要表必然失败。
+        fs::write(root.join("conversation_summaries.db"), b"not a sqlite db").unwrap();
+        let index_path = dir.join("index.sqlite");
+        let mut indexer = AntigravityIndexer::new(vec![root], index_path.clone());
+        indexer.min_interval = Duration::ZERO;
+        let st = indexer.ensure_fresh(true).unwrap();
+        assert_eq!(st.sessions, 0);
+
+        let conn = Connection::open(&index_path).unwrap();
+        let stamp: Option<String> = conn
+            .query_row(
+                "SELECT value FROM antigravity_meta WHERE key='summaries_stamp'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert_eq!(stamp, None, "摘要库读取失败时不得消费 summaries_stamp");
         let _ = fs::remove_dir_all(&dir);
     }
 }

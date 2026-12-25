@@ -180,7 +180,8 @@ export function TrendChart({
     queryKey: request
       ? dashboardKeys.trendGrain("trend", request, effectiveGrain)
       : ["dashboard", "trend", "idle"],
-    queryFn: () => api.trend(request!.range, request!.source, effectiveGrain),
+    queryFn: () =>
+      api.trend(request!.range, request!.source, effectiveGrain, request!.dataScope),
     enabled: needsCustomQuery,
     placeholderData: keepPreviousData,
     refetchOnWindowFocus: false,

@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
-import type { ModelStat, PeakWindow, PriceEntry, PricingConfig } from "../../shared/types";
+import type { DataScope, ModelStat, PeakWindow, PriceEntry, PricingConfig } from "../../shared/types";
 import { api, type Range } from "../api";
 import { fmtCostIn, fmtCostSplit, isCnyCurrency, moneyRate, setUsdCnyRate } from "../format";
 import { Panel } from "./ui/panel";
@@ -282,11 +282,14 @@ const isRowUnpriced = (r: Row) =>
  */
 export function PricingPanel({
   range,
+  dataScope = "all",
   models,
   onSaved,
   initialFilter = null,
 }: {
   range: Range;
+  /** 全局数据范围：估算金额时与总览保持同一口径 */
+  dataScope?: DataScope;
   models: ModelStat[];
   onSaved: () => void;
   initialFilter?: { onlyUnpriced?: boolean; search?: string } | null;
@@ -376,7 +379,7 @@ export function PricingPanel({
       alive = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [range.from, range.to, modelKey, scopeMode]);
+  }, [range.from, range.to, modelKey, scopeMode, dataScope]);
 
   // 汇率框文本跟随已落盘的配置(改动提交后与配置一致,无未提交编辑时始终显示真值)
   useEffect(() => {
@@ -437,7 +440,7 @@ export function PricingPanel({
         continue;
       }
       api
-        .estimateCost(id, toEntry(r), range)
+        .estimateCost(id, toEntry(r), range, dataScope)
         .then((v) => setRows((prev) => prev.map((x) => (x.modelId === id ? { ...x, est: v } : x))))
         .catch(() => undefined);
     }

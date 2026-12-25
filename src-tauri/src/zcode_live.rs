@@ -302,6 +302,19 @@ fn sync_all(
     } else {
         0
     };
+    // ZCode 自动/手动改名只写 title + time_title_updated，不推进 time_updated；
+    // 必须单独跟踪，否则全局 time_updated 水位已越过旧会话时会永久漏同步标题。
+    let has_sess_title_updated = table_has_col(src, "session", "time_title_updated");
+    let src_sess_max_title_upd: i64 = if has_sess_title_updated {
+        src.query_row(
+            "SELECT COALESCE(MAX(time_title_updated), 0) FROM session",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0)
+    } else {
+        0
+    };
 
     let (src_mu_cnt, src_mu_max_rid): (i64, i64) = src.query_row(
         "SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM model_usage",
@@ -323,6 +336,7 @@ fn sync_all(
 
     let prev_sess_rid = meta_i64(idx, "sess_rowid")?;
     let prev_sess_upd = meta_i64(idx, "sess_updated")?;
+    let prev_sess_title_upd = meta_opt_i64(idx, "sess_title_updated")?;
     let prev_mu_rid = meta_i64(idx, "mu_rowid")?;
     let prev_tu_rid = meta_i64(idx, "tu_rowid")?;
     // 记录上次见到的源库行数（而非与镜像总行数对比），允许镜像保留上游已被清理的历史行且不触发死循环重扫
@@ -341,9 +355,13 @@ fn sync_all(
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
 
+    let sess_title_migrated = has_sess_title_updated && prev_sess_title_upd.is_none();
     let sess_dirty = force_full
         || rescan_all
         || !has_sess_updated
+        || sess_title_migrated
+        || (has_sess_title_updated
+            && prev_sess_title_upd != Some(src_sess_max_title_upd))
         || (mir_sess_cnt == 0 && src_sess_cnt > 0)
         || src_sess_cnt != prev_src_sess_cnt
         || src_sess_max_rid != prev_sess_rid
@@ -401,13 +419,18 @@ fn sync_all(
         } else {
             let full_upsert = rescan_all
                 || !has_sess_updated
+                || sess_title_migrated
                 || mir_sess_cnt == 0
                 || src_sess_cnt < prev_src_sess_cnt
                 || src_sess_max_rid < prev_sess_rid;
             if full_upsert {
                 copy_sessions(src, &tx, None)?;
             } else {
-                copy_sessions(src, &tx, Some((prev_sess_rid, prev_sess_upd)))?;
+                copy_sessions(
+                    src,
+                    &tx,
+                    Some((prev_sess_rid, prev_sess_upd, prev_sess_title_upd.unwrap_or(0))),
+                )?;
                 let after_cnt: i64 =
                     tx.query_row("SELECT COUNT(*) FROM zcode_live_session", [], |r| r.get(0))?;
                 if after_cnt < src_sess_cnt {
@@ -503,6 +526,15 @@ fn sync_all(
             params![k, v],
         )?;
     }
+    if has_sess_title_updated {
+        tx.execute(
+            "INSERT INTO zcode_live_meta(key, value) VALUES('sess_title_updated', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [src_sess_max_title_upd.to_string()],
+        )?;
+    } else {
+        tx.execute("DELETE FROM zcode_live_meta WHERE key = 'sess_title_updated'", [])?;
+    }
     tx.commit()?;
     Ok(any_changed)
 }
@@ -510,19 +542,29 @@ fn sync_all(
 fn copy_sessions(
     src: &Connection,
     tx: &rusqlite::Transaction<'_>,
-    since: Option<(i64, i64)>,
+    since: Option<(i64, i64, i64)>,
 ) -> Result<(), AppError> {
     let mut ins = tx.prepare(
         "INSERT OR REPLACE INTO zcode_live_session(id, parent_id, directory, title, task_type)
          VALUES(?1, ?2, ?3, ?4, ?5)",
     )?;
-    if let Some((after_rid, after_upd)) = since {
-        let mut st = src.prepare(
+    if let Some((after_rid, after_upd, after_title_upd)) = since {
+        let has_title_upd = table_has_col(src, "session", "time_title_updated");
+        let sql = if has_title_upd {
             "SELECT id, parent_id, COALESCE(directory, ''), title, task_type
              FROM session
-             WHERE rowid > ?1 OR time_updated > ?2",
-        )?;
-        let mut q = st.query(params![after_rid, after_upd])?;
+             WHERE rowid > ?1 OR time_updated > ?2 OR time_title_updated > ?3"
+        } else {
+            "SELECT id, parent_id, COALESCE(directory, ''), title, task_type
+             FROM session
+             WHERE rowid > ?1 OR time_updated > ?2"
+        };
+        let mut st = src.prepare(sql)?;
+        let mut q = if has_title_upd {
+            st.query(params![after_rid, after_upd, after_title_upd])?
+        } else {
+            st.query(params![after_rid, after_upd])?
+        };
         while let Some(r) = q.next()? {
             ins.execute(params![
                 r.get::<_, String>(0)?,
@@ -1245,6 +1287,115 @@ mod tests {
         assert_eq!(m_cnt, 3, "源库消失时不得清空已镜像历史总账");
 
         drop(idx);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn syncs_title_only_rename_and_migrates_existing_mirror() {
+        let dir = std::env::temp_dir().join(format!(
+            "zcode-live-title-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let src_path = dir.join("zcode.sqlite");
+        let idx_path = dir.join("index.sqlite");
+
+        {
+            let src = Connection::open(&src_path).unwrap();
+            src.execute_batch(
+                "CREATE TABLE session(
+                    id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT,
+                    task_type TEXT, time_updated INTEGER, time_title_updated INTEGER
+                 );
+                 CREATE TABLE model_usage(
+                    id TEXT PRIMARY KEY, session_id TEXT, model_id TEXT, provider_id TEXT, agent TEXT, status TEXT,
+                    started_at INTEGER, duration_ms INTEGER, time_to_first_token_ms INTEGER,
+                    input_tokens INTEGER, output_tokens INTEGER, reasoning_tokens INTEGER,
+                    cache_read_input_tokens INTEGER, cache_creation_input_tokens INTEGER,
+                    retry_count INTEGER, cancelled_by_user INTEGER, context_exceeded INTEGER,
+                    error_type TEXT, error_code TEXT, error_message TEXT
+                 );
+                 CREATE TABLE tool_usage(session_id TEXT, tool_name TEXT, status TEXT, started_at INTEGER, duration_ms INTEGER);
+                 INSERT INTO session VALUES('s1', NULL, 'C:\\p', '旧标题', 'interactive', 1000, 1000);
+                 INSERT INTO session VALUES('s2', NULL, 'C:\\p', '另一个会话', 'interactive', 10000, 1000);
+                 INSERT INTO model_usage VALUES('m1','s1','deepseek','ds','main','completed',1000,500,100,100,20,0,0,0,0,0,0,NULL,NULL,NULL);
+                 INSERT INTO model_usage VALUES('m2','s2','deepseek','ds','main','completed',10000,500,100,200,40,0,0,0,0,0,0,NULL,NULL,NULL);
+                 INSERT INTO tool_usage VALUES('s1','read','completed',1000,10);
+                 INSERT INTO tool_usage VALUES('s2','read','completed',10000,10);",
+            )
+            .unwrap();
+        }
+
+        let mut indexer = ZcodeLiveIndexer::new(src_path.clone(), idx_path.clone());
+        indexer.min_interval = Duration::ZERO;
+        assert!(indexer.ensure_fresh(true).unwrap());
+        let title = |id: &str| -> String {
+            Connection::open(&idx_path)
+                .unwrap()
+                .query_row(
+                    "SELECT title FROM zcode_live_session WHERE id = ?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(title("s1"), "旧标题");
+
+        // 1) 模拟旧版镜像：标题被写成 stale 且没有 sess_title_updated 水位；
+        //    源库只改 title + time_title_updated（time_updated 仍远小于 s2 的 10000）。
+        {
+            let idx = Connection::open(&idx_path).unwrap();
+            idx.execute("UPDATE zcode_live_session SET title = 'stale' WHERE id = 's1'", [])
+                .unwrap();
+            idx.execute(
+                "DELETE FROM zcode_live_meta WHERE key = 'sess_title_updated'",
+                [],
+            )
+            .unwrap();
+        }
+        {
+            let src = Connection::open(&src_path).unwrap();
+            src.execute(
+                "UPDATE session SET title = '第一次改名', time_title_updated = 3000 WHERE id = 's1'",
+                [],
+            )
+            .unwrap();
+        }
+        let t1 = std::time::SystemTime::now() + Duration::from_secs(5);
+        fs::File::options()
+            .write(true)
+            .open(&src_path)
+            .unwrap()
+            .set_modified(t1)
+            .unwrap();
+        let v1 = indexer.data_version();
+        assert!(indexer.ensure_fresh(false).unwrap());
+        assert_eq!(title("s1"), "第一次改名");
+        assert!(indexer.data_version() > v1, "title-only rename must bump data_version");
+
+        // 2) 水位已建立后再次只改标题：增量路径仍须命中该行。
+        {
+            let src = Connection::open(&src_path).unwrap();
+            src.execute(
+                "UPDATE session SET title = '第二次改名', time_title_updated = 4000 WHERE id = 's1'",
+                [],
+            )
+            .unwrap();
+        }
+        let t2 = std::time::SystemTime::now() + Duration::from_secs(10);
+        fs::File::options()
+            .write(true)
+            .open(&src_path)
+            .unwrap()
+            .set_modified(t2)
+            .unwrap();
+        let v2 = indexer.data_version();
+        assert!(indexer.ensure_fresh(false).unwrap());
+        assert_eq!(title("s1"), "第二次改名");
+        assert!(indexer.data_version() > v2);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

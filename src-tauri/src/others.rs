@@ -16,6 +16,7 @@
 
 use crate::error::AppError;
 use crate::sources::SourceId;
+use crate::types::DataScope;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -793,6 +794,8 @@ pub fn source_id() -> SourceId {
 // ---------------------------------------------------------------------------
 
 const BURST_GAP_MS: i64 = 5 * 60 * 1000;
+/// 非 benchmark 的历史 running 行超过 6 小时视为陈旧状态，不参与运行中计数（benchmark 由索引器收卷清理）。
+const RUNNING_FRESH_MS: i64 = 6 * 60 * 60 * 1000;
 const MAX_BURST_SPAN_MS: i64 = 60 * 60 * 1000;
 const MAX_BURST_CALLS: usize = 200;
 const TICKS_WINDOW_MS: i64 = 60 * 60 * 1000;
@@ -819,7 +822,9 @@ pub struct OthersModelStats {
     pub model_id: String,
     pub calls: i64,
     pub errors: i64,
+    pub running: i64,
     pub cancelled: i64,
+    pub unknown_calls: i64,
     pub input_tokens: i64,
     pub output_tokens: i64,
     pub cache_read_tokens: i64,
@@ -843,7 +848,9 @@ pub struct OthersClientSummary {
     pub client: String,
     pub calls: i64,
     pub errors: i64,
+    pub running: i64,
     pub cancelled: i64,
+    pub unknown_calls: i64,
     pub input_tokens: i64,
     pub output_tokens: i64,
     pub cache_read_tokens: i64,
@@ -870,7 +877,9 @@ pub struct OthersClientSummary {
 pub struct OthersBurst {
     pub id: String,
     pub client: String,
-    /// "session"（SayIt 智能助手会话）| "burst"（离散调用自然波次）
+    /// true = 来自 AI Bench 隔离评测（session id 以 bench: 开头）
+    pub benchmark: bool,
+    /// "session"（SayIt 智能助手会话 / Bench 会话）| "burst"（离散调用自然波次）
     pub kind: String,
     pub session_id: Option<String>,
     pub title: String,
@@ -880,7 +889,9 @@ pub struct OthersBurst {
     pub ended_at: i64,
     pub calls: i64,
     pub errors: i64,
+    pub running: i64,
     pub cancelled: i64,
+    pub unknown_calls: i64,
     pub input_tokens: i64,
     pub output_tokens: i64,
     pub cache_read_tokens: i64,
@@ -914,6 +925,7 @@ pub struct OthersBurstsPayload {
     pub page_size: i64,
     pub total_calls: i64,
     pub total_errors: i64,
+    pub running: i64,
     pub last_call_at: Option<i64>,
     pub last_client: Option<String>,
     pub ticks_60m: [i64; 12],
@@ -933,6 +945,7 @@ pub struct OthersClientTicks {
 pub struct OthersSummaryPayload {
     pub total_calls: i64,
     pub total_errors: i64,
+    pub running: i64,
     /// 全局最近一次外部调用的时间戳与调用方（与 ticks_60m 口径一致，用于顶栏 M2 脉冲胶囊）
     pub last_call_at: Option<i64>,
     pub last_client: Option<String>,
@@ -945,6 +958,8 @@ pub struct OthersSummaryPayload {
 pub struct OthersCall {
     pub id: String,
     pub client: String,
+    pub benchmark: bool,
+    pub tokens_unknown: bool,
     pub session_id: String,
     pub started_at: i64,
     pub completed_at: Option<i64>,
@@ -971,12 +986,26 @@ pub struct OthersCall {
     pub tools: Vec<crate::types::StepToolSummary>,
 }
 
+fn is_others_session_id(session_id: &str) -> bool {
+    session_id.starts_with("sayit:") || session_id.starts_with("bench:")
+}
+
+fn scope_predicate(scope: DataScope, col: &str) -> Option<String> {
+    match scope {
+        DataScope::All => None,
+        DataScope::Benchmark => Some(format!("{col} LIKE 'bench:%'")),
+        DataScope::Native => Some(format!("{col} NOT LIKE 'bench:%'")),
+    }
+}
+
 fn client_rank(client: &str) -> u8 {
     match client {
         "SayIt" => 0,
         "Folia" => 1,
         "GameHot" => 2,
-        _ => 3,
+        "WorkBuddy" => 3,
+        "豆包工作" => 4,
+        _ => 5,
     }
 }
 
@@ -1000,6 +1029,13 @@ fn clean_sayit_session_title(raw: Option<&str>, tools: &[String]) -> String {
         return format!("智能助手 · {}{}", head.join(" · "), more);
     }
     "智能助手会话".to_string()
+}
+
+fn clean_bench_session_title(raw: Option<&str>) -> String {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(t) => t.to_string(),
+        None => "Benchmark 会话".to_string(),
+    }
 }
 
 fn default_burst_title(client: &str, calls: i64) -> String {
@@ -1121,15 +1157,24 @@ fn compute_flow_sparkline(items: &[(i64, i64, f64)], samples: usize) -> Vec<f64>
 }
 
 /// 近 60 分钟（12 × 5 分钟）全体及分调用方脉冲计数
-fn query_ticks_60m(conn: &Connection, now: i64) -> ([i64; 12], HashMap<String, [i64; 12]>) {
+fn query_ticks_60m(
+    conn: &Connection,
+    now: i64,
+    scope: DataScope,
+) -> ([i64; 12], HashMap<String, [i64; 12]>) {
     let win_start = now - TICKS_WINDOW_MS;
     let mut global = [0i64; 12];
     let mut per_client: HashMap<String, [i64; 12]> = HashMap::new();
-    let sql = "SELECT COALESCE(s.directory, ''), COALESCE(m.completed_at, m.started_at)
-               FROM others_model_usage m
-               LEFT JOIN others_session s ON s.id = m.session_id
-               WHERE m.started_at >= ?1 OR COALESCE(m.completed_at, m.started_at) >= ?1";
-    let Ok(mut stmt) = conn.prepare(sql) else {
+    let scope_cond = scope_predicate(scope, "m.session_id")
+        .map(|c| format!(" AND ({c})"))
+        .unwrap_or_default();
+    let sql = format!(
+        "SELECT COALESCE(s.directory, ''), COALESCE(m.completed_at, m.started_at)
+         FROM others_model_usage m
+         LEFT JOIN others_session s ON s.id = m.session_id
+         WHERE (m.started_at >= ?1 OR COALESCE(m.completed_at, m.started_at) >= ?1){scope_cond}"
+    );
+    let Ok(mut stmt) = conn.prepare(&sql) else {
         return (global, per_client);
     };
     let Ok(mut rows) = stmt.query(params![win_start]) else {
@@ -1157,48 +1202,58 @@ fn query_ticks_60m(conn: &Connection, now: i64) -> ([i64; 12], HashMap<String, [
 pub fn query_others_summary(
     conn: &Connection,
     range: &crate::types::Range,
+    scope: DataScope,
 ) -> rusqlite::Result<OthersSummaryPayload> {
     let now = now_ms();
-    let mut sql = String::from(
+    let running_floor = now.saturating_sub(RUNNING_FRESH_MS);
+    let mut sql = format!(
         "SELECT COUNT(*),
-                COALESCE(SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END), 0)
-         FROM others_model_usage",
+                COALESCE(SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN status = 'running'
+                                   AND (session_id LIKE 'bench:%' OR started_at >= {running_floor})
+                              THEN 1 ELSE 0 END), 0)
+         FROM others_model_usage"
     );
-    let mut conds: Vec<&str> = Vec::new();
+    let mut conds: Vec<String> = Vec::new();
     let mut vals: Vec<rusqlite::types::Value> = Vec::new();
     if let Some(from) = range.from {
-        conds.push("started_at >= ?");
+        conds.push("started_at >= ?".to_string());
         vals.push(rusqlite::types::Value::Integer(from));
     }
     if let Some(to) = range.to {
-        conds.push("started_at <= ?");
+        conds.push("started_at <= ?".to_string());
         vals.push(rusqlite::types::Value::Integer(to));
+    }
+    if let Some(c) = scope_predicate(scope, "session_id") {
+        conds.push(c);
     }
     if !conds.is_empty() {
         sql.push_str(" WHERE ");
         sql.push_str(&conds.join(" AND "));
     }
-    let (total_calls, total_errors): (i64, i64) =
+    let (total_calls, total_errors, running): (i64, i64, i64) =
         conn.query_row(&sql, rusqlite::params_from_iter(vals.iter()), |r| {
-            Ok((r.get(0)?, r.get(1)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         })?;
     // 全局最近一次外部调用（与 ticks_60m 实时口径一致，不受历史日期范围截断）
+    let latest_where = scope_predicate(scope, "m.session_id")
+        .map(|c| format!(" WHERE {c}"))
+        .unwrap_or_default();
+    let latest_sql = format!(
+        "SELECT COALESCE(m.completed_at, m.started_at) AS ts, COALESCE(s.directory, '')
+         FROM others_model_usage m
+         LEFT JOIN others_session s ON s.id = m.session_id{latest_where}
+         ORDER BY ts DESC
+         LIMIT 1"
+    );
     let latest: Option<(Option<i64>, String)> = conn
-        .query_row(
-            "SELECT COALESCE(m.completed_at, m.started_at) AS ts, COALESCE(s.directory, '')
-             FROM others_model_usage m
-             LEFT JOIN others_session s ON s.id = m.session_id
-             ORDER BY ts DESC
-             LIMIT 1",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
+        .query_row(&latest_sql, [], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
     let (last_call_at, last_client) = match latest {
         Some((ts, cli)) => (ts, if cli.is_empty() { None } else { Some(cli) }),
         None => (None, None),
     };
-    let (ticks_60m, per_client) = query_ticks_60m(conn, now);
+    let (ticks_60m, per_client) = query_ticks_60m(conn, now, scope);
     let mut client_ticks_60m: Vec<OthersClientTicks> = per_client
         .into_iter()
         .map(|(client, ticks)| OthersClientTicks {
@@ -1215,6 +1270,7 @@ pub fn query_others_summary(
     Ok(OthersSummaryPayload {
         total_calls,
         total_errors,
+        running,
         last_call_at,
         last_client,
         ticks_60m,
@@ -1240,14 +1296,18 @@ struct RawRow {
     cost: f64,
     cost_usd: f64,
     cost_cny: f64,
+    error_code: Option<String>,
     error_message: Option<String>,
+    running_live: bool,
 }
 
 #[derive(Default)]
 struct MetricsAcc {
     calls: i64,
     errors: i64,
+    running: i64,
     cancelled: i64,
+    unknown_calls: i64,
     input: i64,
     output: i64,
     cache_read: i64,
@@ -1271,10 +1331,18 @@ impl MetricsAcc {
     fn push(&mut self, r: &RawRow, collect_spark: bool) {
         use crate::types::decode_ms_of;
         self.calls += 1;
-        if r.status == "error" {
+        if r.running_live {
+            self.running += 1;
+        } else if r.status == "error" {
             self.errors += 1;
-        } else if r.status == "cancelled" {
+        } else if r.status == "cancelled" || r.status == "running" {
+            // 陈旧 running（超过 6 小时且非 benchmark）按未收尾计入取消侧，不冒充运行中。
             self.cancelled += 1;
+        }
+        if (r.status == "completed" && r.error_code.as_deref() == Some("tokens_unknown"))
+            || r.error_message.as_deref() == Some("Token 用量未知")
+        {
+            self.unknown_calls += 1;
         }
         self.input += r.input;
         self.output += r.output;
@@ -1321,7 +1389,9 @@ impl MetricsAcc {
             model_id,
             calls: self.calls,
             errors: self.errors,
+            running: self.running,
             cancelled: self.cancelled,
+            unknown_calls: self.unknown_calls,
             input_tokens: self.input,
             output_tokens: self.output,
             cache_read_tokens: self.cache_read,
@@ -1370,6 +1440,7 @@ pub fn query_others_bursts(
     page_size: i64,
     filters: Option<&OthersBurstFilters>,
     pricing_path: &Path,
+    scope: DataScope,
 ) -> rusqlite::Result<OthersBurstsPayload> {
     use crate::types::weighted_tokens_per_sec;
     let cfg = crate::pricing::load(pricing_path);
@@ -1381,7 +1452,7 @@ pub fn query_others_bursts(
     let mut sess_tools: HashMap<String, Vec<String>> = HashMap::new();
     if let Ok(mut ts) = conn.prepare(
         "SELECT session_id, tool_name FROM others_tool_usage
-         WHERE session_id LIKE 'sayit:%'
+         WHERE session_id LIKE 'sayit:%' OR session_id LIKE 'bench:%'
          GROUP BY session_id, tool_name
          ORDER BY COUNT(*) DESC, tool_name ASC",
     ) {
@@ -1398,11 +1469,15 @@ pub fn query_others_bursts(
 
     let mut sql = String::from(
         "SELECT COALESCE(s.directory, ''), m.session_id, s.title, m.model_id, m.provider_id,
-                m.status, m.started_at, COALESCE(m.completed_at, m.started_at + COALESCE(m.duration_ms, 0)),
+                m.status, m.started_at,
+                CASE WHEN m.status = 'running'
+                     THEN MAX(m.started_at, COALESCE(s.time_updated, m.started_at))
+                     ELSE COALESCE(m.completed_at, m.started_at + COALESCE(m.duration_ms, 0))
+                END,
                 m.duration_ms, m.time_to_first_token_ms,
                 m.input_tokens, m.output_tokens, m.cache_read_input_tokens,
                 m.cache_creation_input_tokens, COALESCE(m.reasoning_tokens, 0),
-                m.error_message
+                m.error_message, m.error_code
          FROM others_model_usage m
          LEFT JOIN others_session s ON s.id = m.session_id",
     );
@@ -1415,6 +1490,9 @@ pub fn query_others_bursts(
     if let Some(to) = range.to {
         conds.push("m.started_at <= ?".to_string());
         vals.push(rusqlite::types::Value::Integer(to));
+    }
+    if let Some(c) = scope_predicate(scope, "m.session_id") {
+        conds.push(c);
     }
     if !conds.is_empty() {
         sql.push_str(" WHERE ");
@@ -1469,6 +1547,7 @@ pub fn query_others_bursts(
         let cache_write: i64 = r.get(13)?;
         let reasoning: i64 = r.get(14)?;
         let error_message: Option<String> = r.get(15)?;
+        let error_code: Option<String> = r.get(16)?;
 
         // 下钻模型/供应商过滤（在聚合前过滤，让指标严格对齐下钻条件）
         if let Some(ref ms) = exact_models {
@@ -1512,6 +1591,9 @@ pub fn query_others_bursts(
             last_client = Some(client.clone());
         }
 
+        let running_live = status == "running"
+            && (session_id.starts_with("bench:")
+                || started_at >= now.saturating_sub(RUNNING_FRESH_MS));
         let row = RawRow {
             client: client.clone(),
             session_id,
@@ -1530,7 +1612,9 @@ pub fn query_others_bursts(
             cost,
             cost_usd,
             cost_cny,
+            error_code,
             error_message,
+            running_live,
         };
 
         let ca = client_accs.entry(client).or_insert_with(|| ClientAcc {
@@ -1544,7 +1628,7 @@ pub fn query_others_bursts(
         raw_rows.push(row);
     }
 
-    let (ticks_60m, client_ticks_map) = query_ticks_60m(conn, now);
+    let (ticks_60m, client_ticks_map) = query_ticks_60m(conn, now, scope);
 
     // 产出各调用方汇总（用于筛选芯片与 F1 跨应用对比小弹窗）
     let mut clients: Vec<OthersClientSummary> = client_accs
@@ -1569,7 +1653,9 @@ pub fn query_others_bursts(
                 client,
                 calls: ca.acc.calls,
                 errors: ca.acc.errors,
+                running: ca.acc.running,
                 cancelled: ca.acc.cancelled,
+                unknown_calls: ca.acc.unknown_calls,
                 input_tokens: ca.acc.input,
                 output_tokens: ca.acc.output,
                 cache_read_tokens: ca.acc.cache_read,
@@ -1634,7 +1720,7 @@ pub fn query_others_bursts(
                 continue;
             }
         }
-        if row.session_id.starts_with("sayit:") {
+        if is_others_session_id(&row.session_id) {
             let b = sessions_map
                 .entry(row.session_id.clone())
                 .or_insert_with(|| BurstBuilder {
@@ -1716,14 +1802,22 @@ pub fn query_others_bursts(
         if errors_only && b.acc.errors == 0 {
             continue;
         }
+        let is_bench_session = b
+            .session_id
+            .as_deref()
+            .is_some_and(|sid| sid.starts_with("bench:"));
         let title = if b.kind == "session" {
-            let t_list = b
-                .session_id
-                .as_deref()
-                .and_then(|sid| sess_tools.get(sid))
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            clean_sayit_session_title(b.session_title.as_deref(), t_list)
+            if is_bench_session {
+                clean_bench_session_title(b.session_title.as_deref())
+            } else {
+                let t_list = b
+                    .session_id
+                    .as_deref()
+                    .and_then(|sid| sess_tools.get(sid))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                clean_sayit_session_title(b.session_title.as_deref(), t_list)
+            }
         } else {
             default_burst_title(&b.client, b.acc.calls)
         };
@@ -1768,9 +1862,11 @@ pub fn query_others_bursts(
             Some(sid) => format!("sess:{sid}"),
             None => format!("burst:{}:{}:{}", b.client, b.started_at, b.last_started_at),
         };
+        let benchmark = is_bench_session;
         let burst = OthersBurst {
             id,
             client: b.client,
+            benchmark,
             kind: b.kind.to_string(),
             session_id: b.session_id,
             title,
@@ -1779,7 +1875,9 @@ pub fn query_others_bursts(
             ended_at: b.ended_at,
             calls: b.acc.calls,
             errors: b.acc.errors,
+            running: b.acc.running,
             cancelled: b.acc.cancelled,
+            unknown_calls: b.acc.unknown_calls,
             input_tokens: b.acc.input,
             output_tokens: b.acc.output,
             cache_read_tokens: b.acc.cache_read,
@@ -1820,7 +1918,9 @@ pub fn query_others_bursts(
         });
     }
 
-    // 列头排序（缺省按 ended_at 倒序；可空指标空值永远置底）
+    let total_running: i64 = built.iter().map(|x| x.burst.running).sum();
+
+    // 列头排序（缺省按 ended_at 倒序；可空指标空值永远置底；默认运行中置顶）
     let sort_key = f.sort.as_deref().unwrap_or("updated");
     let asc = f.sort_dir.as_deref() == Some("asc");
     let cmp_opt_f64 = |a: Option<f64>, b: Option<f64>| -> std::cmp::Ordering {
@@ -1843,6 +1943,17 @@ pub fn query_others_bursts(
     built.sort_by(|x, y| {
         let a = &x.burst;
         let b = &y.burst;
+        if sort_key == "updated" {
+            let ar = a.running > 0;
+            let br = b.running > 0;
+            if ar != br {
+                return if ar {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Greater
+                };
+            }
+        }
         let primary = match sort_key {
             "started" => cmp_i64(a.started_at, b.started_at),
             "calls" => cmp_i64(a.calls, b.calls),
@@ -1883,6 +1994,7 @@ pub fn query_others_bursts(
         page_size: ps,
         total_calls,
         total_errors,
+        running: total_running,
         last_call_at,
         last_client,
         ticks_60m,
@@ -1899,6 +2011,7 @@ pub fn query_others_burst_calls(
     from_ms: i64,
     to_ms: i64,
     pricing_path: &Path,
+    scope: DataScope,
 ) -> rusqlite::Result<Vec<OthersCall>> {
     use crate::types::{decode_ms_of, weighted_tokens_per_sec, StepToolSummary};
     let cfg = crate::pricing::load(pricing_path);
@@ -1906,18 +2019,23 @@ pub fn query_others_burst_calls(
     let eff_from = from_ms;
     let eff_to = to_ms;
 
-    let (sql, vals): (&str, Vec<rusqlite::types::Value>) = if let Some(sid) = session_id {
+    let scope_and = scope_predicate(scope, "m.session_id")
+        .map(|c| format!(" AND ({c})"))
+        .unwrap_or_default();
+    let (sql, vals): (String, Vec<rusqlite::types::Value>) = if let Some(sid) = session_id {
         (
-            "SELECT m.id, COALESCE(s.directory, ''), m.session_id, m.model_id, m.status,
-                    m.started_at, m.completed_at, m.duration_ms, m.time_to_first_token_ms,
-                    m.input_tokens, m.output_tokens, m.cache_read_input_tokens,
-                    m.cache_creation_input_tokens, COALESCE(m.reasoning_tokens, 0),
-                    m.error_type, m.error_code, m.error_message
-             FROM others_model_usage m
-             LEFT JOIN others_session s ON s.id = m.session_id
-             WHERE m.session_id = ?1 AND m.started_at >= ?2 AND m.started_at <= ?3
-             ORDER BY m.started_at ASC, m.id ASC
-             LIMIT 500",
+            format!(
+                "SELECT m.id, COALESCE(s.directory, ''), m.session_id, m.model_id, m.status,
+                        m.started_at, m.completed_at, m.duration_ms, m.time_to_first_token_ms,
+                        m.input_tokens, m.output_tokens, m.cache_read_input_tokens,
+                        m.cache_creation_input_tokens, COALESCE(m.reasoning_tokens, 0),
+                        m.error_type, m.error_code, m.error_message
+                 FROM others_model_usage m
+                 LEFT JOIN others_session s ON s.id = m.session_id
+                 WHERE m.session_id = ?1 AND m.started_at >= ?2 AND m.started_at <= ?3{scope_and}
+                 ORDER BY m.started_at ASC, m.id ASC
+                 LIMIT 500"
+            ),
             vec![
                 rusqlite::types::Value::Text(sid.to_string()),
                 rusqlite::types::Value::Integer(eff_from),
@@ -1926,18 +2044,21 @@ pub fn query_others_burst_calls(
         )
     } else {
         (
-            "SELECT m.id, COALESCE(s.directory, ''), m.session_id, m.model_id, m.status,
-                    m.started_at, m.completed_at, m.duration_ms, m.time_to_first_token_ms,
-                    m.input_tokens, m.output_tokens, m.cache_read_input_tokens,
-                    m.cache_creation_input_tokens, COALESCE(m.reasoning_tokens, 0),
-                    m.error_type, m.error_code, m.error_message
-             FROM others_model_usage m
-             LEFT JOIN others_session s ON s.id = m.session_id
-             WHERE COALESCE(s.directory, '') = ?1
-               AND m.session_id NOT LIKE 'sayit:%'
-               AND m.started_at >= ?2 AND m.started_at <= ?3
-             ORDER BY m.started_at ASC, m.id ASC
-             LIMIT 500",
+            format!(
+                "SELECT m.id, COALESCE(s.directory, ''), m.session_id, m.model_id, m.status,
+                        m.started_at, m.completed_at, m.duration_ms, m.time_to_first_token_ms,
+                        m.input_tokens, m.output_tokens, m.cache_read_input_tokens,
+                        m.cache_creation_input_tokens, COALESCE(m.reasoning_tokens, 0),
+                        m.error_type, m.error_code, m.error_message
+                 FROM others_model_usage m
+                 LEFT JOIN others_session s ON s.id = m.session_id
+                 WHERE COALESCE(s.directory, '') = ?1
+                   AND m.session_id NOT LIKE 'sayit:%'
+                   AND m.session_id NOT LIKE 'bench:%'{scope_and}
+                   AND m.started_at >= ?2 AND m.started_at <= ?3
+                 ORDER BY m.started_at ASC, m.id ASC
+                 LIMIT 500"
+            ),
             vec![
                 rusqlite::types::Value::Text(client.to_string()),
                 rusqlite::types::Value::Integer(eff_from),
@@ -1946,7 +2067,7 @@ pub fn query_others_burst_calls(
         )
     };
 
-    let mut stmt = conn.prepare(sql)?;
+    let mut stmt = conn.prepare(&sql)?;
     let mut rows = stmt.query(rusqlite::params_from_iter(vals.iter()))?;
     let mut out = Vec::new();
     while let Some(r) = rows.next()? {
@@ -1985,6 +2106,10 @@ pub fn query_others_burst_calls(
         } else {
             None
         };
+        let benchmark = sid.starts_with("bench:");
+        let tokens_unknown = (status == "completed"
+            && error_code.as_deref() == Some("tokens_unknown"))
+            || error_message.as_deref() == Some("Token 用量未知");
         out.push(OthersCall {
             id,
             client: if row_client.is_empty() {
@@ -1992,6 +2117,8 @@ pub fn query_others_burst_calls(
             } else {
                 row_client
             },
+            benchmark,
+            tokens_unknown,
             session_id: sid,
             started_at,
             completed_at,
@@ -2167,10 +2294,10 @@ mod tests {
         // 方案 03：自然波次 + 智能助手会话 + 汇总接口验证
         let range = crate::types::Range::default();
         let pricing_path = dir.join("pricing.json");
-        let summary = query_others_summary(&conn, &range).unwrap();
+        let summary = query_others_summary(&conn, &range, DataScope::All).unwrap();
         assert_eq!(summary.total_calls, 5);
 
-        let payload = query_others_bursts(&conn, &range, 1, 20, None, &pricing_path).unwrap();
+        let payload = query_others_bursts(&conn, &range, 1, 20, None, &pricing_path, DataScope::All).unwrap();
         assert_eq!(payload.total_calls, 5);
         // 4 个波次：Folia(1) + SayIt直连(1) + SayIt智能助手会话(1) + GameHot波次(2条合1)
         assert_eq!(payload.total, 4);
@@ -2197,6 +2324,7 @@ mod tests {
             gh_burst.started_at,
             gh_burst.last_started_at,
             &pricing_path,
+            DataScope::All,
         )
         .unwrap();
         assert_eq!(gh_calls.len(), 2);
@@ -2212,11 +2340,101 @@ mod tests {
                 ..Default::default()
             }),
             &pricing_path,
+            DataScope::All,
         )
         .unwrap();
         assert_eq!(only_sayit.total, 2);
         assert_eq!(only_sayit.clients.len(), 3);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bench_sessions_aggregate_as_session_and_respect_scope() {
+        let dir = temp_dir("bench");
+        let index = dir.join("index.sqlite");
+        let conn = Connection::open(&index).unwrap();
+        ensure_tables(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO others_session(id,parent_id,directory,title,task_type,agent,time_created,time_updated)
+             VALUES('bench:r1:p5-workbuddy',NULL,'WorkBuddy','AI Bench · ep01 · tank · WorkBuddy','interactive','Others',1000,900000)",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO others_session(id,parent_id,directory,title,task_type,agent,time_created,time_updated)
+             VALUES('bench:r1:p6-doubao',NULL,'豆包工作','AI Bench · ep01 · tank · 豆包工作','interactive','Others',1000,900000)",
+            [],
+        ).unwrap();
+        // 两条跨 10 分钟的 bench 调用仍应聚成一个 session；tokens_unknown 行标记未知
+        for (id, sid, started, status, code) in [
+            ("bench:r1:p5-workbuddy:mu:1", "bench:r1:p5-workbuddy", 1000i64, "completed", None),
+            ("bench:r1:p5-workbuddy:mu:2", "bench:r1:p5-workbuddy", 700000i64, "completed", None),
+            ("bench:r1:p6-doubao:mu:1", "bench:r1:p6-doubao", 2000i64, "completed", Some("tokens_unknown")),
+        ] {
+            conn.execute(
+                "INSERT INTO others_model_usage(
+                    id,session_id,turn,step,model_id,provider_id,agent,status,started_at,completed_at,
+                    duration_ms,time_to_first_token_ms,input_tokens,output_tokens,reasoning_tokens,
+                    cache_read_input_tokens,cache_creation_input_tokens,retry_count,cancelled_by_user,
+                    context_exceeded,error_type,error_code,error_message
+                 ) VALUES(?1,?2,1,1,'deepseek-v4.1-flash','workbuddy-relay-openai','Others',?3,?4,?4,1000,100,10,2,0,0,0,0,0,0,NULL,?5,NULL)",
+                params![id, sid, status, started, code],
+            ).unwrap();
+        }
+        conn.execute(
+            "INSERT INTO others_model_usage(
+                id,session_id,turn,step,model_id,provider_id,agent,status,started_at,completed_at,
+                duration_ms,time_to_first_token_ms,input_tokens,output_tokens,reasoning_tokens,
+                cache_read_input_tokens,cache_creation_input_tokens,retry_count,cancelled_by_user,
+                context_exceeded,error_type,error_code,error_message
+             ) VALUES('bench:r1:p6-doubao:mu:2','bench:r1:p6-doubao',1,2,
+                      'person-deepseek-v4-1-flash-261017','doubao-cloud','Others','running',
+                      800000,NULL,NULL,NULL,0,0,0,0,0,0,0,0,NULL,NULL,NULL)",
+            [],
+        )
+        .unwrap();
+        let range = crate::types::Range::default();
+        let pricing_path = dir.join("pricing.json");
+
+        let all = query_others_bursts(&conn, &range, 1, 20, None, &pricing_path, DataScope::All).unwrap();
+        assert_eq!(all.bursts.len(), 2);
+        let wb = all.bursts.iter().find(|b| b.client == "WorkBuddy").unwrap();
+        assert_eq!(wb.kind, "session");
+        assert!(wb.benchmark);
+        assert_eq!(wb.calls, 2, "10 分钟间隔的 bench 会话不应被切成两个自然波次");
+        assert_eq!(wb.title, "AI Bench · ep01 · tank · WorkBuddy");
+        let db = all.bursts.iter().find(|b| b.client == "豆包工作").unwrap();
+        assert_eq!(db.unknown_calls, 1);
+        assert_eq!(db.calls, 2);
+        assert_eq!(db.running, 1);
+        assert_eq!(all.running, 1);
+        assert_eq!(
+            all.clients
+                .iter()
+                .find(|c| c.client == "豆包工作")
+                .unwrap()
+                .running,
+            1
+        );
+        let summary = query_others_summary(&conn, &range, DataScope::All).unwrap();
+        assert_eq!(summary.total_calls, 4);
+        assert_eq!(summary.running, 1);
+        assert_eq!(all.clients.len(), 2);
+
+        let bench_only = query_others_bursts(&conn, &range, 1, 20, None, &pricing_path, DataScope::Benchmark).unwrap();
+        assert_eq!(bench_only.total_calls, 4);
+        assert_eq!(bench_only.running, 1);
+        let native_only = query_others_bursts(&conn, &range, 1, 20, None, &pricing_path, DataScope::Native).unwrap();
+        assert_eq!(native_only.total_calls, 0);
+
+        let calls = query_others_burst_calls(
+            &conn, &range, "豆包工作", Some("bench:r1:p6-doubao"), 0, 999999, &pricing_path, DataScope::Benchmark
+        ).unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[0].benchmark);
+        assert!(calls[0].tokens_unknown);
+        assert_eq!(calls[1].status, "running");
+        assert_eq!(calls[1].completed_at, None);
         let _ = fs::remove_dir_all(&dir);
     }
 }

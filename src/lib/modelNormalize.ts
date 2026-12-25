@@ -16,6 +16,7 @@ const CHANNEL_PREFIXES = ["person-", "rmc-"] as const;
  * 显式代号/简称归并表（键为剥离前缀、档位后缀与统一分隔符后的小写基名）：
  * - glm-5.3-free       -> glm-5.3-flash（实为 GLM 5.3 Flash 免费渠道）
  * - deepseek-flash     -> deepseek-v4.1-flash
+ * - deepseek-v4.1-flash-sg -> deepseek-v4.1-flash（SG 区域部署同模型）
  * - hy4free            -> hy4
  * - space-bunny-alpha  -> minimax-m3.1-flash（含 stealth/space-bunny-alpha）
  * - ox-alpha           -> glm-5.3-flash
@@ -23,6 +24,7 @@ const CHANNEL_PREFIXES = ["person-", "rmc-"] as const;
 const EXPLICIT_MODEL_ALIASES: Record<string, string> = {
   "glm-5.3-free": "glm-5.3-flash",
   "deepseek-flash": "deepseek-v4.1-flash",
+  "deepseek-v4.1-flash-sg": "deepseek-v4.1-flash",
   hy4free: "hy4",
   "space-bunny-alpha": "minimax-m3.1-flash",
   "ox-alpha": "glm-5.3-flash",
@@ -96,8 +98,8 @@ function normalizeSyntaxOnly(raw: string): string {
  * 1. 剥离厂商命名空间前缀（如 deepseek/、minimax/、xiaomi/、z-ai/，未命中代号表时保留 stealth/*）
  * 2. 剥离渠道前缀（person-、rmc-）、统一小写、连续空白转连字符
  * 3. 剥离日期快照后缀（-20251001、-260910）与推理档位后缀（-high/-low/-tiered/-thinking 等）
- * 4. 应用显式代号与简称映射（glm-5.3-free / ox-alpha -> glm-5.3-flash、deepseek-flash -> deepseek-v4.1-flash、
- *    hy4free -> hy4、space-bunny-alpha -> minimax-m3.1-flash）
+ * 4. 应用显式代号与简称映射（glm-5.3-free / ox-alpha -> glm-5.3-flash、deepseek-flash / deepseek-v4.1-flash-sg
+ *    -> deepseek-v4.1-flash、hy4free -> hy4、space-bunny-alpha -> minimax-m3.1-flash）
  * 5. 剥离 -free 免费渠道后缀，补齐 opus/sonnet/haiku 简写前缀，统一数字间分隔符（v4-1 -> v4.1）
  */
 export function normalizeModelKey(raw: string): string {

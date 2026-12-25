@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { RateWindowMode, SourceFilter, SourceStatus, TokenRate } from "../../shared/types";
+import type { DataScope, RateWindowMode, SourceFilter, SourceStatus, TokenRate } from "../../shared/types";
 import { fmtTimestamp, fmtTokens } from "../format";
 import { SOURCE_ORDER, SOURCE_REGISTRY } from "@/lib/sourceRegistry";
 import { Hint } from "./ui/hint";
@@ -57,6 +57,7 @@ export function TokenRateBadge({
   includeInFlightEst = false,
   onIncludeInFlightEstChange,
   scope = "all",
+  dataScope = "all",
   sources = [],
   dataUpdatedAt,
   isFetching,
@@ -73,6 +74,8 @@ export function TokenRateBadge({
   onIncludeInFlightEstChange?: (next: boolean) => void;
   /** 当前数据源范围：决定弹窗里列出哪些来源 */
   scope?: SourceFilter;
+  /** 全局数据范围（全部 / 只看 benchmark / 只看原生），与 source 筛选正交；仅用于口径标注 */
+  dataScope?: DataScope;
   /** 各来源可用性；未接入的来源显示「未接入」而不是 0 */
   sources?: SourceStatus[];
   /** 最近一次数据成功刷新的时间戳（epoch ms） */
@@ -427,6 +430,18 @@ export function TokenRateBadge({
               <span className="truncate text-[11px] font-medium tracking-[0.06em] text-muted-foreground">
                 实时 Token 速度
               </span>
+              {dataScope !== "all" && (
+                <span
+                  title={
+                    dataScope === "benchmark"
+                      ? "当前只统计 benchmark 隔离评测调用"
+                      : "当前只统计日常原生调用"
+                  }
+                  className="inline-flex shrink-0 items-center rounded-full bg-accent px-1.5 py-px text-[10px] leading-none font-medium text-muted-foreground"
+                >
+                  {dataScope === "benchmark" ? "benchmark" : "原生"}
+                </span>
+              )}
               {activeContributors.length >= 2 && (
                 <span
                   aria-hidden
@@ -630,6 +645,11 @@ export function TokenRateBadge({
 
               <p className="mt-1.5 text-[10px] leading-relaxed text-muted-foreground/80">
                 分项 = 输出 ÷ 忙碌并集；输入不计入。
+                {dataScope === "benchmark"
+                  ? " 仅 benchmark 调用。"
+                  : dataScope === "native"
+                    ? " 仅原生调用。"
+                    : ""}
                 {hasHermes ? " Hermes 小时桶归档。" : ""}
                 {hasAgTiming ? " Antigravity 首 token 含思考。" : ""}
                 {showEstimated ? " 带 ~ 为在途估算。" : ""}

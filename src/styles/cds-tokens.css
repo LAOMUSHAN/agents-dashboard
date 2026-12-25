@@ -96,10 +96,10 @@
   --src-zcode-soft: rgba(44, 45, 49, 0.10);
   --src-zcode-border: rgba(44, 45, 49, 0.32);
 
-  --src-codex: #138a6d;
-  --src-codex-text: #0e6f57;
-  --src-codex-soft: rgba(19, 138, 109, 0.12);
-  --src-codex-border: rgba(19, 138, 109, 0.36);
+  --src-codex: #4e6467;
+  --src-codex-text: #3d5053;
+  --src-codex-soft: rgba(78, 100, 103, 0.12);
+  --src-codex-border: rgba(78, 100, 103, 0.36);
 
   --src-hermes: #7c5ce0;
   --src-hermes-text: #6242c4;
@@ -294,14 +294,14 @@
 }
 
 :root[data-source="codex"] {
-  --accent-brand: #138a6d;
-  --accent-hover: #0e735a;
-  --accent-text: #0e6f57;
-  --accent-light: #edf9f5;
-  --accent-soft: rgba(19, 138, 109, 0.12);
-  --accent-border: rgba(19, 138, 109, 0.36);
+  --accent-brand: #4e6467;
+  --accent-hover: #3f5457;
+  --accent-text: #3d5053;
+  --accent-light: #eef3f3;
+  --accent-soft: rgba(78, 100, 103, 0.12);
+  --accent-border: rgba(78, 100, 103, 0.36);
   --accent-contrast: #ffffff;
-  --accent-glow: rgba(19, 138, 109, 0.24);
+  --accent-glow: rgba(78, 100, 103, 0.24);
 }
 
 :root[data-source="hermes"] {
@@ -370,10 +370,10 @@
   --src-zcode-soft: rgba(236, 235, 230, 0.14);
   --src-zcode-border: rgba(236, 235, 230, 0.36);
 
-  --src-codex: #2ec29b;
-  --src-codex-text: #4ad6b0;
-  --src-codex-soft: rgba(46, 194, 155, 0.17);
-  --src-codex-border: rgba(46, 194, 155, 0.44);
+  --src-codex: #8ba4a7;
+  --src-codex-text: #b2c3c5;
+  --src-codex-soft: rgba(139, 164, 167, 0.17);
+  --src-codex-border: rgba(139, 164, 167, 0.44);
 
   --src-hermes: #a78bfa;
   --src-hermes-text: #be9eff;
@@ -501,14 +501,14 @@
 }
 
 .dark[data-source="codex"] {
-  --accent-brand: #2ec29b;
-  --accent-hover: #42d4ad;
-  --accent-text: #4ad6b0;
-  --accent-light: rgba(46, 194, 155, 0.16);
-  --accent-soft: rgba(46, 194, 155, 0.17);
-  --accent-border: rgba(46, 194, 155, 0.44);
-  --accent-contrast: #0b1a16;
-  --accent-glow: rgba(46, 194, 155, 0.34);
+  --accent-brand: #8ba4a7;
+  --accent-hover: #a2b8ba;
+  --accent-text: #b2c3c5;
+  --accent-light: rgba(139, 164, 167, 0.16);
+  --accent-soft: rgba(139, 164, 167, 0.17);
+  --accent-border: rgba(139, 164, 167, 0.44);
+  --accent-contrast: #0f1718;
+  --accent-glow: rgba(139, 164, 167, 0.32);
 }
 
 .dark[data-source="hermes"] {

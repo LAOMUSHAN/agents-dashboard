@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import { api, type Range } from "@/api";
 import type {
+  DataScope,
   OthersBurst,
   OthersCall,
   OthersClientSummary,
@@ -18,12 +19,14 @@ import {
   isCnyCurrency,
 } from "@/format";
 import { cn } from "@/lib/utils";
+import { normalizeModelKey, pickCanonicalModelLabel } from "@/lib/modelNormalize";
 import { Hint } from "../ui/hint";
 import { HitRatePill, StackBar, TtftPill } from "../ui/data-viz";
 import { OdometerTokens, fmtDeltaTokens } from "../ui/odometer";
 import { StatusDot, type StatusKind } from "../ui/status-dot";
 import { EmptyDash, SplitCost, TD_BASE, TD_NUM, TR_CHILD, TR_ROW } from "../ui/data-table";
 import { SourceDot } from "../SourceBadge";
+import { BenchmarkTag } from "../ui/benchmark-tag";
 import { ActivityTicks, fmtRelativeAgo } from "./ActivityTicks";
 import {
   BREAKDOWN_CARD_CLASS,
@@ -42,28 +45,160 @@ function shortModelId(id: string) {
   return slash >= 0 && slash < id.length - 1 ? id.slice(slash + 1) : id;
 }
 
-/** 三个外部调用方在 Others 灰蓝色系内的微妙明度区分（F1 跨应用对比条可清晰区分，又不破坏中性语义） */
+/** 豆包工作的历史标签写作「豆包工作 (Doubao CLI)」，展示与筛选统一收口到短名。 */
+function shortClientName(client: string) {
+  const trimmed = client.trim();
+  if (trimmed.startsWith("豆包工作")) return "豆包工作";
+  return trimmed.replace(/\s*\([^)]*\)\s*$/, "").trim() || trimmed;
+}
+
+/** Benchmark 标题去掉已由芯片/时间承载的冗余前后缀，首列只保留最有辨识度的关卡信息。 */
+function shortBurstTitle(burst: Pick<OthersBurst, "title" | "benchmark">) {
+  if (!burst.benchmark) return burst.title;
+  const parts = burst.title.split(" · ");
+  if (parts[0] === "AI Bench" && parts.length >= 3) {
+    return parts.slice(1, 3).join(" · ");
+  }
+  return burst.title.replace(/^AI Bench\s*·\s*/, "");
+}
+
+/** 将同一规范模型的跨区域/命名变体合并为一条 OthersModelStats（用于外部调用模型列与悬停卡）。 */
+function mergeCanonicalModelStats(models: OthersModelStats[]): OthersModelStats[] {
+  const groups = new Map<string, OthersModelStats[]>();
+  for (const m of models) {
+    const key = normalizeModelKey(m.modelId);
+    const list = groups.get(key) ?? [];
+    list.push(m);
+    groups.set(key, list);
+  }
+  const out: OthersModelStats[] = [];
+  for (const [canonicalKey, list] of groups) {
+    const label = pickCanonicalModelLabel(
+      canonicalKey,
+      list.map((m) => ({ modelId: m.modelId, tokens: m.inputTokens + m.outputTokens })),
+    );
+    if (list.length === 1) {
+      out.push({ ...list[0], modelId: label });
+      continue;
+    }
+    const sum = (pick: (m: OthersModelStats) => number) =>
+      list.reduce((total, m) => total + pick(m), 0);
+    const output = sum((m) => m.outputTokens);
+    const speedOut = list.reduce(
+      (total, m) =>
+        m.tokensPerSec && m.tokensPerSec > 0 && m.outputTokens > 0 ? total + m.outputTokens : total,
+      0,
+    );
+    const speedDur = list.reduce(
+      (total, m) =>
+        m.tokensPerSec && m.tokensPerSec > 0 && m.outputTokens > 0
+          ? total + (m.outputTokens / m.tokensPerSec) * 1000
+          : total,
+      0,
+    );
+    const decodeOut = list.reduce(
+      (total, m) =>
+        m.decodeTokensPerSec && m.decodeTokensPerSec > 0 && m.outputTokens > 0
+          ? total + m.outputTokens
+          : total,
+      0,
+    );
+    const decodeDur = list.reduce(
+      (total, m) =>
+        m.decodeTokensPerSec && m.decodeTokensPerSec > 0 && m.outputTokens > 0
+          ? total + (m.outputTokens / m.decodeTokensPerSec) * 1000
+          : total,
+      0,
+    );
+    const flowDur = sum((m) => m.flowActiveMs);
+    const flowOut = list.reduce(
+      (total, m) =>
+        m.flowTokensPerSec != null && m.outputTokens > 0 ? total + m.outputTokens : total,
+      0,
+    );
+    const ttftSum = sum((m) => m.ttftSumMs);
+    const ttftCount = sum((m) => m.ttftCount);
+    out.push({
+      modelId: label,
+      calls: sum((m) => m.calls),
+      errors: sum((m) => m.errors),
+      running: sum((m) => m.running ?? 0),
+      cancelled: sum((m) => m.cancelled),
+      inputTokens: sum((m) => m.inputTokens),
+      outputTokens: output,
+      cacheReadTokens: sum((m) => m.cacheReadTokens),
+      cacheCreateTokens: sum((m) => m.cacheCreateTokens),
+      costUsd: sum((m) => m.costUsd),
+      costCny: sum((m) => m.costCny),
+      totalDurationMs: sum((m) => m.totalDurationMs),
+      flowActiveMs: flowDur,
+      concurrency: flowDur > 0 && speedDur > 0 ? speedDur / flowDur : null,
+      avgTtftMs: ttftCount > 0 ? Math.round(ttftSum / ttftCount) : null,
+      ttftSumMs: ttftSum,
+      ttftCount,
+      tokensPerSec: speedDur > 0 ? speedOut / (speedDur / 1000) : null,
+      decodeTokensPerSec: decodeDur > 0 ? decodeOut / (decodeDur / 1000) : null,
+      flowTokensPerSec: flowDur > 0 ? flowOut / (flowDur / 1000) : null,
+      unknownCalls: sum((m) => m.unknownCalls ?? 0),
+    });
+  }
+  return out.sort((a, b) => b.inputTokens + b.outputTokens - (a.inputTokens + a.outputTokens));
+}
+
+function burstUnknownState(burst: Pick<OthersBurst, "calls" | "unknownCalls">) {
+  const unknownCalls = Math.max(0, burst.unknownCalls ?? 0);
+  return {
+    unknownCalls,
+    allTokensUnknown: unknownCalls > 0 && unknownCalls >= burst.calls,
+  };
+}
+
+function UnknownValue({ title = "该调用未返回 Token 用量" }: { title?: string }) {
+  return (
+    <span
+      className="inline-flex items-center rounded-full bg-accent/70 px-1.5 py-px text-[10px] font-medium leading-none text-muted-foreground"
+      title={title}
+    >
+      未知
+    </span>
+  );
+}
+
+/** 外部调用方在 Others 灰蓝色系内的微妙明度区分（F1 跨应用对比条可清晰区分，又不破坏中性语义） */
 export function othersClientColor(client: string): string {
-  switch (client) {
+  const name = shortClientName(client);
+  switch (name) {
     case "SayIt":
       return "var(--src-others)";
     case "Folia":
       return "color-mix(in srgb, var(--src-others) 80%, var(--src-dsh))";
     case "GameHot":
       return "color-mix(in srgb, var(--src-others) 72%, var(--cds-text-muted))";
+    case "WorkBuddy":
+      return "color-mix(in srgb, var(--src-others) 84%, var(--cds-text-secondary))";
+    case "豆包工作":
+      return "color-mix(in srgb, var(--src-others) 76%, var(--cds-text-muted))";
+    case "AI Bench":
+      return "color-mix(in srgb, var(--src-others) 90%, var(--cds-text-primary))";
     default:
       return "var(--src-others)";
   }
 }
 
 function clientRoleLabel(client: string): string | undefined {
-  switch (client) {
+  switch (shortClientName(client)) {
     case "SayIt":
       return "语音输入";
     case "Folia":
       return "音乐播放器";
     case "GameHot":
       return "游戏快报";
+    case "WorkBuddy":
+      return "AI Bench 隔离评测";
+    case "豆包工作":
+      return "AI Bench 隔离评测";
+    case "AI Bench":
+      return "隔离评测";
     default:
       return undefined;
   }
@@ -110,6 +245,8 @@ function TimeCellInline({ startedAt, compact }: { startedAt: number; compact: bo
    ========================================================================== */
 
 function modelStatToBreakdownStats(m: OthersModelStats): BreakdownStats {
+  const unknownCalls = Math.max(0, m.unknownCalls ?? 0);
+  const allTokensUnknown = unknownCalls > 0 && unknownCalls >= m.calls;
   return {
     calls: m.calls,
     input: m.inputTokens,
@@ -119,12 +256,12 @@ function modelStatToBreakdownStats(m: OthersModelStats): BreakdownStats {
     costUsd: m.costUsd,
     costCny: m.costCny,
     errors: m.errors,
-    running: 0,
+    running: m.running ?? 0,
     cancelled: m.cancelled,
     totalDuration: m.totalDurationMs,
-    speed: m.tokensPerSec,
-    decode: m.decodeTokensPerSec,
-    flow: m.flowTokensPerSec,
+    speed: allTokensUnknown ? null : m.tokensPerSec,
+    decode: allTokensUnknown ? null : m.decodeTokensPerSec,
+    flow: allTokensUnknown ? null : m.flowTokensPerSec,
     flowOutput: m.outputTokens,
     flowActiveMs: m.flowActiveMs,
     concurrency: m.concurrency,
@@ -135,7 +272,8 @@ function modelStatToBreakdownStats(m: OthersModelStats): BreakdownStats {
   };
 }
 
-function toModelGroups(models: OthersModelStats[]): BreakdownModelGroup[] {
+function toModelGroups(rawModels: OthersModelStats[]): BreakdownModelGroup[] {
+  const models = mergeCanonicalModelStats(rawModels);
   const head = models.length > 4 ? models.slice(0, 3) : models;
   const groups: BreakdownModelGroup[] = head.map((m) => ({
     key: m.modelId,
@@ -154,7 +292,7 @@ function toModelGroups(models: OthersModelStats[]): BreakdownModelGroup[] {
       costUsd: rest.reduce((s, m) => s + m.costUsd, 0),
       costCny: rest.reduce((s, m) => s + m.costCny, 0),
       errors: rest.reduce((s, m) => s + m.errors, 0),
-      running: 0,
+      running: rest.reduce((s, m) => s + (m.running ?? 0), 0),
       cancelled: rest.reduce((s, m) => s + m.cancelled, 0),
       totalDuration: rest.reduce((s, m) => s + m.totalDurationMs, 0),
       speed: null,
@@ -183,6 +321,7 @@ function toModelGroups(models: OthersModelStats[]): BreakdownModelGroup[] {
 }
 
 function burstToBreakdownStats(b: OthersBurst): BreakdownStats {
+  const { allTokensUnknown } = burstUnknownState(b);
   return {
     calls: b.calls,
     input: b.inputTokens,
@@ -192,23 +331,28 @@ function burstToBreakdownStats(b: OthersBurst): BreakdownStats {
     costUsd: b.costUsd,
     costCny: b.costCny,
     errors: b.errors,
-    running: 0,
+    running: b.running ?? 0,
     cancelled: b.cancelled,
     totalDuration: b.totalDurationMs,
-    speed: b.tokensPerSec,
-    decode: b.decodeTokensPerSec,
-    flow: b.flowTokensPerSec,
+    speed: allTokensUnknown ? null : b.tokensPerSec,
+    decode: allTokensUnknown ? null : b.decodeTokensPerSec,
+    flow: allTokensUnknown ? null : b.flowTokensPerSec,
     flowOutput: b.outputTokens,
     flowActiveMs: b.flowActiveMs,
     concurrency: b.concurrency,
     ttft: b.avgTtftMs,
     ttftSum: b.ttftSumMs,
     ttftCount: b.ttftCount,
-    models: b.models.map((m) => ({ modelId: m.modelId, tokens: m.inputTokens + m.outputTokens })),
+    models: mergeCanonicalModelStats(b.models).map((m) => ({
+      modelId: m.modelId,
+      tokens: m.inputTokens + m.outputTokens,
+    })),
   };
 }
 
 function clientToBreakdownStats(c: OthersClientSummary): BreakdownStats {
+  const unknownCalls = Math.max(0, c.unknownCalls ?? 0);
+  const allTokensUnknown = unknownCalls > 0 && unknownCalls >= c.calls;
   return {
     calls: c.calls,
     input: c.inputTokens,
@@ -218,25 +362,29 @@ function clientToBreakdownStats(c: OthersClientSummary): BreakdownStats {
     costUsd: c.costUsd,
     costCny: c.costCny,
     errors: c.errors,
-    running: 0,
+    running: c.running ?? 0,
     cancelled: c.cancelled,
     totalDuration: c.totalDurationMs,
-    speed: c.tokensPerSec,
-    decode: c.decodeTokensPerSec,
-    flow: c.flowTokensPerSec,
+    speed: allTokensUnknown ? null : c.tokensPerSec,
+    decode: allTokensUnknown ? null : c.decodeTokensPerSec,
+    flow: allTokensUnknown ? null : c.flowTokensPerSec,
     flowOutput: c.outputTokens,
     flowActiveMs: c.flowActiveMs,
     concurrency: c.concurrency,
     ttft: c.avgTtftMs,
     ttftSum: c.ttftSumMs,
     ttftCount: c.ttftCount,
-    models: c.models.map((m) => ({ modelId: m.modelId, tokens: m.inputTokens + m.outputTokens })),
+    models: mergeCanonicalModelStats(c.models).map((m) => ({
+      modelId: m.modelId,
+      tokens: m.inputTokens + m.outputTokens,
+    })),
   };
 }
 
 function mergeClientStats(clients: OthersClientSummary[]): BreakdownStats {
   let calls = 0;
   let errors = 0;
+  let running = 0;
   let cancelled = 0;
   let input = 0;
   let output = 0;
@@ -244,6 +392,7 @@ function mergeClientStats(clients: OthersClientSummary[]): BreakdownStats {
   let cacheCreate = 0;
   let costUsd = 0;
   let costCny = 0;
+  let unknownCalls = 0;
   let totalDuration = 0;
   let flowActiveMs = 0;
   let ttftSum = 0;
@@ -252,11 +401,10 @@ function mergeClientStats(clients: OthersClientSummary[]): BreakdownStats {
   let speedDur = 0;
   let decOut = 0;
   let decDur = 0;
-  const modelMap = new Map<string, number>();
-
   for (const c of clients) {
     calls += c.calls;
     errors += c.errors;
+    running += c.running ?? 0;
     cancelled += c.cancelled;
     input += c.inputTokens;
     output += c.outputTokens;
@@ -264,6 +412,7 @@ function mergeClientStats(clients: OthersClientSummary[]): BreakdownStats {
     cacheCreate += c.cacheCreateTokens;
     costUsd += c.costUsd;
     costCny += c.costCny;
+    unknownCalls += Math.max(0, c.unknownCalls ?? 0);
     totalDuration += c.totalDurationMs;
     flowActiveMs += c.flowActiveMs;
     ttftSum += c.ttftSumMs;
@@ -276,13 +425,11 @@ function mergeClientStats(clients: OthersClientSummary[]): BreakdownStats {
       decOut += c.outputTokens;
       decDur += (c.outputTokens / c.decodeTokensPerSec) * 1000;
     }
-    for (const m of c.models) {
-      modelMap.set(m.modelId, (modelMap.get(m.modelId) ?? 0) + m.inputTokens + m.outputTokens);
-    }
   }
-  const models = [...modelMap.entries()]
-    .map(([modelId, tokens]) => ({ modelId, tokens }))
+  const models = mergeCanonicalModelStats(clients.flatMap((c) => c.models))
+    .map((m) => ({ modelId: m.modelId, tokens: m.inputTokens + m.outputTokens }))
     .sort((a, b) => b.tokens - a.tokens);
+  const allTokensUnknown = unknownCalls > 0 && unknownCalls >= calls;
 
   return {
     calls,
@@ -293,12 +440,12 @@ function mergeClientStats(clients: OthersClientSummary[]): BreakdownStats {
     costUsd,
     costCny,
     errors,
-    running: 0,
+    running,
     cancelled,
     totalDuration,
-    speed: speedDur > 0 ? speedOut / (speedDur / 1000) : null,
-    decode: decDur > 0 ? decOut / (decDur / 1000) : null,
-    flow: flowActiveMs > 0 ? speedOut / (flowActiveMs / 1000) : null,
+    speed: allTokensUnknown ? null : speedDur > 0 ? speedOut / (speedDur / 1000) : null,
+    decode: allTokensUnknown ? null : decDur > 0 ? decOut / (decDur / 1000) : null,
+    flow: allTokensUnknown ? null : flowActiveMs > 0 ? speedOut / (flowActiveMs / 1000) : null,
     flowOutput: speedOut,
     flowActiveMs,
     concurrency: flowActiveMs > 0 && speedDur > 0 ? speedDur / flowActiveMs : null,
@@ -312,14 +459,22 @@ function mergeClientStats(clients: OthersClientSummary[]): BreakdownStats {
 /** 外部调用波次行 F1 悬停卡（与主表对话行完全同构） */
 function BurstBreakdown({ burst, metric }: { burst: OthersBurst; metric: BreakdownMetric }) {
   const stats = burstToBreakdownStats(burst);
+  const { unknownCalls, allTokensUnknown } = burstUnknownState(burst);
   const primary: CostCurrency = isCnyCurrency(burst.currency) ? "cny" : "usd";
+  const sessionMeta = burst.benchmark ? "Benchmark 会话" : "智能助手";
+  const unknownSuffix =
+    unknownCalls > 0
+      ? allTokensUnknown
+        ? " · Token 未知"
+        : ` · 另有 ${unknownCalls} 条未知`
+      : "";
   const bucket: BreakdownBucket = {
     key: `others:${burst.client}`,
     tier: "main",
     source: "others",
-    label: burst.client,
+    label: shortClientName(burst.client),
     color: othersClientColor(burst.client),
-    meta: burst.kind === "session" ? "智能助手" : clientRoleLabel(burst.client),
+    meta: burst.kind === "session" ? sessionMeta : clientRoleLabel(burst.client),
     tasks: 0,
     stats,
     models: toModelGroups(burst.models),
@@ -332,7 +487,9 @@ function BurstBreakdown({ burst, metric }: { burst: OthersBurst; metric: Breakdo
       primaryCurrency={primary}
       scope="session"
       unitHeader="调用方"
-      eyebrowScope={` · ${burst.client}${burst.kind === "session" ? " 智能助手" : " 波次"}`}
+      eyebrowScope={` · ${burst.client}${
+        burst.kind === "session" ? ` ${sessionMeta}` : " 波次"
+      }${unknownSuffix}`}
       sparkline={metric === "flow" && burst.sparkline.length >= 2 ? burst.sparkline : undefined}
     />
   );
@@ -349,6 +506,7 @@ function CallBreakdown({
   maxMs: number;
 }) {
   const dur = Math.max(call.durationMs ?? 0, 0);
+  const tokensUnknown = Boolean(call.tokensUnknown);
   const stats: BreakdownStats = {
     calls: 1,
     input: call.inputTokens,
@@ -358,12 +516,12 @@ function CallBreakdown({
     costUsd: call.costUsd,
     costCny: call.costCny,
     errors: call.status === "error" ? 1 : 0,
-    running: 0,
+    running: call.status === "running" ? 1 : 0,
     cancelled: call.status === "cancelled" ? 1 : 0,
     totalDuration: dur,
-    speed: call.tokensPerSec,
-    decode: call.decodeTokensPerSec,
-    flow: call.tokensPerSec,
+    speed: tokensUnknown ? null : call.tokensPerSec,
+    decode: tokensUnknown ? null : call.decodeTokensPerSec,
+    flow: tokensUnknown ? null : call.tokensPerSec,
     flowOutput: call.outputTokens,
     flowActiveMs: dur,
     concurrency: null,
@@ -377,7 +535,7 @@ function CallBreakdown({
     key: `call:${call.id}`,
     tier: "main",
     source: "others",
-    label: call.client,
+    label: shortClientName(call.client),
     color: othersClientColor(call.client),
     meta: fmtClock(call.startedAt),
     tasks: 0,
@@ -393,7 +551,7 @@ function CallBreakdown({
       waterfallMaxMs={maxMs}
       status={call.status}
       unitHeader="调用"
-      eyebrowScope={` · ${call.client} 单步`}
+      eyebrowScope={` · ${call.client} 单步${tokensUnknown ? " · Token 未知" : ""}`}
     />
   );
 }
@@ -410,11 +568,20 @@ function ClientsBreakdown({
   if (list.length === 0) return null;
   const total = list.length === 1 ? clientToBreakdownStats(list[0]) : mergeClientStats(list);
   const primary: CostCurrency = list.some((c) => isCnyCurrency(c.primaryCurrency)) ? "cny" : "usd";
+  const unknownCalls = list.reduce((sum, c) => sum + Math.max(0, c.unknownCalls ?? 0), 0);
+  const totalCalls = list.reduce((sum, c) => sum + c.calls, 0);
+  const allTokensUnknown = unknownCalls > 0 && unknownCalls >= totalCalls;
+  const unknownSuffix =
+    unknownCalls > 0
+      ? allTokensUnknown
+        ? " · Token 未知"
+        : ` · 另有 ${unknownCalls} 条未知`
+      : "";
   const buckets: BreakdownBucket[] = list.map((c) => ({
     key: `cli:${c.client}`,
     tier: "main",
     source: "others",
-    label: c.client,
+    label: shortClientName(c.client),
     color: othersClientColor(c.client),
     meta: clientRoleLabel(c.client),
     tasks: 0,
@@ -429,19 +596,20 @@ function ClientsBreakdown({
       primaryCurrency={primary}
       scope="session"
       unitHeader="调用方"
-      eyebrowScope={focusClient ? ` · ${focusClient.client}` : " · 按调用方拆分"}
+      eyebrowScope={`${focusClient ? ` · ${focusClient.client}` : " · 按调用方拆分"}${unknownSuffix}`}
     />
   );
 }
 
 /* ==========================================================================
-   方案 03 顶部轻筛选条（全部应用 / SayIt / Folia / GameHot + M2 脉冲刻度 + 仅含失败）
+   方案 03 顶部轻筛选条（全部应用 / 各外部调用方 + M2 脉冲刻度 + 仅含失败）
    ========================================================================== */
 
 export function OthersFilterStrip({
   clients,
   totalCalls,
   totalErrors,
+  runningCount,
   totalBursts,
   lastCallAt,
   nowMs,
@@ -454,6 +622,7 @@ export function OthersFilterStrip({
   clients: OthersClientSummary[];
   totalCalls: number;
   totalErrors: number;
+  runningCount: number;
   totalBursts: number;
   lastCallAt: number | null;
   nowMs: number;
@@ -510,6 +679,7 @@ export function OthersFilterStrip({
               <button
                 type="button"
                 onClick={() => onSelectClient(active ? null : c.client)}
+                title={clientRoleLabel(c.client)}
                 className={cn(
                   "inline-flex h-6 items-center gap-1.5 rounded-full border px-2.5 text-[11px] transition-colors",
                   active
@@ -517,7 +687,7 @@ export function OthersFilterStrip({
                     : "border-border/70 bg-transparent text-muted-foreground hover:bg-accent/60 hover:text-foreground",
                 )}
               >
-                <span>{c.client}</span>
+                <span>{shortClientName(c.client)}</span>
                 <ActivityTicks
                   ticks={c.ticks60m}
                   pulseSeq={clientPulseSeqs[c.client] ?? 0}
@@ -532,6 +702,19 @@ export function OthersFilterStrip({
             </Hint>
           );
         })}
+
+        {runningCount > 0 && (
+          <span
+            className="inline-flex h-6 items-center gap-1.5 rounded-full border border-clay/30 bg-clay/10 px-2.5 text-[11px] font-medium text-clay"
+            title="当前筛选范围内正在运行的外部调用"
+          >
+            <StatusDot kind="running" />
+            <span>运行中</span>
+            <span className="font-mono text-[10px] tabular-nums">
+              {fmtNumber(runningCount)}
+            </span>
+          </span>
+        )}
 
         {totalErrors > 0 && (
           <button
@@ -577,7 +760,11 @@ interface FlyingDelta {
   dx: number;
 }
 
-function stepActionMeta(call: OthersCall, isSession: boolean) {
+function stepActionMeta(
+  call: OthersCall,
+  isSession: boolean,
+  benchmark = Boolean(call.benchmark),
+) {
   if (call.status === "error") {
     const head = [call.errorType, call.errorCode].filter(Boolean).join(" ");
     const msg = call.errorMessage?.trim();
@@ -594,6 +781,13 @@ function stepActionMeta(call: OthersCall, isSession: boolean) {
       isErr: false,
     };
   }
+  if (call.status === "running") {
+    return {
+      primary: benchmark ? "Benchmark 评测运行中…" : "调用运行中…",
+      isMono: false,
+      isErr: false,
+    };
+  }
   const tools = call.tools ?? [];
   if (tools.length > 0) {
     const summary = tools
@@ -603,14 +797,26 @@ function stepActionMeta(call: OthersCall, isSession: boolean) {
     const more = tools.length > 3 ? ` +${tools.length - 3}` : "";
     return { primary: `${summary}${more}`, isMono: true, isErr: false };
   }
-  if (isSession) return { primary: "智能助手推理回复", isMono: false, isErr: false };
-  switch (call.client) {
+  if (isSession) {
+    return {
+      primary: benchmark ? "Benchmark 评测推理回复" : "智能助手推理回复",
+      isMono: false,
+      isErr: false,
+    };
+  }
+  switch (shortClientName(call.client)) {
     case "SayIt":
       return { primary: "语音润色 · 文本改写", isMono: false, isErr: false };
     case "Folia":
       return { primary: "曲目视觉主题与歌词分段", isMono: false, isErr: false };
     case "GameHot":
       return { primary: "游戏资讯提炼与去重", isMono: false, isErr: false };
+    case "WorkBuddy":
+      return { primary: "Benchmark · WorkBuddy 隔离评测", isMono: false, isErr: false };
+    case "豆包工作":
+      return { primary: "Benchmark · 豆包工作隔离评测", isMono: false, isErr: false };
+    case "AI Bench":
+      return { primary: "Benchmark 隔离评测调用", isMono: false, isErr: false };
     default:
       return { primary: "外部调用", isMono: false, isErr: false };
   }
@@ -619,6 +825,16 @@ function stepActionMeta(call: OthersCall, isSession: boolean) {
 function stepModelMeta(call: OthersCall): { text: string; tone: "muted" | "danger" | "warn"; title?: string } | null {
   if (call.status === "error") return { text: "失败", tone: "danger", title: call.errorMessage ?? "调用失败" };
   if (call.status === "cancelled") return { text: "取消", tone: "warn", title: "调用已取消" };
+  if (call.status === "running") {
+    return { text: "运行中", tone: "muted", title: "调用仍在运行，Token 用量尚未落库" };
+  }
+  if (call.tokensUnknown) {
+    return {
+      text: "未知",
+      tone: "warn",
+      title: "该调用未返回 Token 用量，费用与速度无法计算",
+    };
+  }
   if (call.reasoningTokens > 0 && call.outputTokens > 0) {
     const pct = Math.min(99, Math.max(1, Math.round((call.reasoningTokens / call.outputTokens) * 100)));
     return {
@@ -631,14 +847,21 @@ function stepModelMeta(call: OthersCall): { text: string; tone: "muted" | "dange
 }
 
 const callStatusKind = (s: string): StatusKind =>
-  s === "error" ? "error" : s === "cancelled" ? "cancelled" : "completed";
+  s === "error"
+    ? "error"
+    : s === "cancelled"
+      ? "cancelled"
+      : s === "running"
+        ? "running"
+        : "completed";
 
 const callStatusLabel = (s: string) =>
-  s === "error" ? "失败" : s === "cancelled" ? "取消" : "完成";
+  s === "error" ? "失败" : s === "cancelled" ? "取消" : s === "running" ? "运行中" : "完成";
 
 function OthersBurstSteps({
   burst,
   range,
+  dataScope,
   visible,
   refreshSec,
   showTime,
@@ -647,6 +870,7 @@ function OthersBurstSteps({
 }: {
   burst: OthersBurst;
   range: Range;
+  dataScope: DataScope;
   visible: boolean;
   refreshSec: number;
   showTime: boolean;
@@ -658,12 +882,20 @@ function OthersBurstSteps({
       "dashboard",
       "othersBurstCalls",
       burst.id,
+      dataScope,
       range.from ?? null,
       range.to ?? null,
       range.lastHours ?? null,
     ],
     queryFn: () =>
-      api.othersBurstCalls(range, burst.client, burst.sessionId, burst.startedAt, burst.lastStartedAt),
+      api.othersBurstCalls(
+        range,
+        burst.client,
+        burst.sessionId,
+        burst.startedAt,
+        burst.lastStartedAt,
+        dataScope,
+      ),
     enabled: visible,
     refetchInterval: visible ? refreshSec * 1000 : false,
     refetchIntervalInBackground: true,
@@ -673,7 +905,7 @@ function OthersBurstSteps({
     return (
       <tr className={cn(TR_CHILD, "bg-accent/15")}>
         <td colSpan={colSpan} className="px-8 py-2 text-[11px] text-muted-foreground">
-          读取波次调用明细…
+          读取调用明细…
         </td>
       </tr>
     );
@@ -684,7 +916,11 @@ function OthersBurstSteps({
     return (
       <tr className={cn(TR_CHILD, "bg-accent/15")}>
         <td colSpan={colSpan} className="px-8 py-2 text-[11px] text-muted-foreground">
-          该波次没有逐条记录
+          {burst.kind === "session"
+            ? burst.benchmark
+              ? "该 Benchmark 会话没有逐条记录"
+              : "该会话没有逐条记录"
+            : "该波次没有逐条记录"}
         </td>
       </tr>
     );
@@ -697,13 +933,15 @@ function OthersBurstSteps({
   return (
     <>
       {calls.map((c, idx) => {
-        const action = stepActionMeta(c, isSession);
+        const action = stepActionMeta(c, isSession, Boolean(c.benchmark || burst.benchmark));
         const meta = stepModelMeta(c);
+        const tokensUnknown = Boolean(c.tokensUnknown);
+        const isRunning = c.status === "running";
         const totalTokens = c.inputTokens + c.outputTokens;
         return (
           <tr key={c.id} className={cn(TR_CHILD, "bg-accent/15")}>
-            <td className={cn(TD_BASE, "max-w-0")}>
-              <div className="flex min-w-0 items-center gap-1.5 pl-5">
+            <td className={cn(TD_BASE, "max-w-0 overflow-hidden")}>
+              <div className="flex min-w-0 items-center gap-1.5 overflow-hidden pl-5">
                 <span
                   className="h-3.5 w-[1.5px] shrink-0 rounded-full"
                   style={{ background: railColor, opacity: 0.65 }}
@@ -760,7 +998,9 @@ function OthersBurstSteps({
                         ? "text-danger"
                         : c.status === "cancelled"
                           ? "text-warn"
-                          : "text-muted-foreground",
+                          : isRunning
+                            ? "text-clay"
+                            : "text-muted-foreground",
                     )}
                     title={c.errorMessage ?? action.primary}
                   >
@@ -834,46 +1074,70 @@ function OthersBurstSteps({
               </Hint>
             </td>
             <td className={TD_NUM}>
-              <Hint
-                content={<CallBreakdown call={c} metric="tokens" maxMs={maxDur} />}
-                className={BREAKDOWN_CARD_CLASS}
-                align="end"
-                openDelay={180}
-              >
-                <span className="inline-flex justify-end font-mono text-[11.5px] tabular-nums">
-                  {fmtTokens(totalTokens)}
+              {tokensUnknown ? (
+                <span className="inline-flex justify-end">
+                  <UnknownValue title="该调用未返回 Token 用量，无法统计 Tokens" />
                 </span>
-              </Hint>
+              ) : isRunning ? (
+                <EmptyDash />
+              ) : (
+                <Hint
+                  content={<CallBreakdown call={c} metric="tokens" maxMs={maxDur} />}
+                  className={BREAKDOWN_CARD_CLASS}
+                  align="end"
+                  openDelay={180}
+                >
+                  <span className="inline-flex justify-end font-mono text-[11.5px] tabular-nums">
+                    {fmtTokens(totalTokens)}
+                  </span>
+                </Hint>
+              )}
             </td>
             <td className={TD_NUM}>
-              <Hint
-                content={<CallBreakdown call={c} metric="speed" maxMs={maxDur} />}
-                className={BREAKDOWN_CARD_CLASS}
-                align="end"
-                openDelay={160}
-              >
-                <div className="flex flex-col items-end leading-tight">
-                  <span>{fmtSpeed(c.tokensPerSec)}</span>
-                  <span className="text-[10px] text-muted-foreground">
-                    解 {fmtSpeed(c.decodeTokensPerSec)}
-                  </span>
-                </div>
-              </Hint>
+              {tokensUnknown ? (
+                <span className="inline-flex justify-end">
+                  <UnknownValue title="Token 用量未知，无法计算速度" />
+                </span>
+              ) : isRunning ? (
+                <EmptyDash />
+              ) : (
+                <Hint
+                  content={<CallBreakdown call={c} metric="speed" maxMs={maxDur} />}
+                  className={BREAKDOWN_CARD_CLASS}
+                  align="end"
+                  openDelay={160}
+                >
+                  <div className="flex flex-col items-end leading-tight">
+                    <span>{fmtSpeed(c.tokensPerSec)}</span>
+                    <span className="text-[10px] text-muted-foreground">
+                      解 {fmtSpeed(c.decodeTokensPerSec)}
+                    </span>
+                  </div>
+                </Hint>
+              )}
             </td>
             <td className={TD_NUM}>
               <EmptyDash />
             </td>
             <td className={TD_NUM}>
-              <Hint
-                content={<CallBreakdown call={c} metric="cost" maxMs={maxDur} />}
-                className={BREAKDOWN_CARD_CLASS}
-                align="end"
-                openDelay={180}
-              >
+              {tokensUnknown ? (
                 <span className="inline-flex justify-end">
-                  <SplitCost singleCost={c.cost} singleCurrency={c.currency} />
+                  <UnknownValue title="Token 用量未知，无法计算费用" />
                 </span>
-              </Hint>
+              ) : isRunning ? (
+                <EmptyDash />
+              ) : (
+                <Hint
+                  content={<CallBreakdown call={c} metric="cost" maxMs={maxDur} />}
+                  className={BREAKDOWN_CARD_CLASS}
+                  align="end"
+                  openDelay={180}
+                >
+                  <span className="inline-flex justify-end">
+                    <SplitCost singleCost={c.cost} singleCurrency={c.currency} />
+                  </span>
+                </Hint>
+              )}
             </td>
           </tr>
         );
@@ -894,6 +1158,7 @@ export function OthersBurstRow({
   expanded,
   onToggle,
   range,
+  dataScope,
   visible,
   refreshSec,
   showTime,
@@ -908,6 +1173,7 @@ export function OthersBurstRow({
   expanded: boolean;
   onToggle: () => void;
   range: Range;
+  dataScope: DataScope;
   visible: boolean;
   refreshSec: number;
   showTime: boolean;
@@ -918,8 +1184,15 @@ export function OthersBurstRow({
   setSpeedCellRef: (el: HTMLTableCellElement | null) => void;
   deltas?: FlyingDelta[];
 }) {
+  const { unknownCalls, allTokensUnknown } = burstUnknownState(burst);
+  const running = Math.max(0, burst.running ?? 0);
+  const allRunning = running > 0 && running >= burst.calls;
+  const clientName = shortClientName(burst.client);
+  const displayTitle = shortBurstTitle(burst);
   const totalTokens = burst.inputTokens + burst.outputTokens;
-  const otherModelCount = Math.max(0, burst.models.length - 1);
+  const models = mergeCanonicalModelStats(burst.models);
+  const primaryModel = models[0]?.modelId ?? normalizeModelKey(burst.primaryModel);
+  const otherModelCount = Math.max(0, models.length - 1);
   const clientColor = othersClientColor(burst.client);
   const primaryCur: CostCurrency = isCnyCurrency(burst.currency) ? "cny" : "usd";
   const span = fmtTimeSpan(burst.startedAt, burst.endedAt);
@@ -930,43 +1203,74 @@ export function OthersBurstRow({
         className={cn(TR_ROW, "cursor-pointer", expanded && "bg-accent/30")}
         onClick={onToggle}
       >
-        <td className={cn(TD_BASE, "max-w-0")}>
-          <div className="flex min-w-0 items-center gap-1.5">
-            <span className="inline-flex w-3 shrink-0 items-center text-muted-foreground">
-              {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-            </span>
-            <SourceDot source="others" active showTitle={false} className="shrink-0" />
-            <span
-              className="shrink-0 rounded bg-src-others-soft px-1.5 py-px font-mono text-[10px] font-medium text-src-others-text"
-              title={`${burst.client}${clientRoleLabel(burst.client) ? ` · ${clientRoleLabel(burst.client)}` : ""}`}
-            >
-              {burst.client}
-            </span>
-            <span
-              className="min-w-0 truncate text-[12.5px] font-semibold text-foreground"
-              title={`${burst.client} · ${burst.title}\n${span} · ${fmtNumber(burst.calls)} 次调用`}
-            >
-              {burst.title}
-            </span>
-            {!showTime && (
-              <span className="shrink-0 font-mono text-[10.5px] text-muted-foreground tabular-nums">
-                {span}
+        <td className={cn(TD_BASE, "max-w-0 overflow-hidden")}>
+          <div className="flex min-w-0 flex-col gap-0.5 overflow-hidden">
+            <div className="flex min-w-0 items-center gap-1.5 overflow-hidden">
+              <span className="inline-flex w-3 shrink-0 items-center text-muted-foreground">
+                {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
               </span>
-            )}
-            <Hint
-              className={BREAKDOWN_CARD_CLASS}
-              openDelay={160}
-              content={<BurstBreakdown burst={burst} metric="calls" />}
-            >
-              <span className="shrink-0 rounded-full bg-accent px-1.5 py-px text-[10px] text-muted-foreground tabular-nums transition-colors hover:text-foreground">
-                {fmtNumber(burst.calls)}
+              <SourceDot source="others" active showTitle={false} className="shrink-0" />
+              <span
+                className="max-w-[96px] shrink-0 truncate rounded bg-src-others-soft px-1.5 py-px font-mono text-[10px] font-medium text-src-others-text"
+                title={`${burst.client}${clientRoleLabel(burst.client) ? ` · ${clientRoleLabel(burst.client)}` : ""}`}
+              >
+                {clientName}
               </span>
-            </Hint>
-            {burst.errors > 0 && (
-              <span className="inline-flex shrink-0 items-center gap-1 text-[10px] text-danger tabular-nums">
-                <StatusDot kind="error" />
-                {burst.errors}
+              <span
+                className="min-w-0 flex-1 truncate text-[12.5px] font-semibold text-foreground"
+                title={`${burst.client} · ${burst.title}\n${span} · ${fmtNumber(burst.calls)} 次调用${
+                  running > 0 ? `\n${fmtNumber(running)} 条调用正在运行` : ""
+                }${
+                  unknownCalls > 0
+                    ? allTokensUnknown
+                      ? "\nToken 用量未知"
+                      : `\n另有 ${unknownCalls} 条调用 Token 用量未知`
+                    : ""
+                }`}
+              >
+                {displayTitle}
               </span>
+              {burst.benchmark && <BenchmarkTag />}
+              {!showTime && running === 0 && (
+                <span className="hidden shrink-0 font-mono text-[10.5px] text-muted-foreground tabular-nums 2xl:inline">
+                  {span}
+                </span>
+              )}
+              <Hint
+                className={BREAKDOWN_CARD_CLASS}
+                openDelay={160}
+                content={<BurstBreakdown burst={burst} metric="calls" />}
+              >
+                <span className="shrink-0 rounded-full bg-accent px-1.5 py-px text-[10px] text-muted-foreground tabular-nums transition-colors hover:text-foreground">
+                  {fmtNumber(burst.calls)}
+                </span>
+              </Hint>
+              {burst.errors > 0 && (
+                <span className="inline-flex shrink-0 items-center gap-1 text-[10px] text-danger tabular-nums">
+                  <StatusDot kind="error" />
+                  {burst.errors}
+                </span>
+              )}
+              {unknownCalls > 0 && !allTokensUnknown && (
+                <span
+                  className="shrink-0 rounded-full bg-accent px-1.5 py-px text-[9.5px] font-medium tabular-nums text-muted-foreground"
+                  title={`另有 ${unknownCalls} 条调用未返回 Token 用量；Token、费用与速度仅统计已知调用`}
+                >
+                  +{fmtNumber(unknownCalls)} 未知
+                </span>
+              )}
+            </div>
+            {running > 0 && (
+              <div
+                className="flex min-w-0 items-center gap-1.5 pl-[18px] text-[10px] leading-none text-clay"
+                title={`${fmtNumber(running)} 条调用正在运行`}
+              >
+                <StatusDot kind="running" />
+                <span className="shrink-0 font-medium">运行中</span>
+                <span className="truncate font-mono text-[9.5px] font-normal text-muted-foreground tabular-nums">
+                  开始于 {fmtClock(burst.startedAt).slice(0, 5)}
+                </span>
+              </div>
             )}
           </div>
         </td>
@@ -975,8 +1279,8 @@ export function OthersBurstRow({
             <TimeCellInline startedAt={burst.startedAt} compact={compactTime} />
           </td>
         )}
-        <td className={cn(TD_BASE, "max-w-0")}>
-          <div className="flex min-w-0 items-center gap-1">
+        <td className={cn(TD_BASE, "max-w-0 overflow-hidden")}>
+          <div className="flex min-w-0 items-center gap-1 overflow-hidden">
             <Hint
               className={BREAKDOWN_CARD_CLASS}
               openDelay={200}
@@ -984,7 +1288,7 @@ export function OthersBurstRow({
             >
               <span className="flex min-w-0 items-center gap-1">
                 <span className="inline-block max-w-full truncate rounded bg-accent/70 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
-                  {shortModelId(burst.primaryModel)}
+                  {shortModelId(primaryModel)}
                 </span>
                 {otherModelCount > 0 && (
                   <span className="shrink-0 rounded px-1 py-0.5 text-[10px] font-medium text-muted-foreground tabular-nums">
@@ -996,74 +1300,102 @@ export function OthersBurstRow({
           </div>
         </td>
         <td className={cn(TD_BASE, "text-center")}>
-          <Hint
-            content={<BurstBreakdown burst={burst} metric="ttft" />}
-            className={BREAKDOWN_CARD_CLASS}
-            align="end"
-            openDelay={180}
-          >
+          {allRunning ? (
             <span className="flex w-full justify-center">
-              <TtftPill ms={burst.avgTtftMs} />
+              <EmptyDash />
             </span>
-          </Hint>
+          ) : (
+            <Hint
+              content={<BurstBreakdown burst={burst} metric="ttft" />}
+              className={BREAKDOWN_CARD_CLASS}
+              align="end"
+              openDelay={180}
+            >
+              <span className="flex w-full justify-center">
+                <TtftPill ms={burst.avgTtftMs} />
+              </span>
+            </Hint>
+          )}
         </td>
         <td className={cn(TD_BASE, "text-center")}>
-          <Hint
-            content={<BurstBreakdown burst={burst} metric="hit" />}
-            className={BREAKDOWN_CARD_CLASS}
-            align="end"
-            openDelay={180}
-          >
+          {allRunning ? (
             <span className="flex w-full justify-center">
-              <HitRatePill
-                read={burst.cacheReadTokens}
-                input={burst.inputTokens}
-                write={burst.cacheCreateTokens}
-              />
+              <EmptyDash />
             </span>
-          </Hint>
+          ) : (
+            <Hint
+              content={<BurstBreakdown burst={burst} metric="hit" />}
+              className={BREAKDOWN_CARD_CLASS}
+              align="end"
+              openDelay={180}
+            >
+              <span className="flex w-full justify-center">
+                <HitRatePill
+                  read={burst.cacheReadTokens}
+                  input={burst.inputTokens}
+                  write={burst.cacheCreateTokens}
+                />
+              </span>
+            </Hint>
+          )}
         </td>
         <td ref={setTokenCellRef} className={TD_NUM}>
-          <Hint
-            content={<BurstBreakdown burst={burst} metric="tokens" />}
-            className={BREAKDOWN_CARD_CLASS}
-            align="end"
-            openDelay={160}
-          >
-            <div className="flex w-full flex-col items-end gap-1">
-              <OdometerTokens
-                key={`ob:${burst.id}:${scopeKey}`}
-                value={totalTokens}
-                accentColor={clientColor}
-                rollDelayMs={380}
-              />
-              <StackBar
-                segments={[
-                  { value: burst.cacheReadTokens, color: clientColor },
-                  { value: Math.max(burst.inputTokens - burst.cacheReadTokens, 0), color: "var(--cds-gray-350)" },
-                  { value: burst.outputTokens, color: "var(--cds-gray-500)" },
-                ]}
-                max={maxTotal}
-                showTitle={false}
-                className="w-full"
-              />
-            </div>
-          </Hint>
+          {allTokensUnknown ? (
+            <span className="inline-flex justify-end">
+              <UnknownValue title={`${unknownCalls} 条调用未返回 Token 用量，无法统计 Tokens`} />
+            </span>
+          ) : allRunning ? (
+            <EmptyDash />
+          ) : (
+            <Hint
+              content={<BurstBreakdown burst={burst} metric="tokens" />}
+              className={BREAKDOWN_CARD_CLASS}
+              align="end"
+              openDelay={160}
+            >
+              <div className="flex w-full flex-col items-end gap-1">
+                <OdometerTokens
+                  key={`ob:${burst.id}:${scopeKey}`}
+                  value={totalTokens}
+                  accentColor={clientColor}
+                  rollDelayMs={380}
+                />
+                <StackBar
+                  segments={[
+                    { value: burst.cacheReadTokens, color: clientColor },
+                    { value: Math.max(burst.inputTokens - burst.cacheReadTokens, 0), color: "var(--cds-gray-350)" },
+                    { value: burst.outputTokens, color: "var(--cds-gray-500)" },
+                  ]}
+                  max={maxTotal}
+                  showTitle={false}
+                  className="w-full"
+                />
+              </div>
+            </Hint>
+          )}
         </td>
         <td ref={setSpeedCellRef} className={cn(TD_NUM, "relative overflow-visible")}>
-          <Hint
-            content={<BurstBreakdown burst={burst} metric="speed" />}
-            className={BREAKDOWN_CARD_CLASS}
-            align="end"
-            openDelay={160}
-          >
-            <div className="flex flex-col items-end leading-tight">
-              <span>{fmtSpeed(burst.tokensPerSec)}</span>
-              <span className="text-[10px] text-muted-foreground">
-                解 {fmtSpeed(burst.decodeTokensPerSec)}
-              </span>
-            </div>
-          </Hint>
+          {allTokensUnknown ? (
+            <span className="inline-flex justify-end">
+              <UnknownValue title={`${unknownCalls} 条调用 Token 用量未知，无法计算速度`} />
+            </span>
+          ) : allRunning ? (
+            <EmptyDash />
+          ) : (
+            <Hint
+              content={<BurstBreakdown burst={burst} metric="speed" />}
+              className={BREAKDOWN_CARD_CLASS}
+              align="end"
+              openDelay={160}
+            >
+              <div className="flex flex-col items-end leading-tight">
+                <span>{fmtSpeed(burst.tokensPerSec)}</span>
+                <span className="text-[10px] text-muted-foreground">
+                  解 {fmtSpeed(burst.decodeTokensPerSec)}
+                </span>
+              </div>
+            </Hint>
+          )}
           {deltas?.map((fd) => (
             <span
               key={fd.id}
@@ -1083,7 +1415,13 @@ export function OthersBurstRow({
           ))}
         </td>
         <td className={TD_NUM}>
-          {burst.flowTokensPerSec != null ? (
+          {allTokensUnknown ? (
+            <span className="inline-flex justify-end">
+              <UnknownValue title={`${unknownCalls} 条调用 Token 用量未知，无法计算流速`} />
+            </span>
+          ) : allRunning ? (
+            <EmptyDash />
+          ) : burst.flowTokensPerSec != null ? (
             <Hint
               content={<BurstBreakdown burst={burst} metric="flow" />}
               className={BREAKDOWN_CARD_CLASS}
@@ -1104,16 +1442,24 @@ export function OthersBurstRow({
           )}
         </td>
         <td className={TD_NUM}>
-          <Hint
-            content={<BurstBreakdown burst={burst} metric="cost" />}
-            className={BREAKDOWN_CARD_CLASS}
-            align="end"
-            openDelay={180}
-          >
+          {allTokensUnknown ? (
             <span className="inline-flex justify-end">
-              <SplitCost usd={burst.costUsd} cny={burst.costCny} primary={primaryCur} />
+              <UnknownValue title={`${unknownCalls} 条调用 Token 用量未知，无法计算费用`} />
             </span>
-          </Hint>
+          ) : allRunning ? (
+            <EmptyDash />
+          ) : (
+            <Hint
+              content={<BurstBreakdown burst={burst} metric="cost" />}
+              className={BREAKDOWN_CARD_CLASS}
+              align="end"
+              openDelay={180}
+            >
+              <span className="inline-flex justify-end">
+                <SplitCost usd={burst.costUsd} cny={burst.costCny} primary={primaryCur} />
+              </span>
+            </Hint>
+          )}
         </td>
       </tr>
 
@@ -1121,6 +1467,7 @@ export function OthersBurstRow({
         <OthersBurstSteps
           burst={burst}
           range={range}
+          dataScope={dataScope}
           visible={visible}
           refreshSec={refreshSec}
           showTime={showTime}

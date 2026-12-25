@@ -303,6 +303,93 @@ fn incremental_append_reads_only_new_lines() {
 }
 
 #[test]
+fn incremental_rename_survives_later_last_prompt_and_reconciles_old_index() {
+    let dir = temp_dir("rename-incremental");
+    let root = dir.join("projects");
+    let db = dir.join("index.sqlite");
+    let path = root.join("proj").join("sess-rename.jsonl");
+    write_lines(
+        &path,
+        &[
+            user("2026-11-01T18:00:00.000Z", "sess-rename", "旧提示词"),
+            assistant(
+                "2026-11-01T18:00:01.000Z",
+                "sess-rename",
+                "msg_1",
+                "req_1",
+                "ref_1",
+                0,
+                json!([{ "type": "text", "text": "a1" }]),
+                None,
+            ),
+        ],
+    );
+    let mut indexer = ClaudeIndexer::new(root.clone(), db.clone());
+    indexer.min_interval = Duration::ZERO;
+    indexer.ensure_fresh(true).unwrap();
+    let read_title = |db: &Path| -> String {
+        Connection::open(db)
+            .unwrap()
+            .query_row(
+                "SELECT title FROM claude_session WHERE id='sess-rename'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(read_title(&db), "旧提示词");
+
+    // 先追加用户改名，再单独追加一条 last-prompt（Claude Code 每轮都会写）。
+    append_lines(
+        &path,
+        &[json!({
+            "type": "custom-title",
+            "sessionId": "sess-rename",
+            "customTitle": "用户改名"
+        })],
+    );
+    indexer.ensure_fresh(false).unwrap();
+    assert_eq!(read_title(&db), "用户改名");
+
+    append_lines(
+        &path,
+        &[json!({
+            "type": "last-prompt",
+            "timestamp": "2026-11-01T18:01:00.000Z",
+            "sessionId": "sess-rename",
+            "lastPrompt": "下一轮很长的用户提示词"
+        })],
+    );
+    indexer.ensure_fresh(false).unwrap();
+    assert_eq!(
+        read_title(&db),
+        "用户改名",
+        "增量 last-prompt 不得覆盖已落库的 custom-title"
+    );
+
+    // 模拟修复前的旧索引：标题被 last-prompt 覆盖且没有 title_sync_version。
+    {
+        let conn = Connection::open(&db).unwrap();
+        conn.execute(
+            "UPDATE claude_session SET title='旧提示词' WHERE id='sess-rename'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "DELETE FROM claude_meta WHERE key='title_sync_version'",
+            [],
+        )
+        .unwrap();
+    }
+    let before = indexer.data_version();
+    indexer.ensure_fresh(false).unwrap();
+    assert_eq!(read_title(&db), "用户改名");
+    assert!(indexer.data_version() > before, "title reconciliation must bump data_version");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn subagent_file_gets_parent_and_agent() {
     let dir = temp_dir("subagent");
     let root = dir.join("projects");

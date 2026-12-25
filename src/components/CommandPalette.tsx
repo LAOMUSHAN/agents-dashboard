@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowRight, Search, X } from "lucide-react";
-import type { ModelStat, ProjectStat, SourceFilter } from "../../shared/types";
+import type { DataScope, ModelStat, ProjectStat, SourceFilter } from "../../shared/types";
 import type { RequestLogDrillFilter } from "./RequestLog";
 import { SOURCE_ORDER, sourceLabel } from "@/lib/sourceRegistry";
 import { cn } from "@/lib/utils";
@@ -22,6 +22,8 @@ export function CommandPalette({
   unpricedCount,
   onSwitchTab,
   onSwitchSource,
+  dataScope,
+  onSwitchDataScope,
   onDrillToLog,
   onOpenUnpriced,
 }: {
@@ -33,6 +35,8 @@ export function CommandPalette({
   unpricedCount: number;
   onSwitchTab: (tab: "overview" | "breakdown" | "health" | "log" | "settings") => void;
   onSwitchSource: (s: SourceFilter) => void;
+  dataScope: DataScope;
+  onSwitchDataScope: (scope: DataScope) => void;
   onDrillToLog: (f: RequestLogDrillFilter) => void;
   onOpenUnpriced: (modelId?: string) => void;
 }) {
@@ -74,6 +78,30 @@ export function CommandPalette({
       { id: "tab-log", group: "页面", label: "请求日志", hint: "实时会话明细", run: () => onSwitchTab("log") },
       { id: "tab-health", group: "页面", label: "健康与性能", hint: "错误 / 延迟 / 工具", run: () => onSwitchTab("health") },
       { id: "tab-settings", group: "页面", label: "设置", hint: "总览模块与模型单价", run: () => onSwitchTab("settings") },
+    );
+
+    list.push(
+      {
+        id: "datascope-all",
+        group: "数据范围",
+        label: "全部数据（日常 + benchmark）",
+        hint: dataScope === "all" ? "all · 当前" : "all",
+        run: () => onSwitchDataScope("all"),
+      },
+      {
+        id: "datascope-benchmark",
+        group: "数据范围",
+        label: "只看 benchmark 调用",
+        hint: dataScope === "benchmark" ? "benchmark · 当前" : "benchmark",
+        run: () => onSwitchDataScope("benchmark"),
+      },
+      {
+        id: "datascope-native",
+        group: "数据范围",
+        label: "只看原生调用",
+        hint: dataScope === "native" ? "native · 当前" : "native",
+        run: () => onSwitchDataScope("native"),
+      },
     );
 
     list.push({
@@ -131,6 +159,8 @@ export function CommandPalette({
     projects,
     onSwitchTab,
     onSwitchSource,
+    dataScope,
+    onSwitchDataScope,
     onDrillToLog,
     onOpenUnpriced,
   ]);
@@ -191,7 +221,7 @@ export function CommandPalette({
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="跳转页面、数据源、模型、项目或运行中对话… (Esc 关闭)"
+            placeholder="跳转页面、数据范围、数据源、模型、项目或运行中对话… (Esc 关闭)"
             className="min-w-0 flex-1 bg-transparent text-[13px] text-foreground placeholder:text-muted-foreground/70 focus:outline-none"
           />
           <button

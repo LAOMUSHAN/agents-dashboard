@@ -1,5 +1,6 @@
 mod analytics;
 mod antigravity;
+mod bench;
 mod claude;
 mod codex;
 mod db;
@@ -50,6 +51,8 @@ pub struct Inner {
     mimo: Mutex<mimo::MimoIndexer>,
     /// Others 索引器（外部调用：NAS wb-proxy usage + SayIt 助手会话 + 历史 seed）
     others: Mutex<others::OthersIndexer>,
+    /// AI Bench 隔离评测索引器（bench_* 表 + Others 外部调用表；只在查询时按需扫描）
+    bench: Mutex<bench::BenchIndexer>,
     /// ZCode 早期用量索引器；读同一个 zcode 库，共用同一个可重建的索引库
     zcode_history: Mutex<zcode_history::ZcodeHistoryIndexer>,
     /// ZCode 实时库增量镜像器；将 zc.session/model_usage/tool_usage 同步至紧凑索引库
@@ -89,6 +92,7 @@ impl AppState {
         self.ensure_mimo(false);
         self.ensure_others(false);
         self.ensure_zcode_history(false);
+        self.ensure_bench(false);
         self.query_conn(SourceFilter::All).map_err(|e| e.to_string())
     }
 }
@@ -196,6 +200,63 @@ impl Inner {
         }
     }
 
+    /// AI Bench 索引器：只在查询时工作；隐藏到托盘时只返回缓存统计，不扫 D:\ai-bench。
+    fn ensure_bench(&self, full: bool) -> bench::BenchIndexStats {
+        let mut indexer = self.bench.lock().expect("bench index mutex poisoned");
+        if !self.visible.load(Ordering::Relaxed) {
+            return indexer
+                .stats()
+                .unwrap_or_else(|e| bench::BenchIndexStats::error(e.to_string()));
+        }
+        match indexer.ensure_fresh(full) {
+            Ok(stats) => stats,
+            Err(e) => bench::BenchIndexStats::error(e.to_string()),
+        }
+    }
+
+    fn apply_bench_versions(
+        &self,
+        versions: &mut [u64; analytics::PART_COUNT],
+        data_scope: types::DataScope,
+    ) {
+        if !data_scope.includes_benchmark() {
+            return;
+        }
+        let indexer = self.bench.lock().expect("bench index mutex poisoned");
+        let mix = |a: u64, b: u64| -> u64 {
+            a.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add(b.rotate_left(17))
+                ^ 0xA5A5_5A5A_9696_6969
+        };
+        let dsh = indexer.data_version_for_source(sources::SourceId::Dsh);
+        let claude = indexer.data_version_for_source(sources::SourceId::Claude);
+        let codex = indexer.data_version_for_source(sources::SourceId::Codex);
+        let ag = indexer.data_version_for_source(sources::SourceId::Antigravity);
+        let zcode = indexer.data_version_for_source(sources::SourceId::Zcode);
+        let others_v = indexer.data_version_for_source(sources::SourceId::Others);
+        versions[analytics::PartId::Dsh as usize] = mix(versions[analytics::PartId::Dsh as usize], dsh);
+        versions[analytics::PartId::Claude as usize] =
+            mix(versions[analytics::PartId::Claude as usize], claude);
+        versions[analytics::PartId::Codex as usize] =
+            mix(versions[analytics::PartId::Codex as usize], codex);
+        versions[analytics::PartId::Antigravity as usize] =
+            mix(versions[analytics::PartId::Antigravity as usize], ag);
+        versions[analytics::PartId::ZcodeHistory as usize] =
+            mix(versions[analytics::PartId::ZcodeHistory as usize], zcode);
+        versions[analytics::PartId::Others as usize] =
+            mix(versions[analytics::PartId::Others as usize], others_v);
+    }
+
+    fn current_bench_live(&self, data_scope: types::DataScope) -> bench::BenchLiveSnapshot {
+        if !data_scope.includes_benchmark() {
+            return bench::BenchLiveSnapshot::default();
+        }
+        self.bench
+            .lock()
+            .map(|g| g.live_snapshot())
+            .unwrap_or_default()
+    }
+
     /// ZCode 早期用量索引器：同样只在查询时工作，隐藏到托盘时不读源库。
     fn ensure_zcode_history(&self, full: bool) -> (zcode_history::IndexStats, u64) {
         let mut indexer = self
@@ -284,11 +345,13 @@ impl Inner {
         &self,
         filter: SourceFilter,
         sync_others: bool,
+        data_scope: types::DataScope,
     ) -> (
         [u64; analytics::PART_COUNT],
         antigravity::AgLiveSnapshot,
         hermes::HermesLiveSnapshot,
         zcode_live::ZcodeLiveSnapshot,
+        bench::BenchLiveSnapshot,
     ) {
         let inc_zc = filter.includes(sources::SourceId::Zcode);
         let inc_cx = filter.includes(sources::SourceId::Codex);
@@ -298,9 +361,31 @@ impl Inner {
         let inc_hm = filter.includes(sources::SourceId::Hermes);
         let inc_mm = filter.includes(sources::SourceId::Mimo);
         let inc_ot = filter.includes(sources::SourceId::Others);
+        let inc_bench = data_scope.includes_benchmark();
+        let native_live = data_scope.includes_native();
 
-        let (zc_ver, dsh_ver, claude_ver, codex_ver, ag_live, hm_live, mimo_ver, others_ver) =
-            std::thread::scope(|s| {
+        let (
+            zc_ver,
+            dsh_ver,
+            claude_ver,
+            codex_ver,
+            ag_live,
+            hm_live,
+            mimo_ver,
+            others_ver,
+            bench_live,
+        ) = std::thread::scope(|s| {
+                let h_bench = s.spawn(|| {
+                    if inc_bench {
+                        let _ = self.ensure_bench(false);
+                        self.bench
+                            .lock()
+                            .map(|g| g.live_snapshot())
+                            .unwrap_or_default()
+                    } else {
+                        bench::BenchLiveSnapshot::default()
+                    }
+                });
                 let h_zl = s.spawn(|| {
                     if inc_zc {
                         self.ensure_zcode_live(false).1
@@ -327,14 +412,14 @@ impl Inner {
                     self.codex.lock().map(|g| g.data_version()).unwrap_or(1)
                 });
                 let h_ag = s.spawn(|| {
-                    if inc_ag {
+                    if inc_ag && native_live {
                         self.poll_antigravity_live()
                     } else {
                         antigravity::AgLiveSnapshot::default()
                     }
                 });
                 let h_hm = s.spawn(|| {
-                    if inc_hm {
+                    if inc_hm && native_live {
                         self.poll_hermes_live()
                     } else {
                         hermes::HermesLiveSnapshot::default()
@@ -363,6 +448,7 @@ impl Inner {
                     h_hm.join().unwrap_or_default(),
                     h_mm.join().unwrap_or(1),
                     h_ot.join().unwrap_or(1),
+                    h_bench.join().unwrap_or_default(),
                 )
             });
 
@@ -388,16 +474,21 @@ impl Inner {
             .unwrap_or(1);
         versions[analytics::PartId::Mimo as usize] = mimo_ver;
         versions[analytics::PartId::Others as usize] = others_ver;
-        let zc_live = if inc_zc {
+        self.apply_bench_versions(&mut versions, data_scope);
+        let zc_live = if inc_zc && native_live {
             self.poll_zcode_live_snapshot()
         } else {
             zcode_live::ZcodeLiveSnapshot::default()
         };
-        (versions, ag_live, hm_live, zc_live)
+        (versions, ag_live, hm_live, zc_live, bench_live)
     }
 
-    /// 并行执行全部 8 个索引器的增量检查，返回各分区最新版本号与源状态。
-    fn sync_all_sources(&self, full: bool) -> ([u64; analytics::PART_COUNT], Vec<SourceStatus>) {
+    /// 并行执行全部 8 个索引器（以及按需 Bench）的增量检查，返回各分区最新版本号与源状态。
+    fn sync_all_sources(
+        &self,
+        full: bool,
+        data_scope: types::DataScope,
+    ) -> ([u64; analytics::PART_COUNT], Vec<SourceStatus>) {
         let (
             (zc_avail, zc_ver),
             (_zh_stats, zh_ver),
@@ -409,6 +500,11 @@ impl Inner {
             (mimo_stats, mimo_ver),
             (others_stats, others_ver),
         ) = std::thread::scope(|s| {
+            let h_bench = s.spawn(|| {
+                if data_scope.includes_benchmark() {
+                    let _ = self.ensure_bench(full);
+                }
+            });
             let h_zl = s.spawn(|| self.ensure_zcode_live(full));
             let h_zh = s.spawn(|| self.ensure_zcode_history(full));
             let h_dsh = s.spawn(|| {
@@ -446,6 +542,7 @@ impl Inner {
                 let v = self.others.lock().map(|g| g.data_version()).unwrap_or(1);
                 (st, v)
             });
+            let _ = h_bench.join();
             (
                 h_zl.join().unwrap_or((self.zcode_path.exists(), 1)),
                 h_zh.join()
@@ -478,6 +575,7 @@ impl Inner {
         versions[analytics::PartId::Hermes as usize] = hermes_ver;
         versions[analytics::PartId::Mimo as usize] = mimo_ver;
         versions[analytics::PartId::Others as usize] = others_ver;
+        self.apply_bench_versions(&mut versions, data_scope);
 
         let mut statuses = self.source_statuses(
             &codex_stats,
@@ -603,6 +701,26 @@ impl Inner {
         names.insert("ot:workbuddy".to_string(), "WorkBuddy".to_string());
         names.insert("ot:dashscope".to_string(), "DashScope".to_string());
         names.insert("ot:commandcode".to_string(), "CommandCode".to_string());
+        // AI Bench 遥测沿用上游 proxy 的 channel 名作为 provider_id；按源前缀补可读名称。
+        let bench_channels = [
+            ("workbuddy-relay-openai", "WorkBuddy Relay · OpenAI"),
+            ("workbuddy-relay-anthropic-converted", "WorkBuddy Relay · Anthropic"),
+            ("workbuddy-relay-responses", "WorkBuddy Relay · Responses"),
+            ("workbuddy_openai", "WorkBuddy Relay · OpenAI"),
+            ("workbuddy_anthropic", "WorkBuddy Relay · Anthropic"),
+            ("workbuddy_responses", "WorkBuddy Relay · Responses"),
+            ("workbuddy", "WorkBuddy"),
+            ("doubao-cloud", "豆包工作"),
+            ("bench-unknown", "Benchmark (未记录)"),
+            ("antigravity-cloud", "Antigravity Cloud"),
+        ];
+        for prefix in ["zc", "dsh", "cc", "cx", "ag", "ot"] {
+            for (id, label) in bench_channels {
+                names
+                    .entry(format!("{prefix}:{id}"))
+                    .or_insert_with(|| label.to_string());
+            }
+        }
         names
     }
 
@@ -615,12 +733,27 @@ impl Inner {
         filter: SourceFilter,
         rate_window_sec: Option<i64>,
         rate_window_auto: bool,
+        data_scope: types::DataScope,
     ) -> Result<types::DashboardPayload, AppError> {
-        let (versions, sources) = self.sync_all_sources(false);
+        let (versions, sources) = self.sync_all_sources(false, data_scope);
+        let bench_live = self.current_bench_live(data_scope);
         let delegations = self.ensure_delegations();
-        let ag_live = self.poll_antigravity_live();
-        let hm_live = self.poll_hermes_live();
-        let zc_live = self.poll_zcode_live_snapshot();
+        let native_live = data_scope.includes_native();
+        let ag_live = if native_live {
+            self.poll_antigravity_live()
+        } else {
+            antigravity::AgLiveSnapshot::default()
+        };
+        let hm_live = if native_live {
+            self.poll_hermes_live()
+        } else {
+            hermes::HermesLiveSnapshot::default()
+        };
+        let zc_live = if native_live {
+            self.poll_zcode_live_snapshot()
+        } else {
+            zcode_live::ZcodeLiveSnapshot::default()
+        };
         let names = self.provider_names();
         let rate_window = rate_window_sec.map(|s| s.clamp(1, 86_400));
         // 窗口终点与面板查询同一时刻，避免速度指标比面板早/晚一个刷新周期
@@ -672,11 +805,12 @@ impl Inner {
             .analytics
             .lock()
             .expect("analytics engine mutex poisoned");
-        engine.sync_partitions(&self.index_path, versions)?;
+        engine.sync_partitions(&self.index_path, versions, data_scope)?;
         engine.set_delegations(delegations);
         engine.set_ag_live(ag_live);
         engine.set_hm_live(hm_live);
         engine.set_zc_live(zc_live);
+        engine.set_bench_live(bench_live);
         let effective_rate_window = match rate_window {
             Some(w) if rate_window_auto => {
                 Some(engine.suggest_rate_window_sec(filter, w.max(30), 180, rate_now))
@@ -687,6 +821,7 @@ impl Inner {
             versions,
             range,
             filter,
+            data_scope,
             &self.pricing_path,
             &names,
             effective_rate_window,
@@ -703,18 +838,21 @@ impl Inner {
         filter: SourceFilter,
         rate_window_sec: Option<i64>,
         rate_window_auto: bool,
+        data_scope: types::DataScope,
     ) -> Result<types::LiveStatePayload, AppError> {
-        let (versions, ag_live, hm_live, zc_live) = self.sync_live_sources(filter, false);
+        let (versions, ag_live, hm_live, zc_live, bench_live) =
+            self.sync_live_sources(filter, false, data_scope);
         let delegations = self.ensure_delegations();
         let mut engine = self
             .analytics
             .lock()
             .expect("analytics engine mutex poisoned");
-        engine.sync_partitions(&self.index_path, versions)?;
+        engine.sync_partitions(&self.index_path, versions, data_scope)?;
         engine.set_delegations(delegations);
         engine.set_ag_live(ag_live);
         engine.set_hm_live(hm_live);
         engine.set_zc_live(zc_live);
+        engine.set_bench_live(bench_live);
         let now = queries::now_ms();
         let rate_window = rate_window_sec.map(|s| s.clamp(1, 86_400));
         let effective_rate_window = match rate_window {
@@ -742,12 +880,14 @@ async fn get_dashboard(
     source: Option<SourceFilter>,
     rate_window_sec: Option<i64>,
     rate_window_auto: Option<bool>,
+    data_scope: Option<types::DataScope>,
 ) -> Result<types::DashboardPayload, AppError> {
     let inner = state.inner.clone();
     let filter = source.unwrap_or_default();
     let auto = rate_window_auto.unwrap_or(false);
+    let data_scope = data_scope.unwrap_or_default();
     tauri::async_runtime::spawn_blocking(move || {
-        inner.query_dashboard(&range, filter, rate_window_sec, auto)
+        inner.query_dashboard(&range, filter, rate_window_sec, auto, data_scope)
     })
     .await
     .map_err(|e| AppError::Task(e.to_string()))?
@@ -758,12 +898,18 @@ async fn get_dashboard(
 async fn get_others_summary(
     state: tauri::State<'_, AppState>,
     range: types::Range,
+    data_scope: Option<types::DataScope>,
 ) -> Result<others::OthersSummaryPayload, AppError> {
     let inner = state.inner.clone();
+    let data_scope = data_scope.unwrap_or_default();
     tauri::async_runtime::spawn_blocking(move || {
         let _ = inner.ensure_others(false);
+        if data_scope.includes_benchmark() {
+            let _ = inner.ensure_bench(false);
+        }
         let conn = unified::open_index_query(&inner.index_path, SourceFilter::Others)?;
-        others::query_others_summary(&conn, &range).map_err(|e| AppError::Task(e.to_string()))
+        others::query_others_summary(&conn, &range, data_scope)
+            .map_err(|e| AppError::Task(e.to_string()))
     })
     .await
     .map_err(|e| AppError::Task(e.to_string()))?
@@ -777,10 +923,15 @@ async fn get_others_bursts(
     page: i64,
     page_size: i64,
     filters: Option<others::OthersBurstFilters>,
+    data_scope: Option<types::DataScope>,
 ) -> Result<others::OthersBurstsPayload, AppError> {
     let inner = state.inner.clone();
+    let data_scope = data_scope.unwrap_or_default();
     tauri::async_runtime::spawn_blocking(move || {
         let _ = inner.ensure_others(false);
+        if data_scope.includes_benchmark() {
+            let _ = inner.ensure_bench(false);
+        }
         let conn = unified::open_index_query(&inner.index_path, SourceFilter::Others)?;
         others::query_others_bursts(
             &conn,
@@ -789,6 +940,7 @@ async fn get_others_bursts(
             page_size,
             filters.as_ref(),
             &inner.pricing_path,
+            data_scope,
         )
         .map_err(|e| AppError::Task(e.to_string()))
     })
@@ -805,10 +957,15 @@ async fn get_others_burst_calls(
     session_id: Option<String>,
     from_ms: i64,
     to_ms: i64,
+    data_scope: Option<types::DataScope>,
 ) -> Result<Vec<others::OthersCall>, AppError> {
     let inner = state.inner.clone();
+    let data_scope = data_scope.unwrap_or_default();
     tauri::async_runtime::spawn_blocking(move || {
         let _ = inner.ensure_others(false);
+        if data_scope.includes_benchmark() {
+            let _ = inner.ensure_bench(false);
+        }
         let conn = unified::open_index_query(&inner.index_path, SourceFilter::Others)?;
         others::query_others_burst_calls(
             &conn,
@@ -818,6 +975,7 @@ async fn get_others_burst_calls(
             from_ms,
             to_ms,
             &inner.pricing_path,
+            data_scope,
         )
         .map_err(|e| AppError::Task(e.to_string()))
     })
@@ -826,9 +984,16 @@ async fn get_others_burst_calls(
 }
 
 #[tauri::command]
-fn get_summary(state: tauri::State<AppState>, range: types::Range) -> Result<types::Summary, String> {
-    let conn = state.conn()?;
-    queries::get_summary(&conn, &range, &state.pricing_path).map_err(|e| e.to_string())
+fn get_summary(
+    state: tauri::State<AppState>,
+    range: types::Range,
+    data_scope: Option<types::DataScope>,
+) -> Result<types::Summary, String> {
+    let scope = data_scope.unwrap_or_default();
+    state
+        .query_dashboard(&range, SourceFilter::All, None, false, scope)
+        .map(|p| p.summary)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -837,16 +1002,18 @@ async fn get_trend(
     range: types::Range,
     source: Option<SourceFilter>,
     granularity: Option<types::TrendGranularity>,
+    data_scope: Option<types::DataScope>,
 ) -> Result<Vec<types::TrendPoint>, AppError> {
     let inner = state.inner.clone();
     let filter = source.unwrap_or_default();
+    let data_scope = data_scope.unwrap_or_default();
     tauri::async_runtime::spawn_blocking(move || {
-        let (versions, _) = inner.sync_all_sources(false);
+        let (versions, _) = inner.sync_all_sources(false, data_scope);
         let mut engine = inner
             .analytics
             .lock()
             .expect("analytics engine mutex poisoned");
-        engine.sync_partitions(&inner.index_path, versions)?;
+        engine.sync_partitions(&inner.index_path, versions, data_scope)?;
         Ok(engine.query_trend(&range, filter, &inner.pricing_path, granularity))
     })
     .await
@@ -859,16 +1026,18 @@ async fn get_trend_by_model(
     range: types::Range,
     source: Option<SourceFilter>,
     granularity: Option<types::TrendGranularity>,
+    data_scope: Option<types::DataScope>,
 ) -> Result<Vec<types::ModelTrendPoint>, AppError> {
     let inner = state.inner.clone();
     let filter = source.unwrap_or_default();
+    let data_scope = data_scope.unwrap_or_default();
     tauri::async_runtime::spawn_blocking(move || {
-        let (versions, _) = inner.sync_all_sources(false);
+        let (versions, _) = inner.sync_all_sources(false, data_scope);
         let mut engine = inner
             .analytics
             .lock()
             .expect("analytics engine mutex poisoned");
-        engine.sync_partitions(&inner.index_path, versions)?;
+        engine.sync_partitions(&inner.index_path, versions, data_scope)?;
         Ok(engine.query_trend_by_model(&range, filter, &inner.pricing_path, granularity))
     })
     .await
@@ -881,16 +1050,18 @@ async fn get_trend_by_provider(
     range: types::Range,
     source: Option<SourceFilter>,
     granularity: Option<types::TrendGranularity>,
+    data_scope: Option<types::DataScope>,
 ) -> Result<Vec<types::ProviderTrendPoint>, AppError> {
     let inner = state.inner.clone();
     let filter = source.unwrap_or_default();
+    let data_scope = data_scope.unwrap_or_default();
     tauri::async_runtime::spawn_blocking(move || {
-        let (versions, _) = inner.sync_all_sources(false);
+        let (versions, _) = inner.sync_all_sources(false, data_scope);
         let mut engine = inner
             .analytics
             .lock()
             .expect("analytics engine mutex poisoned");
-        engine.sync_partitions(&inner.index_path, versions)?;
+        engine.sync_partitions(&inner.index_path, versions, data_scope)?;
         Ok(engine.query_trend_by_provider(&range, filter, &inner.pricing_path, granularity))
     })
     .await
@@ -898,49 +1069,68 @@ async fn get_trend_by_provider(
 }
 
 #[tauri::command]
-async fn get_models(
-    state: tauri::State<'_, AppState>,
+fn get_models(
+    state: tauri::State<AppState>,
     range: types::Range,
-) -> Result<Vec<types::ModelStat>, AppError> {
-    let inner = state.inner.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        inner.ensure_dsh(false);
-        inner.ensure_claude(false);
-        inner.ensure_antigravity(false);
-        inner.ensure_codex(false);
-        inner.ensure_hermes(false);
-        inner.ensure_mimo(false);
-        inner.ensure_zcode_history(false);
-        let conn = inner.query_conn(SourceFilter::All)?;
-        queries::get_model_stats(&conn, &range, &inner.pricing_path).map_err(AppError::from)
-    })
-    .await
-    .map_err(|e| AppError::Task(e.to_string()))?
+    data_scope: Option<types::DataScope>,
+) -> Result<Vec<types::ModelStat>, String> {
+    let scope = data_scope.unwrap_or_default();
+    state
+        .query_dashboard(&range, SourceFilter::All, None, false, scope)
+        .map(|p| p.models)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn get_agents(state: tauri::State<AppState>, range: types::Range) -> Result<Vec<types::AgentStat>, String> {
-    let conn = state.conn()?;
-    queries::get_agent_stats(&conn, &range).map_err(|e| e.to_string())
+fn get_agents(
+    state: tauri::State<AppState>,
+    range: types::Range,
+    data_scope: Option<types::DataScope>,
+) -> Result<Vec<types::AgentStat>, String> {
+    let scope = data_scope.unwrap_or_default();
+    state
+        .query_dashboard(&range, SourceFilter::All, None, false, scope)
+        .map(|p| p.agents)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn get_monthly_trend(state: tauri::State<AppState>, range: types::Range) -> Result<Vec<types::MonthPoint>, String> {
-    let conn = state.conn()?;
-    queries::get_monthly_trend(&conn, &range, &state.pricing_path).map_err(|e| e.to_string())
+fn get_monthly_trend(
+    state: tauri::State<AppState>,
+    range: types::Range,
+    data_scope: Option<types::DataScope>,
+) -> Result<Vec<types::MonthPoint>, String> {
+    let scope = data_scope.unwrap_or_default();
+    state
+        .query_dashboard(&range, SourceFilter::All, None, false, scope)
+        .map(|p| p.monthly_trend)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn get_projects(state: tauri::State<AppState>, range: types::Range) -> Result<Vec<types::ProjectStat>, String> {
-    let conn = state.conn()?;
-    queries::get_project_stats(&conn, &range, &state.pricing_path).map_err(|e| e.to_string())
+fn get_projects(
+    state: tauri::State<AppState>,
+    range: types::Range,
+    data_scope: Option<types::DataScope>,
+) -> Result<Vec<types::ProjectStat>, String> {
+    let scope = data_scope.unwrap_or_default();
+    state
+        .query_dashboard(&range, SourceFilter::All, None, false, scope)
+        .map(|p| p.projects)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn get_providers(state: tauri::State<AppState>, range: types::Range) -> Result<Vec<types::ProviderStat>, String> {
-    let conn = state.conn()?;
-    let names = state.provider_names();
-    queries::get_provider_stats(&conn, &range, &state.pricing_path, &names).map_err(|e| e.to_string())
+fn get_providers(
+    state: tauri::State<AppState>,
+    range: types::Range,
+    data_scope: Option<types::DataScope>,
+) -> Result<Vec<types::ProviderStat>, String> {
+    let scope = data_scope.unwrap_or_default();
+    state
+        .query_dashboard(&range, SourceFilter::All, None, false, scope)
+        .map(|p| p.providers)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -951,30 +1141,47 @@ async fn get_requests(
     page_size: i64,
     source: Option<SourceFilter>,
     filters: Option<types::RequestLogFilters>,
+    data_scope: Option<types::DataScope>,
 ) -> Result<types::RequestLogResponse, AppError> {
     let inner = state.inner.clone();
     let filter = source.unwrap_or_default();
     let filters = filters.unwrap_or_default();
+    let data_scope = data_scope.unwrap_or_default();
     let page = page.max(1);
     // 分页单位是根会话:每页返回 N 个会话分组
     let page_size = page_size.clamp(5, 50);
     tauri::async_runtime::spawn_blocking(move || {
-        let (versions, _) = inner.sync_all_sources(false);
+        let (versions, _) = inner.sync_all_sources(false, data_scope);
+        let bench_live = inner.current_bench_live(data_scope);
         let delegations = inner.ensure_delegations();
-        let ag_live = inner.poll_antigravity_live();
-        let hm_live = inner.poll_hermes_live();
-        let zc_live = inner.poll_zcode_live_snapshot();
+        let native_live = data_scope.includes_native();
+        let ag_live = if native_live {
+            inner.poll_antigravity_live()
+        } else {
+            antigravity::AgLiveSnapshot::default()
+        };
+        let hm_live = if native_live {
+            inner.poll_hermes_live()
+        } else {
+            hermes::HermesLiveSnapshot::default()
+        };
+        let zc_live = if native_live {
+            inner.poll_zcode_live_snapshot()
+        } else {
+            zcode_live::ZcodeLiveSnapshot::default()
+        };
         let now = queries::now_ms();
         let (live_summary, precomputed_page) = {
             let mut engine = inner
                 .analytics
                 .lock()
                 .expect("analytics engine mutex poisoned");
-            engine.sync_partitions(&inner.index_path, versions)?;
+            engine.sync_partitions(&inner.index_path, versions, data_scope)?;
             engine.set_delegations(delegations);
             engine.set_ag_live(ag_live);
             engine.set_hm_live(hm_live);
             engine.set_zc_live(zc_live);
+            engine.set_bench_live(bench_live);
             let live = engine.query_live_sessions(filter, now);
             let page_ids = engine.query_request_log_page_ids(
                 &range,
@@ -996,6 +1203,7 @@ async fn get_requests(
             page,
             page_size,
             &inner.pricing_path,
+            data_scope,
             &filters,
             Some(live_summary),
             precomputed_page,
@@ -1011,21 +1219,25 @@ async fn get_requests(
 async fn get_live_sessions(
     state: tauri::State<'_, AppState>,
     source: Option<SourceFilter>,
+    data_scope: Option<types::DataScope>,
 ) -> Result<types::LiveSessionsSummary, AppError> {
     let inner = state.inner.clone();
     let filter = source.unwrap_or_default();
+    let data_scope = data_scope.unwrap_or_default();
     tauri::async_runtime::spawn_blocking(move || {
-        let (versions, ag_live, hm_live, zc_live) = inner.sync_live_sources(filter, true);
+        let (versions, ag_live, hm_live, zc_live, bench_live) =
+            inner.sync_live_sources(filter, true, data_scope);
         let delegations = inner.ensure_delegations();
         let mut engine = inner
             .analytics
             .lock()
             .expect("analytics engine mutex poisoned");
-        engine.sync_partitions(&inner.index_path, versions)?;
+        engine.sync_partitions(&inner.index_path, versions, data_scope)?;
         engine.set_delegations(delegations);
         engine.set_ag_live(ag_live);
         engine.set_hm_live(hm_live);
         engine.set_zc_live(zc_live);
+        engine.set_bench_live(bench_live);
         Ok(engine.query_live_sessions(filter, queries::now_ms()))
     })
     .await
@@ -1039,12 +1251,14 @@ async fn get_live_state(
     source: Option<SourceFilter>,
     rate_window_sec: Option<i64>,
     rate_window_auto: Option<bool>,
+    data_scope: Option<types::DataScope>,
 ) -> Result<types::LiveStatePayload, AppError> {
     let inner = state.inner.clone();
     let filter = source.unwrap_or_default();
     let auto = rate_window_auto.unwrap_or(false);
+    let data_scope = data_scope.unwrap_or_default();
     tauri::async_runtime::spawn_blocking(move || {
-        inner.query_live_state(filter, rate_window_sec, auto)
+        inner.query_live_state(filter, rate_window_sec, auto, data_scope)
     })
     .await
     .map_err(|e| AppError::Task(e.to_string()))?
@@ -1076,27 +1290,55 @@ fn save_ui_prefs(state: tauri::State<'_, AppState>, prefs: serde_json::Value) ->
 }
 
 #[tauri::command]
-fn get_tools(state: tauri::State<AppState>, range: types::Range) -> Result<Vec<types::ToolStat>, String> {
-    let conn = state.conn()?;
-    queries::get_tool_stats(&conn, &range).map_err(|e| e.to_string())
+fn get_tools(
+    state: tauri::State<AppState>,
+    range: types::Range,
+    data_scope: Option<types::DataScope>,
+) -> Result<Vec<types::ToolStat>, String> {
+    let scope = data_scope.unwrap_or_default();
+    state
+        .query_dashboard(&range, SourceFilter::All, None, false, scope)
+        .map(|p| p.tools)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn get_errors(state: tauri::State<AppState>, range: types::Range) -> Result<types::ErrorStats, String> {
-    let conn = state.conn()?;
-    queries::get_error_stats(&conn, &range).map_err(|e| e.to_string())
+fn get_errors(
+    state: tauri::State<AppState>,
+    range: types::Range,
+    data_scope: Option<types::DataScope>,
+) -> Result<types::ErrorStats, String> {
+    let scope = data_scope.unwrap_or_default();
+    state
+        .query_dashboard(&range, SourceFilter::All, None, false, scope)
+        .map(|p| p.errors)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn get_latency(state: tauri::State<AppState>, range: types::Range) -> Result<Vec<types::LatencyStat>, String> {
-    let conn = state.conn()?;
-    queries::get_latency_stats(&conn, &range).map_err(|e| e.to_string())
+fn get_latency(
+    state: tauri::State<AppState>,
+    range: types::Range,
+    data_scope: Option<types::DataScope>,
+) -> Result<Vec<types::LatencyStat>, String> {
+    let scope = data_scope.unwrap_or_default();
+    state
+        .query_dashboard(&range, SourceFilter::All, None, false, scope)
+        .map(|p| p.latency)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn get_activity(state: tauri::State<AppState>, range: types::Range) -> Result<Vec<types::HeatCell>, String> {
-    let conn = state.conn()?;
-    queries::get_activity_heatmap(&conn, &range).map_err(|e| e.to_string())
+fn get_activity(
+    state: tauri::State<AppState>,
+    range: types::Range,
+    data_scope: Option<types::DataScope>,
+) -> Result<Vec<types::HeatCell>, String> {
+    let scope = data_scope.unwrap_or_default();
+    state
+        .query_dashboard(&range, SourceFilter::All, None, false, scope)
+        .map(|p| p.activity)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1174,15 +1416,17 @@ async fn estimate_cost(
     range: types::Range,
     model_id: String,
     entry: types::PriceEntry,
+    data_scope: Option<types::DataScope>,
 ) -> Result<f64, AppError> {
     let inner = state.inner.clone();
+    let data_scope = data_scope.unwrap_or_default();
     tauri::async_runtime::spawn_blocking(move || {
-        let (versions, _) = inner.sync_all_sources(false);
+        let (versions, _) = inner.sync_all_sources(false, data_scope);
         let mut engine = inner
             .analytics
             .lock()
             .expect("analytics engine mutex poisoned");
-        engine.sync_partitions(&inner.index_path, versions)?;
+        engine.sync_partitions(&inner.index_path, versions, data_scope)?;
         let mut cfg = (*pricing::load(&inner.pricing_path)).clone();
         cfg.models.insert(model_id.clone(), entry);
         Ok(engine.estimate_cost(&range, &cfg, &model_id))
@@ -1202,7 +1446,7 @@ struct Meta {
 
 #[tauri::command]
 fn get_meta(state: tauri::State<AppState>) -> Meta {
-    let (_, sources) = state.sync_all_sources(false);
+    let (_, sources) = state.sync_all_sources(false, types::DataScope::All);
     let (dsh_root, index_path) = state
         .dsh
         .lock()
@@ -1514,6 +1758,7 @@ pub fn run() {
             );
             let mimo = mimo::MimoIndexer::new(sources::mimo_db_path(), index_path.clone());
             let others = others::OthersIndexer::new(config_dir.clone(), index_path.clone());
+            let bench = bench::BenchIndexer::new(config_dir.clone(), index_path.clone());
             let zcode_history = zcode_history::ZcodeHistoryIndexer::new(
                 zcode_path.clone(),
                 index_path.clone(),
@@ -1538,6 +1783,7 @@ pub fn run() {
                     hermes: Mutex::new(hermes),
                     mimo: Mutex::new(mimo),
                     others: Mutex::new(others),
+                    bench: Mutex::new(bench),
                     zcode_history: Mutex::new(zcode_history),
                     zcode_live: Mutex::new(zcode_live),
                     delegations: Mutex::new(delegations),

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type UIEvent } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import type { HeatCell, RateWindowMode, SourceFilter, SourceId } from "../shared/types";
+import type { DataScope, HeatCell, RateWindowMode, SourceFilter, SourceId } from "../shared/types";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { api } from "./api";
 import { fmtDuration, fmtNumber, fmtTokensCompact, setUsdCnyRate } from "./format";
@@ -109,6 +109,18 @@ function getInitialSource(): SourceFilter {
   return isSourceFilter(v) ? v : "all";
 }
 
+// 全局数据范围：全部 / 只看 benchmark / 只看原生调用；与数据源筛选正交，同样落盘 ui-prefs.json
+const DATA_SCOPE_KEY = "dataScope";
+
+function isDataScope(v: unknown): v is DataScope {
+  return v === "all" || v === "benchmark" || v === "native";
+}
+
+function getInitialDataScope(): DataScope {
+  const v = localStorage.getItem(DATA_SCOPE_KEY);
+  return isDataScope(v) ? v : "all";
+}
+
 function parseBinaryGrouping(v: unknown): "raw" | "grouped" | null {
   return v === "raw" || v === "grouped" ? v : null;
 }
@@ -165,6 +177,7 @@ export default function App() {
     getInitialShowRequestLogTime,
   );
   const [source, setSource] = useState<SourceFilter>(getInitialSource);
+  const [dataScope, setDataScopeState] = useState<DataScope>(getInitialDataScope);
   // 隐藏到托盘时暂停刷新与索引；唤回时补一次
   const [visible, setVisible] = useState(true);
   // 等待 ui-prefs.json 首帧回填完成再发首次查询（读本地小文件 <1ms），避免与 localStorage 不一致时触发双次全量查询
@@ -202,6 +215,7 @@ export default function App() {
       customFrom: rangeState.customFrom,
       customTo: rangeState.customTo,
       source,
+      dataScope,
       rateWindowSec: rateWindowMode === "auto" ? refreshSec : rateWindowMode,
       rateWindowAuto: rateWindowMode === "auto",
     }),
@@ -211,6 +225,7 @@ export default function App() {
       rangeState.customFrom,
       rangeState.customTo,
       source,
+      dataScope,
       refreshSec,
       rateWindowMode,
     ],
@@ -244,12 +259,14 @@ export default function App() {
   const capabilities = payload?.capabilities ?? [];
   // 数据视图用已提交的请求；控件用实时值。短暂不一致是刻意的。
   const committedSource = snapshot?.request.source ?? source;
+  const committedDataScope = snapshot?.request.dataScope ?? dataScope;
   const committedRange = snapshot?.request.range ?? range;
   // 运行态轻量心跳与重聚合仪表盘解耦：活跃 2 秒 / 空闲 5 秒探测，只返回速度与运行态汇总
   const liveRateWindowSec = rateWindowMode === "auto" ? refreshSec : rateWindowMode;
   const liveRateWindowAuto = rateWindowMode === "auto";
   const live = useLiveStateQuery({
     source: committedSource,
+    dataScope: committedDataScope,
     rateWindowSec: liveRateWindowSec,
     rateWindowAuto: liveRateWindowAuto,
     enabled: visible && prefsReady,
@@ -363,6 +380,12 @@ export default function App() {
     savePrefs({ sourceScope: v });
   };
 
+  const setDataScope = (v: DataScope) => {
+    setDataScopeState(v);
+    localStorage.setItem(DATA_SCOPE_KEY, v);
+    savePrefs({ dataScope: v });
+  };
+
   const updateOverviewLayout = (next: OverviewLayout) => {
     setOverviewLayout(next);
     savePrefs({ overviewModules: next });
@@ -415,6 +438,11 @@ export default function App() {
         if (isSourceFilter(s)) {
           localStorage.setItem(SOURCE_KEY, s);
           setSource(s);
+        }
+        const ds = prefs.dataScope;
+        if (isDataScope(ds)) {
+          localStorage.setItem(DATA_SCOPE_KEY, ds);
+          setDataScopeState(ds);
         }
         const tm = prefs.themeMode;
         if (tm === "auto" || tm === "light" || tm === "dark") {
@@ -603,6 +631,8 @@ export default function App() {
         version={__APP_VERSION__}
         scope={source}
         onScopeChange={setSourceScope}
+        dataScope={dataScope}
+        onDataScopeChange={setDataScope}
         range={rangeState}
         sourceTokens={sourceTokens}
         liveSources={liveSources}
@@ -633,6 +663,7 @@ export default function App() {
             includeInFlightEst={includeInFlightEst}
             onIncludeInFlightEstChange={setIncludeInFlightEst}
             scope={committedSource}
+            dataScope={committedDataScope}
             sources={sources}
             dataUpdatedAt={dashboard.dataUpdatedAt}
             isFetching={dashboard.isFetching}
@@ -657,7 +688,7 @@ export default function App() {
         <main
           ref={mainRef}
           onScroll={onMainScroll}
-          className="app-scroll min-h-0 flex-1 overflow-y-auto"
+          className="app-main-scroll min-h-0 flex-1 overflow-y-auto"
         >
           <div className="mx-auto flex max-w-[1680px] flex-col gap-4 px-5 pb-16 pt-4">
             {loadError && (
@@ -844,12 +875,14 @@ export default function App() {
                 <RequestLog
                   range={debouncedRequest.range}
                   source={debouncedRequest.source}
+                  dataScope={debouncedRequest.dataScope}
                   refreshSec={refreshSec}
                   visible={visible}
                   prefsReady={prefsReady}
                   showTime={showRequestLogTime}
                   dashboardLiveSummary={liveSummary}
                   dashboardLiveSource={committedSource}
+                  dashboardLiveScope={committedDataScope}
                   drillFilter={logDrillFilter}
                   onUpdateDrillFilter={setLogDrillFilter}
                   onClearDrillFilter={() => setLogDrillFilter(null)}
@@ -869,6 +902,7 @@ export default function App() {
                   <OverviewModulesPanel layout={overviewLayout} onChange={updateOverviewLayout} />
                   <PricingPanel
                     range={committedRange}
+                    dataScope={committedDataScope}
                     models={models}
                     initialFilter={pricingFilter}
                     onSaved={() => {
@@ -891,6 +925,8 @@ export default function App() {
         unpricedCount={summary?.unpricedModels.length ?? 0}
         onSwitchTab={switchTab}
         onSwitchSource={setSourceScope}
+        dataScope={dataScope}
+        onSwitchDataScope={setDataScope}
         onDrillToLog={drillToLog}
         onOpenUnpriced={openPricingSettings}
       />

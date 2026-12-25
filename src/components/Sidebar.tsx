@@ -1,6 +1,14 @@
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
-import { ChevronDown, ChevronRight, PanelLeftClose, PanelLeftOpen, type LucideIcon } from "lucide-react";
-import type { SourceFilter, SourceStatus } from "../../shared/types";
+import {
+  Check,
+  ChevronDown,
+  ChevronRight,
+  ListFilter,
+  PanelLeftClose,
+  PanelLeftOpen,
+  type LucideIcon,
+} from "lucide-react";
+import type { DataScope, SourceFilter, SourceStatus } from "../../shared/types";
 import { toggleMaximize } from "@/lib/window";
 import { cn } from "@/lib/utils";
 import { fmtTokens } from "@/format";
@@ -8,6 +16,7 @@ import { sourceMeta } from "@/lib/sourceRegistry";
 import { BrandMark } from "./BrandMark";
 import { DateRangePicker, useRange } from "./DateRangePicker";
 import { SourceDot } from "./SourceBadge";
+import { Segmented } from "./ui/segmented";
 
 export type SidebarItem = {
   value: string;
@@ -67,6 +76,25 @@ function isToday(ms: number): boolean {
 const NAV_COLLAPSE_KEY = "navCollapsed";
 /** 自动收起阈值低于默认窗宽 1112px，避免启动微调窗口误锁收起态 */
 const AUTO_COLLAPSE_WIDTH = 1020;
+
+/** 全局数据范围（与「数据源」筛选正交）：全部 / 只看 benchmark / 只看原生调用 */
+const DATA_SCOPE_OPTIONS: readonly { value: DataScope; label: string; title: string }[] = [
+  { value: "all", label: "全部", title: "全部数据" },
+  { value: "benchmark", label: "Benchmark", title: "只看 benchmark" },
+  { value: "native", label: "原生", title: "只看原生调用" },
+];
+
+const DATA_SCOPE_MENU_ROWS: readonly { value: DataScope; label: string; hint: string }[] = [
+  { value: "all", label: "全部数据", hint: "日常 + benchmark 合并展示" },
+  { value: "benchmark", label: "只看 benchmark", hint: "只统计 AI Bench 隔离评测调用" },
+  { value: "native", label: "只看原生调用", hint: "只统计日常原生调用（排除 benchmark）" },
+];
+
+const DATA_SCOPE_LABEL: Record<DataScope, string> = {
+  all: "全部数据",
+  benchmark: "只看 benchmark",
+  native: "只看原生调用",
+};
 
 function getInitialCollapsed(): boolean {
   return localStorage.getItem(NAV_COLLAPSE_KEY) === "1";
@@ -168,6 +196,8 @@ export function Sidebar({
   status,
   scope,
   onScopeChange,
+  dataScope,
+  onDataScopeChange,
   range,
   sourceTokens,
   liveSources,
@@ -181,6 +211,9 @@ export function Sidebar({
   status: SidebarStatus;
   scope: SourceFilter;
   onScopeChange: (value: SourceFilter) => void;
+  /** 全局数据范围：全部 / 只看 benchmark / 只看原生调用 */
+  dataScope: DataScope;
+  onDataScopeChange: (value: DataScope) => void;
   range: ReturnType<typeof useRange>;
   sourceTokens: Record<string, number> | null;
   liveSources?: Set<string>;
@@ -189,9 +222,11 @@ export function Sidebar({
 }) {
   const navRef = useRef<HTMLElement>(null);
   const scopeFlyoutRef = useRef<HTMLDivElement>(null);
+  const dataScopeFlyoutRef = useRef<HTMLDivElement>(null);
   const [collapsed, setCollapsed] = useState<boolean>(getInitialCollapsed);
   const userPrefRef = useRef<boolean>(getInitialCollapsed());
   const [scopeMenuOpen, setScopeMenuOpen] = useState(false);
+  const [dataScopeMenuOpen, setDataScopeMenuOpen] = useState(false);
   const [barTop, setBarTop] = useState<number | null>(null);
   const [barReady, setBarReady] = useState(false);
 
@@ -206,6 +241,7 @@ export function Sidebar({
 
   const toggleCollapsed = () => {
     setScopeMenuOpen(false);
+    setDataScopeMenuOpen(false);
     setCollapsed((c) => {
       const next = !c;
       userPrefRef.current = next;
@@ -231,16 +267,23 @@ export function Sidebar({
     return () => window.removeEventListener("resize", onResize);
   }, []);
 
-  // 收起态数据源飞出菜单：点击外部或按 ESC 关闭
+  // 收起态飞出菜单（数据源 / 数据范围）：点击外部或按 ESC 关闭
   useEffect(() => {
-    if (!scopeMenuOpen) return;
+    if (!scopeMenuOpen && !dataScopeMenuOpen) return;
     const onPointerDown = (e: PointerEvent) => {
-      if (!scopeFlyoutRef.current?.contains(e.target as Node)) {
+      const target = e.target as Node;
+      if (scopeMenuOpen && !scopeFlyoutRef.current?.contains(target)) {
         setScopeMenuOpen(false);
+      }
+      if (dataScopeMenuOpen && !dataScopeFlyoutRef.current?.contains(target)) {
+        setDataScopeMenuOpen(false);
       }
     };
     const onKey = (e: KeyboardEvent | globalThis.KeyboardEvent) => {
-      if (e.key === "Escape") setScopeMenuOpen(false);
+      if (e.key === "Escape") {
+        setScopeMenuOpen(false);
+        setDataScopeMenuOpen(false);
+      }
     };
     document.addEventListener("pointerdown", onPointerDown);
     document.addEventListener("keydown", onKey);
@@ -248,7 +291,7 @@ export function Sidebar({
       document.removeEventListener("pointerdown", onPointerDown);
       document.removeEventListener("keydown", onKey);
     };
-  }, [scopeMenuOpen]);
+  }, [scopeMenuOpen, dataScopeMenuOpen]);
 
   const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
     const keys = ["ArrowDown", "ArrowUp", "Home", "End"];
@@ -330,7 +373,7 @@ export function Sidebar({
   ]
     .filter(Boolean)
     .join(" · ");
-  const statusTitle = `${status.scopeLabel}\n${sourceLine}\nv${version} · ${clockLine}`;
+  const statusTitle = `${dataScope === "all" ? "" : `${DATA_SCOPE_LABEL[dataScope]} · `}${status.scopeLabel}\n${sourceLine}\nv${version} · ${clockLine}`;
 
   const totalTokens = sourceTokens
     ? Object.values(sourceTokens).reduce((sum, n) => sum + n, 0)
@@ -527,6 +570,75 @@ export function Sidebar({
         {collapsed ? (
           <>
             <div className="mx-auto mb-0.5 h-px w-5 bg-border/70" aria-hidden />
+            <div ref={dataScopeFlyoutRef} className="relative">
+              <button
+                type="button"
+                data-collapsed-datascope-trigger
+                aria-label={`切换数据范围（当前：${DATA_SCOPE_LABEL[dataScope]}）`}
+                aria-haspopup="menu"
+                aria-expanded={dataScopeMenuOpen}
+                title={`数据范围：${DATA_SCOPE_LABEL[dataScope]}（点击切换）`}
+                onClick={() => {
+                  setScopeMenuOpen(false);
+                  setDataScopeMenuOpen((o) => !o);
+                }}
+                className={cn(
+                  "relative flex size-8 items-center justify-center rounded-lg border transition-colors",
+                  dataScopeMenuOpen
+                    ? "border-accent-border bg-clay-soft text-foreground"
+                    : dataScope !== "all"
+                      ? "border-accent-border/70 bg-clay-soft/60 text-clay hover:bg-clay-soft"
+                      : "border-border/70 bg-transparent text-muted-foreground hover:border-[var(--cds-border-strong)] hover:bg-[var(--cds-alpha-1)]",
+                )}
+              >
+                <ListFilter size={15} strokeWidth={1.75} />
+                {dataScope !== "all" && (
+                  <span
+                    className="absolute right-1 top-1 size-1.5 rounded-full bg-clay ring-2 ring-background"
+                    aria-hidden
+                  />
+                )}
+              </button>
+              {dataScopeMenuOpen && (
+                <div
+                  role="menu"
+                  data-collapsed-datascope-menu
+                  className="cds-pop-side absolute bottom-0 left-full z-50 ml-2 w-[196px] rounded-panel bg-popover p-2 shadow-popover"
+                >
+                  <div className="px-2 pb-1.5 text-[10px] font-medium tracking-[0.08em] text-muted-foreground">
+                    数据范围
+                  </div>
+                  <div className="space-y-0.5">
+                    {DATA_SCOPE_MENU_ROWS.map((row) => {
+                      const on = dataScope === row.value;
+                      return (
+                        <button
+                          key={row.value}
+                          type="button"
+                          role="menuitemradio"
+                          aria-checked={on}
+                          title={row.hint}
+                          onClick={() => {
+                            onDataScopeChange(row.value);
+                            setDataScopeMenuOpen(false);
+                          }}
+                          className={cn(
+                            "flex h-[27px] w-full items-center gap-2 rounded-md px-2 text-left text-[12px] transition-colors",
+                            on
+                              ? "bg-clay-soft/80 font-medium text-foreground"
+                              : "text-muted-foreground hover:bg-[var(--cds-alpha-1)] hover:text-foreground",
+                          )}
+                        >
+                          <span className="min-w-0 flex-1 truncate">{row.label}</span>
+                          {on && <Check size={12} className="shrink-0 text-clay" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+
             <div ref={scopeFlyoutRef} className="relative">
               <button
                 type="button"
@@ -535,7 +647,10 @@ export function Sidebar({
                 aria-haspopup="menu"
                 aria-expanded={scopeMenuOpen}
                 title={`数据源：${status.scopeLabel}（点击切换）`}
-                onClick={() => setScopeMenuOpen((o) => !o)}
+                onClick={() => {
+                  setDataScopeMenuOpen(false);
+                  setScopeMenuOpen((o) => !o);
+                }}
                 className={cn(
                   "flex size-8 items-center justify-center rounded-lg border transition-colors",
                   scopeMenuOpen
@@ -579,6 +694,18 @@ export function Sidebar({
           </>
         ) : (
           <>
+            <div className="px-1 pb-1 pt-2 text-[10.5px] font-medium tracking-[0.08em] text-muted-foreground">
+              数据范围
+            </div>
+            <div className="px-0.5 pb-1.5">
+              <Segmented
+                size="sm"
+                className="flex w-full [&>button]:flex-1 [&>button]:justify-center"
+                value={dataScope}
+                options={DATA_SCOPE_OPTIONS}
+                onChange={onDataScopeChange}
+              />
+            </div>
             <div className="flex items-center gap-2 px-1 pb-1 pt-2 text-[10.5px] font-medium tracking-[0.08em] text-muted-foreground">
               <span>数据源</span>
               <span className="nav-rule" aria-hidden />

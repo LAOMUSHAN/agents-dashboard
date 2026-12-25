@@ -1,4 +1,4 @@
-import type { SourceFilter } from "../../shared/types";
+import type { DataScope, SourceFilter } from "../../shared/types";
 import type { Range } from "../api";
 
 /** 时间范围预设；只决定查询窗口与视图标签，不直接参与渲染 */
@@ -23,9 +23,11 @@ export interface ViewRequest {
   range: Range;
   customFrom: string;
   customTo: string;
+  /** 全局数据范围（全部 / 只看 benchmark / 只看原生），与数据源筛选正交 */
+  dataScope: DataScope;
 }
 
-/** 仪表盘请求的完整身份：视图描述 + 数据源 */
+/** 仪表盘请求的完整身份：视图描述 + 数据源 + 数据范围 */
 export interface DashboardRequest extends ViewRequest {
   source: SourceFilter;
   /**

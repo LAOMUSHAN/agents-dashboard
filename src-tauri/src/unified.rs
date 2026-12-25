@@ -122,6 +122,56 @@ const MM_SESSION_INSERT: &str = "INSERT INTO session(source,id,parent_id,directo
 const OTHERS_SESSION_INSERT: &str = "INSERT INTO session(source,id,parent_id,directory,title,task_type)
      SELECT 'others', 'ot:' || id, 'ot:' || parent_id, directory, title, task_type FROM others_session";
 
+// ---- AI Bench（隔离评测）bench_* 表：按 target_source 归入各自原生源 ----
+const BENCH_ZC_MODEL: &str = "SELECT 'zcode', 'zc:' || id, 'zc:' || session_id, model_id, \
+     'zc:' || provider_id, agent, status, started_at, duration_ms, time_to_first_token_ms, \
+     input_tokens, output_tokens, reasoning_tokens, cache_read_input_tokens, \
+     cache_creation_input_tokens, retry_count, cancelled_by_user, context_exceeded, \
+     error_type, error_code, error_message, 1 FROM bench_model_usage WHERE target_source='zcode'";
+const BENCH_DSH_MODEL: &str = "SELECT 'dsh', 'dsh:' || id, 'dsh:' || session_id, model_id, \
+     'dsh:' || provider_id, agent, status, started_at, duration_ms, time_to_first_token_ms, \
+     input_tokens, output_tokens, reasoning_tokens, cache_read_input_tokens, \
+     cache_creation_input_tokens, retry_count, cancelled_by_user, context_exceeded, \
+     error_type, error_code, error_message, 1 FROM bench_model_usage WHERE target_source='dsh'";
+const BENCH_CLAUDE_MODEL: &str = "SELECT 'claude', 'cc:' || id, 'cc:' || session_id, model_id, \
+     'cc:' || provider_id, agent, status, started_at, duration_ms, time_to_first_token_ms, \
+     input_tokens, output_tokens, reasoning_tokens, cache_read_input_tokens, \
+     cache_creation_input_tokens, retry_count, cancelled_by_user, context_exceeded, \
+     error_type, error_code, error_message, 1 FROM bench_model_usage WHERE target_source='claude'";
+const BENCH_CX_MODEL: &str = "SELECT 'codex', 'cx:' || id, 'cx:' || session_id, model_id, \
+     'cx:' || provider_id, agent, status, started_at, duration_ms, time_to_first_token_ms, \
+     input_tokens, output_tokens, reasoning_tokens, cache_read_input_tokens, \
+     cache_creation_input_tokens, retry_count, cancelled_by_user, context_exceeded, \
+     error_type, error_code, error_message, 1 FROM bench_model_usage WHERE target_source='codex'";
+const BENCH_AG_MODEL: &str = "SELECT 'antigravity', 'ag:' || id, 'ag:' || session_id, model_id, \
+     'ag:' || provider_id, agent, status, started_at, duration_ms, time_to_first_token_ms, \
+     input_tokens, output_tokens, reasoning_tokens, cache_read_input_tokens, \
+     cache_creation_input_tokens, retry_count, cancelled_by_user, context_exceeded, \
+     error_type, error_code, error_message, 1 FROM bench_model_usage WHERE target_source='antigravity'";
+
+const BENCH_ZC_SESSION_INSERT: &str = "INSERT OR IGNORE INTO session(source,id,parent_id,directory,title,task_type)
+     SELECT 'zcode', 'zc:' || id, CASE WHEN parent_id IS NOT NULL THEN 'zc:' || parent_id ELSE NULL END, directory, title, task_type FROM bench_session WHERE target_source='zcode'";
+const BENCH_DSH_SESSION_INSERT: &str = "INSERT OR IGNORE INTO session(source,id,parent_id,directory,title,task_type)
+     SELECT 'dsh', 'dsh:' || id, CASE WHEN parent_id IS NOT NULL THEN 'dsh:' || parent_id ELSE NULL END, directory, title, task_type FROM bench_session WHERE target_source='dsh'";
+const BENCH_CLAUDE_SESSION_INSERT: &str = "INSERT OR IGNORE INTO session(source,id,parent_id,directory,title,task_type)
+     SELECT 'claude', 'cc:' || id, CASE WHEN parent_id IS NOT NULL THEN 'cc:' || parent_id ELSE NULL END, directory, title, task_type FROM bench_session WHERE target_source='claude'";
+const BENCH_CX_SESSION_INSERT: &str = "INSERT OR IGNORE INTO session(source,id,parent_id,directory,title,task_type)
+     SELECT 'codex', 'cx:' || id, CASE WHEN parent_id IS NOT NULL THEN 'cx:' || parent_id ELSE NULL END, directory, title, task_type FROM bench_session WHERE target_source='codex'";
+const BENCH_AG_SESSION_INSERT: &str = "INSERT OR IGNORE INTO session(source,id,parent_id,directory,title,task_type)
+     SELECT 'antigravity', 'ag:' || id, CASE WHEN parent_id IS NOT NULL THEN 'ag:' || parent_id ELSE NULL END, directory, title, task_type FROM bench_session WHERE target_source='antigravity'";
+
+const BENCH_ZC_TOOL: &str = "SELECT 'zcode', tool_name, status, started_at, duration_ms FROM bench_tool_usage WHERE target_source='zcode'";
+const BENCH_DSH_TOOL: &str = "SELECT 'dsh', tool_name, status, started_at, duration_ms FROM bench_tool_usage WHERE target_source='dsh'";
+const BENCH_CLAUDE_TOOL: &str = "SELECT 'claude', tool_name, status, started_at, duration_ms FROM bench_tool_usage WHERE target_source='claude'";
+const BENCH_CX_TOOL: &str = "SELECT 'codex', tool_name, status, started_at, duration_ms FROM bench_tool_usage WHERE target_source='codex'";
+const BENCH_AG_TOOL: &str = "SELECT 'antigravity', tool_name, status, started_at, duration_ms FROM bench_tool_usage WHERE target_source='antigravity'";
+
+const BENCH_ZC_TOOL_SESS: &str = "SELECT 'zcode', 'zc:' || session_id, tool_name, status, started_at, duration_ms FROM bench_tool_usage WHERE target_source='zcode'";
+const BENCH_DSH_TOOL_SESS: &str = "SELECT 'dsh', 'dsh:' || session_id, tool_name, status, started_at, duration_ms FROM bench_tool_usage WHERE target_source='dsh'";
+const BENCH_CLAUDE_TOOL_SESS: &str = "SELECT 'claude', 'cc:' || session_id, tool_name, status, started_at, duration_ms FROM bench_tool_usage WHERE target_source='claude'";
+const BENCH_CX_TOOL_SESS: &str = "SELECT 'codex', 'cx:' || session_id, tool_name, status, started_at, duration_ms FROM bench_tool_usage WHERE target_source='codex'";
+const BENCH_AG_TOOL_SESS: &str = "SELECT 'antigravity', 'ag:' || session_id, tool_name, status, started_at, duration_ms FROM bench_tool_usage WHERE target_source='antigravity'";
+
 // ZCode 早期用量（model_usage 表出现之前）：从 message.data / part.data 物化到索引库，
 // 与实时行同属 'zcode' 源、共用 'zc:' 命名空间前缀（session 直接复用 zc.session）。
 const ZH_MODEL: &str = "SELECT 'zcode', id, 'zc:' || session_id, model_id, \
@@ -177,6 +227,7 @@ pub fn open_query(
     hermes::ensure_tables(&conn)?;
     mimo::ensure_tables(&conn)?;
     crate::others::ensure_tables(&conn)?;
+    crate::bench::ensure_tables(&conn)?;
     attach_zcode(&conn, zcode_path)?;
 
     // session 物化成临时表（约 3 千行）：命名空间 id 作为真实主键，join 才走索引。
@@ -191,13 +242,13 @@ pub fn open_query(
     .map_err(|e| AppError::Unavailable(format!("创建会话查询面失败: {e}")))?;
     match filter {
         SourceFilter::All => conn.execute_batch(&format!(
-            "{ZC_SESSION_INSERT}; {CX_SESSION_INSERT}; {DSH_SESSION_INSERT}; {CLAUDE_SESSION_INSERT}; {AG_SESSION_INSERT}; {HM_SESSION_INSERT}; {MM_SESSION_INSERT}; {OTHERS_SESSION_INSERT};"
+            "{ZC_SESSION_INSERT}; {CX_SESSION_INSERT}; {DSH_SESSION_INSERT}; {CLAUDE_SESSION_INSERT}; {AG_SESSION_INSERT}; {HM_SESSION_INSERT}; {MM_SESSION_INSERT}; {OTHERS_SESSION_INSERT}; {BENCH_ZC_SESSION_INSERT}; {BENCH_CX_SESSION_INSERT}; {BENCH_DSH_SESSION_INSERT}; {BENCH_CLAUDE_SESSION_INSERT}; {BENCH_AG_SESSION_INSERT};"
         )),
-        SourceFilter::Zcode => conn.execute_batch(ZC_SESSION_INSERT),
-        SourceFilter::Codex => conn.execute_batch(CX_SESSION_INSERT),
-        SourceFilter::Dsh => conn.execute_batch(DSH_SESSION_INSERT),
-        SourceFilter::Claude => conn.execute_batch(CLAUDE_SESSION_INSERT),
-        SourceFilter::Antigravity => conn.execute_batch(AG_SESSION_INSERT),
+        SourceFilter::Zcode => conn.execute_batch(&format!("{ZC_SESSION_INSERT}; {BENCH_ZC_SESSION_INSERT}")),
+        SourceFilter::Codex => conn.execute_batch(&format!("{CX_SESSION_INSERT}; {BENCH_CX_SESSION_INSERT}")),
+        SourceFilter::Dsh => conn.execute_batch(&format!("{DSH_SESSION_INSERT}; {BENCH_DSH_SESSION_INSERT}")),
+        SourceFilter::Claude => conn.execute_batch(&format!("{CLAUDE_SESSION_INSERT}; {BENCH_CLAUDE_SESSION_INSERT}")),
+        SourceFilter::Antigravity => conn.execute_batch(&format!("{AG_SESSION_INSERT}; {BENCH_AG_SESSION_INSERT}")),
         SourceFilter::Hermes => conn.execute_batch(HM_SESSION_INSERT),
         SourceFilter::Mimo => conn.execute_batch(MM_SESSION_INSERT),
         SourceFilter::Others => conn.execute_batch(OTHERS_SESSION_INSERT),
@@ -205,18 +256,26 @@ pub fn open_query(
     .map_err(|e| AppError::Unavailable(format!("填充会话查询面失败: {e}")))?;
 
     // 历史行属于 zcode 源：All 与 Zcode 都把它们并入，前端不需要新增来源选项。
-    let zc_model = format!("{ZC_MODEL} UNION ALL {ZH_MODEL}");
-    let zc_tool = format!("{ZC_TOOL} UNION ALL {ZH_TOOL}");
+    let zc_model = format!("{ZC_MODEL} UNION ALL {ZH_MODEL} UNION ALL {BENCH_ZC_MODEL}");
+    let zc_tool = format!("{ZC_TOOL} UNION ALL {ZH_TOOL} UNION ALL {BENCH_ZC_TOOL}");
+    let cx_model = format!("{CX_MODEL} UNION ALL {BENCH_CX_MODEL}");
+    let cx_tool = format!("{CX_TOOL} UNION ALL {BENCH_CX_TOOL}");
+    let dsh_model = format!("{DSH_MODEL} UNION ALL {BENCH_DSH_MODEL}");
+    let dsh_tool = format!("{DSH_TOOL} UNION ALL {BENCH_DSH_TOOL}");
+    let cc_model = format!("{CLAUDE_MODEL} UNION ALL {BENCH_CLAUDE_MODEL}");
+    let cc_tool = format!("{CLAUDE_TOOL} UNION ALL {BENCH_CLAUDE_TOOL}");
+    let ag_model = format!("{AG_MODEL} UNION ALL {BENCH_AG_MODEL}");
+    let ag_tool = format!("{AG_TOOL} UNION ALL {BENCH_AG_TOOL}");
     let (model, tool) = match filter {
         SourceFilter::All => (
-            format!("{zc_model} UNION ALL {CX_MODEL} UNION ALL {DSH_MODEL} UNION ALL {CLAUDE_MODEL} UNION ALL {AG_MODEL} UNION ALL {HM_MODEL} UNION ALL {MM_MODEL} UNION ALL {OTHERS_MODEL}"),
-            format!("{zc_tool} UNION ALL {CX_TOOL} UNION ALL {DSH_TOOL} UNION ALL {CLAUDE_TOOL} UNION ALL {AG_TOOL} UNION ALL {HM_TOOL} UNION ALL {MM_TOOL} UNION ALL {OTHERS_TOOL}"),
+            format!("{zc_model} UNION ALL {cx_model} UNION ALL {dsh_model} UNION ALL {cc_model} UNION ALL {ag_model} UNION ALL {HM_MODEL} UNION ALL {MM_MODEL} UNION ALL {OTHERS_MODEL}"),
+            format!("{zc_tool} UNION ALL {cx_tool} UNION ALL {dsh_tool} UNION ALL {cc_tool} UNION ALL {ag_tool} UNION ALL {HM_TOOL} UNION ALL {MM_TOOL} UNION ALL {OTHERS_TOOL}"),
         ),
         SourceFilter::Zcode => (zc_model, zc_tool),
-        SourceFilter::Codex => (CX_MODEL.to_string(), CX_TOOL.to_string()),
-        SourceFilter::Dsh => (DSH_MODEL.to_string(), DSH_TOOL.to_string()),
-        SourceFilter::Claude => (CLAUDE_MODEL.to_string(), CLAUDE_TOOL.to_string()),
-        SourceFilter::Antigravity => (AG_MODEL.to_string(), AG_TOOL.to_string()),
+        SourceFilter::Codex => (cx_model, cx_tool),
+        SourceFilter::Dsh => (dsh_model, dsh_tool),
+        SourceFilter::Claude => (cc_model, cc_tool),
+        SourceFilter::Antigravity => (ag_model, ag_tool),
         SourceFilter::Hermes => (HM_MODEL.to_string(), HM_TOOL.to_string()),
         SourceFilter::Mimo => (MM_MODEL.to_string(), MM_TOOL.to_string()),
         SourceFilter::Others => (OTHERS_MODEL.to_string(), OTHERS_TOOL.to_string()),
@@ -256,6 +315,7 @@ pub fn open_index_query(
     hermes::ensure_tables(&conn)?;
     mimo::ensure_tables(&conn)?;
     crate::others::ensure_tables(&conn)?;
+    crate::bench::ensure_tables(&conn)?;
 
     conn.execute_batch(
         "CREATE TEMP TABLE session(
@@ -267,13 +327,13 @@ pub fn open_index_query(
     .map_err(|e| AppError::Unavailable(format!("创建会话查询面失败: {e}")))?;
     match filter {
         SourceFilter::All => conn.execute_batch(&format!(
-            "{ZL_SESSION_INSERT}; {CX_SESSION_INSERT}; {DSH_SESSION_INSERT}; {CLAUDE_SESSION_INSERT}; {AG_SESSION_INSERT}; {HM_SESSION_INSERT}; {MM_SESSION_INSERT}; {OTHERS_SESSION_INSERT};"
+            "{ZL_SESSION_INSERT}; {CX_SESSION_INSERT}; {DSH_SESSION_INSERT}; {CLAUDE_SESSION_INSERT}; {AG_SESSION_INSERT}; {HM_SESSION_INSERT}; {MM_SESSION_INSERT}; {OTHERS_SESSION_INSERT}; {BENCH_ZC_SESSION_INSERT}; {BENCH_CX_SESSION_INSERT}; {BENCH_DSH_SESSION_INSERT}; {BENCH_CLAUDE_SESSION_INSERT}; {BENCH_AG_SESSION_INSERT};"
         )),
-        SourceFilter::Zcode => conn.execute_batch(ZL_SESSION_INSERT),
-        SourceFilter::Codex => conn.execute_batch(CX_SESSION_INSERT),
-        SourceFilter::Dsh => conn.execute_batch(DSH_SESSION_INSERT),
-        SourceFilter::Claude => conn.execute_batch(CLAUDE_SESSION_INSERT),
-        SourceFilter::Antigravity => conn.execute_batch(AG_SESSION_INSERT),
+        SourceFilter::Zcode => conn.execute_batch(&format!("{ZL_SESSION_INSERT}; {BENCH_ZC_SESSION_INSERT}")),
+        SourceFilter::Codex => conn.execute_batch(&format!("{CX_SESSION_INSERT}; {BENCH_CX_SESSION_INSERT}")),
+        SourceFilter::Dsh => conn.execute_batch(&format!("{DSH_SESSION_INSERT}; {BENCH_DSH_SESSION_INSERT}")),
+        SourceFilter::Claude => conn.execute_batch(&format!("{CLAUDE_SESSION_INSERT}; {BENCH_CLAUDE_SESSION_INSERT}")),
+        SourceFilter::Antigravity => conn.execute_batch(&format!("{AG_SESSION_INSERT}; {BENCH_AG_SESSION_INSERT}")),
         SourceFilter::Hermes => conn.execute_batch(HM_SESSION_INSERT),
         SourceFilter::Mimo => conn.execute_batch(MM_SESSION_INSERT),
         SourceFilter::Others => conn.execute_batch(OTHERS_SESSION_INSERT),
@@ -302,19 +362,26 @@ pub fn open_index_query(
         .map_err(|e| AppError::Unavailable(format!("应用跨源协作挂载失败: {e}")))?;
     }
 
-    let zc_model = format!("{ZL_MODEL} UNION ALL {ZH_MODEL}");
-    let cc_model = format!("{CLAUDE_MODEL} UNION ALL {CLAUDE_INFLIGHT_MODEL}");
-    let zc_tool_s = format!("{ZL_TOOL_SESS} UNION ALL {ZH_TOOL_SESS}");
+    let zc_model = format!("{ZL_MODEL} UNION ALL {ZH_MODEL} UNION ALL {BENCH_ZC_MODEL}");
+    let zc_tool_s = format!("{ZL_TOOL_SESS} UNION ALL {ZH_TOOL_SESS} UNION ALL {BENCH_ZC_TOOL_SESS}");
+    let cx_model = format!("{CX_MODEL} UNION ALL {BENCH_CX_MODEL}");
+    let cx_tool_s = format!("{CX_TOOL_SESS} UNION ALL {BENCH_CX_TOOL_SESS}");
+    let dsh_model = format!("{DSH_MODEL} UNION ALL {BENCH_DSH_MODEL}");
+    let dsh_tool_s = format!("{DSH_TOOL_SESS} UNION ALL {BENCH_DSH_TOOL_SESS}");
+    let cc_model = format!("{CLAUDE_MODEL} UNION ALL {CLAUDE_INFLIGHT_MODEL} UNION ALL {BENCH_CLAUDE_MODEL}");
+    let cc_tool_s = format!("{CLAUDE_TOOL_SESS} UNION ALL {BENCH_CLAUDE_TOOL_SESS}");
+    let ag_model = format!("{AG_MODEL} UNION ALL {BENCH_AG_MODEL}");
+    let ag_tool_s = format!("{AG_TOOL_SESS} UNION ALL {BENCH_AG_TOOL_SESS}");
     let (model, tool_s) = match filter {
         SourceFilter::All => (
-            format!("{zc_model} UNION ALL {CX_MODEL} UNION ALL {DSH_MODEL} UNION ALL {cc_model} UNION ALL {AG_MODEL} UNION ALL {HM_MODEL} UNION ALL {MM_MODEL} UNION ALL {OTHERS_MODEL}"),
-            format!("{zc_tool_s} UNION ALL {CX_TOOL_SESS} UNION ALL {DSH_TOOL_SESS} UNION ALL {CLAUDE_TOOL_SESS} UNION ALL {AG_TOOL_SESS} UNION ALL {HM_TOOL_SESS} UNION ALL {MM_TOOL_SESS} UNION ALL {OTHERS_TOOL_SESS}"),
+            format!("{zc_model} UNION ALL {cx_model} UNION ALL {dsh_model} UNION ALL {cc_model} UNION ALL {ag_model} UNION ALL {HM_MODEL} UNION ALL {MM_MODEL} UNION ALL {OTHERS_MODEL}"),
+            format!("{zc_tool_s} UNION ALL {cx_tool_s} UNION ALL {dsh_tool_s} UNION ALL {cc_tool_s} UNION ALL {ag_tool_s} UNION ALL {HM_TOOL_SESS} UNION ALL {MM_TOOL_SESS} UNION ALL {OTHERS_TOOL_SESS}"),
         ),
         SourceFilter::Zcode => (zc_model, zc_tool_s),
-        SourceFilter::Codex => (CX_MODEL.to_string(), CX_TOOL_SESS.to_string()),
-        SourceFilter::Dsh => (DSH_MODEL.to_string(), DSH_TOOL_SESS.to_string()),
-        SourceFilter::Claude => (cc_model, CLAUDE_TOOL_SESS.to_string()),
-        SourceFilter::Antigravity => (AG_MODEL.to_string(), AG_TOOL_SESS.to_string()),
+        SourceFilter::Codex => (cx_model, cx_tool_s),
+        SourceFilter::Dsh => (dsh_model, dsh_tool_s),
+        SourceFilter::Claude => (cc_model, cc_tool_s),
+        SourceFilter::Antigravity => (ag_model, ag_tool_s),
         SourceFilter::Hermes => (HM_MODEL.to_string(), HM_TOOL_SESS.to_string()),
         SourceFilter::Mimo => (MM_MODEL.to_string(), MM_TOOL_SESS.to_string()),
         SourceFilter::Others => (OTHERS_MODEL.to_string(), OTHERS_TOOL_SESS.to_string()),
@@ -566,6 +633,7 @@ mod tests {
             1,
             15,
             &pricing,
+            crate::types::DataScope::All,
             &crate::types::RequestLogFilters::default(),
             None,
             None,
@@ -598,6 +666,7 @@ mod tests {
             1,
             15,
             &pricing,
+            crate::types::DataScope::All,
             &crate::types::RequestLogFilters {
                 status: Some("error".into()),
                 ..Default::default()
@@ -619,6 +688,7 @@ mod tests {
             1,
             15,
             &pricing,
+            crate::types::DataScope::All,
             &crate::types::RequestLogFilters {
                 search: Some("idle timeout".into()),
                 ..Default::default()
@@ -637,6 +707,7 @@ mod tests {
             1,
             15,
             &pricing,
+            crate::types::DataScope::All,
             &crate::types::RequestLogFilters {
                 models: Some(vec!["MODEL-A".into(), "claude-opus-5-5".into()]),
                 ..Default::default()
@@ -654,6 +725,7 @@ mod tests {
             1,
             15,
             &pricing,
+            crate::types::DataScope::All,
             &crate::types::RequestLogFilters {
                 providers: Some(vec!["zc:p1".into()]),
                 ..Default::default()
@@ -677,6 +749,7 @@ mod tests {
             1,
             15,
             &pricing,
+            crate::types::DataScope::All,
             &crate::types::RequestLogFilters::default(),
             None,
             None,
@@ -697,6 +770,7 @@ mod tests {
             1,
             15,
             &pricing,
+            crate::types::DataScope::All,
             &crate::types::RequestLogFilters::default(),
             None,
             None,
@@ -754,7 +828,7 @@ mod tests {
 
         // 1) 「全部」视图：dsh-w1 挂入 ag-root（保留 source=dsh），dsh-orphan 因父不在库守卫退回独立组
         let conn_all = open_index_query(&index, SourceFilter::All).unwrap();
-        let all_res = crate::queries::get_request_log_filtered(&conn_all, &range, 1, 15, &pricing, &filters, None, None).unwrap();
+        let all_res = crate::queries::get_request_log_filtered(&conn_all, &range, 1, 15, &pricing, crate::types::DataScope::All, &filters, None, None).unwrap();
         assert_eq!(all_res.total, 2);
         let ag_grp = all_res.groups.iter().find(|g| g.session_id == "ag:ag-root").unwrap();
         assert_eq!(ag_grp.requests.len(), 2);
@@ -769,7 +843,7 @@ mod tests {
 
         // 2) 「仅 DSH」视图：完整保留 dsh-w1，双点保持 ["antigravity", "dsh"]，带 delegatedFrom + 父标题
         let conn_dsh = open_index_query(&index, SourceFilter::Dsh).unwrap();
-        let dsh_res = crate::queries::get_request_log_filtered(&conn_dsh, &range, 1, 15, &pricing, &filters, None, None).unwrap();
+        let dsh_res = crate::queries::get_request_log_filtered(&conn_dsh, &range, 1, 15, &pricing, crate::types::DataScope::All, &filters, None, None).unwrap();
         assert_eq!(dsh_res.total, 2);
         let w1 = dsh_res.groups.iter().find(|g| g.session_id == "dsh:dsh-w1").unwrap();
         assert_eq!(w1.collab_sources, vec!["antigravity", "dsh"]);
@@ -780,7 +854,7 @@ mod tests {
 
         // 3) 「仅 Antigravity」视图：仅含 1 条 AG 请求（0 混入 DSH），双点保持 ["antigravity", "dsh"]，带 delegatedChildren
         let conn_ag = open_index_query(&index, SourceFilter::Antigravity).unwrap();
-        let ag_res = crate::queries::get_request_log_filtered(&conn_ag, &range, 1, 15, &pricing, &filters, None, None).unwrap();
+        let ag_res = crate::queries::get_request_log_filtered(&conn_ag, &range, 1, 15, &pricing, crate::types::DataScope::All, &filters, None, None).unwrap();
         assert_eq!(ag_res.total, 1);
         let ag_only = &ag_res.groups[0];
         assert_eq!(ag_only.requests.len(), 1);

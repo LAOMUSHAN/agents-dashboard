@@ -29,6 +29,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const SCHEMA_VERSION: &str = "2";
+/// 标题同步修复版本：一次性重扫现存 JSONL 的最后一个 custom-title，修复旧索引里
+/// 被后续 last-prompt 增量覆盖的标题；只更新标题，不重建用量表。
+const TITLE_SYNC_VERSION: &str = "1";
 const DEFAULT_BUDGET_MS: u64 = 250;
 
 pub fn default_projects_root() -> PathBuf {
@@ -217,6 +220,15 @@ impl ClaudeIndexer {
 
         let files = self.scan()?;
         let mut stored = self.load_files(&conn)?;
+        let title_sync_pending = conn
+            .query_row(
+                "SELECT value FROM claude_meta WHERE key='title_sync_version'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .as_deref()
+            != Some(TITLE_SYNC_VERSION);
         // 空索引（首次建库 / schema 升级后）一次建完，避免首屏只有半个 Claude
         let effective_full = full || stored.is_empty();
         let started = Instant::now();
@@ -239,6 +251,20 @@ impl ClaudeIndexer {
                 Ok(()) => parsed_files += 1,
                 Err(e) => errors.push(format!("{}: {e}", f.path.display())),
             }
+        }
+
+        // 全量重建本身会按完整 JSONL 重新计算标题，无需再做一次额外扫盘。
+        let title_reconciled = if title_sync_pending && !effective_full {
+            reconcile_custom_titles(&conn, &files)?
+        } else {
+            0
+        };
+        if title_sync_pending {
+            conn.execute(
+                "INSERT INTO claude_meta(key,value) VALUES('title_sync_version',?1)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![TITLE_SYNC_VERSION],
+            )?;
         }
 
         // 仅移除 claude_files 中已不存在的路径追踪记录，保留 claude_session / model_usage / tool_usage 历史总账：
@@ -264,7 +290,7 @@ impl ClaudeIndexer {
             tx.commit()?;
         }
 
-        let mutated = parsed_files > 0 || effective_full;
+        let mutated = parsed_files > 0 || effective_full || title_reconciled > 0;
         if mutated {
             conn.execute(
                 "INSERT INTO claude_meta(key,value) VALUES('last_indexed_at',?1)
@@ -438,6 +464,20 @@ impl ClaudeIndexer {
         };
         let start_offset = if rebuild { 0 } else { stored.map(|s| s.offset).unwrap_or(0) };
         let last_event_at = stored.map(|s| s.last_event_at).unwrap_or(0);
+        // 增量读取从旧 offset 开始，必须继承库里已有标题；否则只追加了 last-prompt /
+        // agent-name 的片段会把 acc.title 从 None 填成提示词，覆盖先前已落库的 custom-title。
+        let existing_title: Option<String> = if rebuild {
+            None
+        } else {
+            conn.query_row(
+                "SELECT title FROM claude_session WHERE id=?1",
+                params![file.session_key],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten()
+            .filter(|s| !s.trim().is_empty())
+        };
 
         let tx = conn.transaction()?;
         if rebuild {
@@ -448,6 +488,7 @@ impl ClaudeIndexer {
         let mut state = ParseState {
             file,
             acc: SessionAcc {
+                title: existing_title,
                 last_event_at,
                 ..Default::default()
             },
@@ -507,6 +548,60 @@ impl ClaudeIndexer {
         tx.commit()?;
         Ok(())
     }
+}
+
+/// 一次性的标题对账：只扫现存 JSONL 的最后一个 `custom-title`，修复旧索引中
+/// 已被后续 last-prompt 增量覆盖的标题；不重写 usage/tool 行。
+fn reconcile_custom_titles(conn: &Connection, files: &[ClaudeFile]) -> Result<usize, AppError> {
+    let mut upd = conn.prepare(
+        "UPDATE claude_session SET title=?2 WHERE id=?1 AND title IS NOT ?2",
+    )?;
+    let mut updated = 0usize;
+    for f in files {
+        let Some(title) = latest_custom_title(&f.path) else {
+            continue;
+        };
+        updated += upd.execute(params![f.session_key, title])?;
+    }
+    Ok(updated)
+}
+
+fn latest_custom_title(path: &Path) -> Option<String> {
+    let file = File::open(path).ok()?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut buf = Vec::new();
+    let mut latest: Option<String> = None;
+    loop {
+        buf.clear();
+        let n = reader.read_until(b'\n', &mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        // custom-title 行很短；大体积 assistant/attachment 行直接跳过，避免逐字节扫描。
+        if buf.len() > 64 * 1024 {
+            continue;
+        }
+        if !buf.windows(12).any(|w| w == b"custom-title") {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(&buf) else {
+            continue;
+        };
+        let text = text.trim();
+        if record_type(text) != Some("custom-title") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(text) else {
+            continue;
+        };
+        if let Some(t) = v.get("customTitle").and_then(Value::as_str) {
+            let t = t.trim();
+            if !t.is_empty() {
+                latest = Some(t.to_string());
+            }
+        }
+    }
+    latest
 }
 
 impl<'a> ParseState<'a> {
