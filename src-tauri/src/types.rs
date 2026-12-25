@@ -873,6 +873,17 @@ pub struct SourceTotal {
     pub requests: i64,
 }
 
+/// 轻量运行态快照（get_live_state）：只含实时 Token 速度与全局运行态汇总。
+/// 与 get_dashboard 的完整聚合解耦，供 2 秒自适应心跳使用，不触发面板重算。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveStatePayload {
+    /// 实时 Token 速度；调用方没有给窗口长度时为 None
+    pub token_rate: Option<TokenRate>,
+    /// 全局实时运行态汇总（含主对话与并发子智能体）
+    pub live_summary: LiveSessionsSummary,
+}
+
 /// 仪表盘一次性返回的全部数据：一次 IPC、一个数据库快照，
 /// 避免 13 个命令各查一遍导致同一屏里的数字来自不同时刻。
 #[derive(Debug, Clone, Serialize)]

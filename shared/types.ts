@@ -387,6 +387,12 @@ export interface LiveSessionsSummary {
   sessions: LiveSessionStatus[];
 }
 
+/** 轻量运行态快照（get_live_state）：实时 Token 速度 + 全局运行态汇总 */
+export interface LiveStatePayload {
+  tokenRate: TokenRate | null;
+  liveSummary: LiveSessionsSummary;
+}
+
 /** 请求日志服务端筛选参数 */
 export interface RequestLogFilters {
   search?: string;

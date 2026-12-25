@@ -283,6 +283,7 @@ impl Inner {
     fn sync_live_sources(
         &self,
         filter: SourceFilter,
+        sync_others: bool,
     ) -> (
         [u64; analytics::PART_COUNT],
         antigravity::AgLiveSnapshot,
@@ -346,7 +347,9 @@ impl Inner {
                     self.mimo.lock().map(|g| g.data_version()).unwrap_or(1)
                 });
                 let h_ot = s.spawn(|| {
-                    if inc_ot {
+                    // 2 秒运行态心跳不扫 NAS：Others 由 5 秒 othersSummary 或 30 秒主面板刷新同步，
+                    // 这里只读取它当前的版本号，避免高频 SMB 打开拖慢本机与共享盘。
+                    if inc_ot && sync_others {
                         let _ = self.ensure_others(false);
                     }
                     self.others.lock().map(|g| g.data_version()).unwrap_or(1)
@@ -576,6 +579,8 @@ impl Inner {
             names.insert(format!("dsh:{id}"), name);
         }
         names.insert("cx:openai".to_string(), "OpenAI".to_string());
+        names.insert("cx:custom".to_string(), "Custom".to_string());
+        names.insert("cx:unknown".to_string(), "Unknown".to_string());
         names.insert("cc:anthropic".to_string(), "Anthropic".to_string());
         names.insert("ag:google-gemini".to_string(), "Google Gemini".to_string());
         names.insert("ag:google-vertex".to_string(), "Google Vertex".to_string());
@@ -689,6 +694,41 @@ impl Inner {
             sources,
             capabilities,
         ))
+    }
+
+    /// 轻量运行态快照：实时 Token 速度 + 运行态汇总。
+    /// 不重算仪表盘聚合；只同步运行态源（不扫 NAS Others），版本变化时才重载脏分区。
+    fn query_live_state(
+        &self,
+        filter: SourceFilter,
+        rate_window_sec: Option<i64>,
+        rate_window_auto: bool,
+    ) -> Result<types::LiveStatePayload, AppError> {
+        let (versions, ag_live, hm_live, zc_live) = self.sync_live_sources(filter, false);
+        let delegations = self.ensure_delegations();
+        let mut engine = self
+            .analytics
+            .lock()
+            .expect("analytics engine mutex poisoned");
+        engine.sync_partitions(&self.index_path, versions)?;
+        engine.set_delegations(delegations);
+        engine.set_ag_live(ag_live);
+        engine.set_hm_live(hm_live);
+        engine.set_zc_live(zc_live);
+        let now = queries::now_ms();
+        let rate_window = rate_window_sec.map(|s| s.clamp(1, 86_400));
+        let effective_rate_window = match rate_window {
+            Some(w) if rate_window_auto => {
+                Some(engine.suggest_rate_window_sec(filter, w.max(30), 180, now))
+            }
+            other => other,
+        };
+        let token_rate = effective_rate_window.map(|w| engine.compute_token_rate(filter, w, now));
+        let live_summary = engine.query_live_sessions(filter, now);
+        Ok(types::LiveStatePayload {
+            token_rate,
+            live_summary,
+        })
     }
 }
 
@@ -975,7 +1015,7 @@ async fn get_live_sessions(
     let inner = state.inner.clone();
     let filter = source.unwrap_or_default();
     tauri::async_runtime::spawn_blocking(move || {
-        let (versions, ag_live, hm_live, zc_live) = inner.sync_live_sources(filter);
+        let (versions, ag_live, hm_live, zc_live) = inner.sync_live_sources(filter, true);
         let delegations = inner.ensure_delegations();
         let mut engine = inner
             .analytics
@@ -987,6 +1027,24 @@ async fn get_live_sessions(
         engine.set_hm_live(hm_live);
         engine.set_zc_live(zc_live);
         Ok(engine.query_live_sessions(filter, queries::now_ms()))
+    })
+    .await
+    .map_err(|e| AppError::Task(e.to_string()))?
+}
+
+/// 轻量运行态快照：实时 Token 速度 + 运行态汇总（不重算仪表盘聚合，不扫 NAS Others）
+#[tauri::command]
+async fn get_live_state(
+    state: tauri::State<'_, AppState>,
+    source: Option<SourceFilter>,
+    rate_window_sec: Option<i64>,
+    rate_window_auto: Option<bool>,
+) -> Result<types::LiveStatePayload, AppError> {
+    let inner = state.inner.clone();
+    let filter = source.unwrap_or_default();
+    let auto = rate_window_auto.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || {
+        inner.query_live_state(filter, rate_window_sec, auto)
     })
     .await
     .map_err(|e| AppError::Task(e.to_string()))?
@@ -1549,6 +1607,7 @@ pub fn run() {
             get_providers,
             get_requests,
             get_live_sessions,
+            get_live_state,
             get_ui_prefs,
             save_ui_prefs,
             get_tools,

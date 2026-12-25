@@ -6,6 +6,7 @@ import type {
   HeatCell,
   LatencyStat,
   LiveSessionsSummary,
+  LiveStatePayload,
   ModelStat,
   ModelTrendPoint,
   OthersBurstFilters,
@@ -88,6 +89,9 @@ export const api = {
     }),
   liveSessions: (source: SourceFilter = "all") =>
     invoke<LiveSessionsSummary>("get_live_sessions", { source }),
+  /** 轻量运行态快照：实时速度 + 运行态汇总，不重算仪表盘聚合（2 秒自适应心跳） */
+  liveState: (source: SourceFilter = "all", rateWindowSec?: number, rateWindowAuto?: boolean) =>
+    invoke<LiveStatePayload>("get_live_state", { source, rateWindowSec, rateWindowAuto }),
   // Others 同表页签（方案 03 + M2）：轻量汇总（<1ms）/ 自然波次分页 / 单波次展开逐条
   othersSummary: (range: Range) =>
     invoke<OthersSummaryPayload>("get_others_summary", { range: resolveRange(range) }),

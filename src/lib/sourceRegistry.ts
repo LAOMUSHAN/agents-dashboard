@@ -52,7 +52,7 @@ export const SOURCE_REGISTRY: Record<SourceId, SourceMeta> = {
     id: "codex",
     label: "Codex",
     shortLabel: "CX",
-    description: "来自 Codex 官方会话日志",
+    description: "来自 Codex 会话日志（支持任意模型/Provider）",
     indexed: true,
     tone: "codex",
     colorVar: "var(--src-codex)",

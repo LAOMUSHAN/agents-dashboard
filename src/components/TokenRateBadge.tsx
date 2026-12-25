@@ -299,6 +299,14 @@ export function TokenRateBadge({
     }
   }, [dataUpdatedAt]);
 
+  // 运行态速度（2 秒心跳）到达时直接更新显示数字；进度环仍只跟随定时刷新的 dataUpdatedAt 闭环
+  useEffect(() => {
+    if (!rate || !displayRate) return;
+    if (rate.sampledAt === displayRate.sampledAt) return;
+    if (stateRef.current.phase === "closing") return;
+    setDisplayRate(rate);
+  }, [rate, displayRate]);
+
   // 测量胶囊尺寸
   useLayoutEffect(() => {
     const el = trackRef.current;

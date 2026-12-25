@@ -4,7 +4,7 @@
 //! - `sessions/**/*.jsonl[.zst]` 与 `archived_sessions/**/*.jsonl[.zst]`（含归档会话）
 //! - `state_5.sqlite`（只读：补齐会话标题、子代理父子边 `thread_spawn_edges`）
 //! - `backups_state/provider-sync/*/db/state_5.sqlite`（只读：还原曾被 Codex++ provider-sync
-//!   改写成 `custom` 的官方 OpenAI 历史会话原始 `model_provider`）
+//!   改写的会话原始 `model_provider`，不作为 provider 准入过滤）
 //!
 //! 运行边界与 `dsh.rs` / `claude.rs` / `antigravity.rs` 一致：
 //! - 没有常驻后台线程、定时器或文件 watcher；只在 `ensure_fresh` 被调用时工作。
@@ -12,11 +12,12 @@
 //! - 只写共享索引库 `dsh-index.sqlite` 的 `codex_*` 表，源库与日志始终只读打开。
 //!
 //! 解析口径（按产品约束定稿）：
-//! - **仅统计官方 OpenAI 流量**（`effective_provider == "openai"`），自定义中转流量一律剔除。
-//! - **剔除无模型名的调用**（`turn_context.model` 为空时不入库）。
+//! - **不限制 provider**：任意 `model_provider` 均入库，`provider_id` 保留会话记录的真实值；
+//!   provider-sync 备份仅用于还原被改写的历史归属，不再把 `custom` 等来源整份剔除。
+//! - **模型名缺失不丢真实用量**：优先 `turn_context.model`，缺失时回退 `token_usage_record.payload.model` 或最近模型，仍缺失记 `unknown`；全 0 空壳事件跳过。
 //! - **含归档会话**（同时扫描 `sessions` 与 `archived_sessions`）。
 //! - **首次建索引一次性并行扫完**（多核 LPT 调度 + 字节级快筛跳过大体积截图/工具回包正文）。
-//! - OpenAI Responses API 的 `input_tokens` 已含 `cached_input_tokens`、`output_tokens`
+//! - Codex Responses usage 的 `input_tokens` 已含 `cached_input_tokens`、`output_tokens`
 //!   已含 `reasoning_output_tokens`，直接写入不做二次叠加，仅对脏行做防御钳制。
 //! - 分页续写文件（`<sid>_<part>.jsonl.zst`）按文件路径独立入账、共用 `session_id`；
 //!   fork 文件（`forked_from_id != null`）按 UUIDv7 `turn_id < session_id` 与建文件瞬间回放窗
@@ -39,6 +40,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const SCHEMA_VERSION: &str = "2";
+/// provider 解析口径迁移版本：首次升级时仅清空 skipped 跟踪行，让旧过滤漏掉的文件重新解析。
+const PROVIDER_SCOPE_VERSION: &str = "all";
 /// 单次 LLM 请求耗时上限（10 分钟）；超过视为审批等待或系统休眠，耗时记 NULL 避免拉偏速度
 const MAX_LLM_DURATION_MS: i64 = 600_000;
 /// 方案 A2 正文段测速门槛：过滤极短正文与时间戳量化噪声
@@ -118,8 +121,8 @@ struct StateMeta {
 }
 
 impl StateMeta {
-    /// 判定会话在原始运行时的真实 provider：
-    /// 优先取最早 provider-sync 备份记录（避免被 Codex++ 批量改成 custom 误伤），
+    /// 解析会话的 provider 元数据（只影响归属，不作为入库门槛）：
+    /// 优先取最早 provider-sync 备份记录（避免被 Codex++ 批量改写误伤），
     /// 否则取 state_5.sqlite 或 rollout session_meta 中的值。
     fn effective_provider<'a>(
         &'a self,
@@ -127,14 +130,18 @@ impl StateMeta {
         file_provider: Option<&'a str>,
     ) -> Option<&'a str> {
         if let Some(orig) = self.original_providers.get(session_id) {
-            return Some(orig.as_str());
-        }
-        if let Some(t) = self.threads.get(session_id) {
-            if !t.model_provider.is_empty() {
-                return Some(t.model_provider.as_str());
+            let trimmed = orig.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
             }
         }
-        file_provider
+        if let Some(t) = self.threads.get(session_id) {
+            let trimmed = t.model_provider.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+        file_provider.map(str::trim).filter(|s| !s.is_empty())
     }
 }
 
@@ -300,6 +307,39 @@ impl CodexIndexer {
                 .ok()
                 .flatten();
         }
+
+        // 旧版本把非 openai 会话写成 skipped=1；升级后只清掉这些跟踪行，让文件重新进入解析队列，
+        // 不整体清空用量表，避免丢失上游已删除文件对应的历史总账。
+        let provider_scope_migrated = if !full_rebuild {
+            let scope_ver: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM codex_meta WHERE key = 'provider_scope_version'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| AppError::Unavailable(format!("读取 Codex provider 迁移版本失败: {e}")))?;
+            if scope_ver.as_deref() != Some(PROVIDER_SCOPE_VERSION) {
+                let tx = conn
+                    .transaction()
+                    .map_err(|e| AppError::Unavailable(format!("开启 Codex provider 迁移事务失败: {e}")))?;
+                tx.execute("DELETE FROM codex_files WHERE skipped != 0", [])
+                    .map_err(db_err)?;
+                tx.execute(
+                    "INSERT INTO codex_meta(key, value) VALUES('provider_scope_version', ?1)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    [PROVIDER_SCOPE_VERSION],
+                )
+                .map_err(db_err)?;
+                tx.commit()
+                    .map_err(|e| AppError::Unavailable(format!("提交 Codex provider 迁移失败: {e}")))?;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
 
         let stored = load_stored_files(&conn)?;
         let discovered = discover_rollout_files(&self.codex_home);
@@ -679,6 +719,12 @@ impl CodexIndexer {
             )
             .map_err(db_err)?;
             tx.execute(
+                "INSERT INTO codex_meta(key, value) VALUES('provider_scope_version', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [PROVIDER_SCOPE_VERSION],
+            )
+            .map_err(db_err)?;
+            tx.execute(
                 "INSERT INTO codex_meta(key, value) VALUES('indexed_at', ?1)
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 [now.to_string()],
@@ -703,6 +749,7 @@ impl CodexIndexer {
         self.last_check = Some(Instant::now());
         self.last_state_stamp = cur_state_stamp;
         let data_mutated = full_rebuild
+            || provider_scope_migrated
             || !parsed.is_empty()
             || !migrated_old_paths.is_empty()
             || state_changed;
@@ -1121,7 +1168,7 @@ fn parse_reader<R: BufRead>(
     let mut is_subagent = false;
     let mut is_guardian = false;
     let mut agent_label: Option<String> = None;
-    let mut provider_decided = false;
+    let mut provider_id = "unknown".to_string();
 
     let mut cur_model: Option<String> = None;
     let mut cur_turn_ms: Option<i64> = None;
@@ -1193,6 +1240,11 @@ fn parse_reader<R: BufRead>(
                             .get("model_provider")
                             .and_then(|s| s.as_str())
                             .map(|s| s.to_string());
+                        let sid_str = session_id.as_deref().unwrap_or("");
+                        provider_id = state_meta
+                            .effective_provider(sid_str, file_provider.as_deref())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| "unknown".to_string());
                         if let Some(cwd) = pl.get("cwd").and_then(|s| s.as_str()) {
                             file_cwd = cwd.to_string();
                         }
@@ -1226,29 +1278,13 @@ fn parse_reader<R: BufRead>(
                             }
                         }
 
-                        // 立即判定是否属于官方 OpenAI 流量：非 openai 立刻早退，省去解压剩余内容
-                        let sid_str = session_id.as_deref().unwrap_or("");
-                        let eff = state_meta.effective_provider(sid_str, file_provider.as_deref());
-                        provider_decided = true;
-                        if eff != Some("openai") {
-                            return ParsedFile {
-                                canonical: file.canonical.clone(),
-                                size: file.size,
-                                mtime: file.mtime,
-                                session_id,
-                                skipped: true,
-                                session: None,
-                                models: Vec::new(),
-                                tools: Vec::new(),
-                            };
-                        }
                     }
                 }
             }
             continue;
         }
 
-        // 若尚未见过 session_meta 但文件不是 openai，保持解析直到看见；已判定为 openai 才走下面快路径
+        // provider 不再作为早退条件；未见到 session_meta 时继续解析，最终按 session_id 是否有效决定是否跳过。
         let ts_ms = extract_json_str(head, b"\"timestamp\":\"").and_then(parse_iso_ms);
 
         // 2) turn_context：记录模型名、turn_id（用于 fork 重放判定）与 cwd
@@ -1310,13 +1346,22 @@ fn parse_reader<R: BufRead>(
                     );
                     if !replay {
                         if let Some(pl) = v.get("payload") {
+                            if let Some(m) = pl
+                                .get("model")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                cur_model = Some(m.to_string());
+                            }
                             if let Some(u) = pl.get("usage") {
                                 let (inp, cached, cwrite, out, reason) = extract_usage_fields(u);
                                 // 同步记住这笔 usage，防止紧随其后的 event_msg/token_count 重复入账
                                 last_tur_usage = Some((inp, cached, cwrite, out, reason));
-                                if let (Some(model), Some(sid)) =
-                                    (cur_model.as_ref(), session_id.as_ref())
-                                {
+                                if let Some(sid) = session_id.as_ref() {
+                                    let model = cur_model
+                                        .clone()
+                                        .unwrap_or_else(|| "unknown".to_string());
                                     call_seq += 1;
                                     let resp_id = pl
                                         .get("response_id")
@@ -1340,7 +1385,7 @@ fn parse_reader<R: BufRead>(
                                         file_path: file.canonical.clone(),
                                         session_id: sid.clone(),
                                         model_id: model.clone(),
-                                        provider_id: "openai".to_string(),
+                                        provider_id: provider_id.clone(),
                                         agent: resolve_agent(
                                             sid,
                                             is_subagent,
@@ -1440,17 +1485,16 @@ fn parse_reader<R: BufRead>(
                                 }
                                 last_tur_usage = None;
 
-                                // 剔除无模型名调用（产品明确要求）
-                                let (Some(model), Some(sid)) =
-                                    (cur_model.as_ref(), session_id.as_ref())
-                                else {
-                                    continue;
-                                };
-
                                 // 跳过全 0 的空占位 token_count
                                 if inp == 0 && out == 0 {
                                     continue;
                                 }
+                                let Some(sid) = session_id.as_ref() else {
+                                    continue;
+                                };
+                                let model = cur_model
+                                    .clone()
+                                    .unwrap_or_else(|| "unknown".to_string());
 
                                 call_seq += 1;
                                 // 优先用同轮末条 reasoning/tool_call/assistant 的时间戳作终点，避开工具执行污染
@@ -1473,7 +1517,7 @@ fn parse_reader<R: BufRead>(
                                     file_path: file.canonical.clone(),
                                     session_id: sid.clone(),
                                     model_id: model.clone(),
-                                    provider_id: "openai".to_string(),
+                                    provider_id: provider_id.clone(),
                                     agent: resolve_agent(
                                         sid,
                                         is_subagent,
@@ -1521,9 +1565,10 @@ fn parse_reader<R: BufRead>(
                                 &mut saw_post_fork_gap,
                             );
                             if !replay {
-                                if let (Some(model), Some(sid)) =
-                                    (cur_model.as_ref(), session_id.as_ref())
-                                {
+                                if let Some(sid) = session_id.as_ref() {
+                                    let model = cur_model
+                                        .clone()
+                                        .unwrap_or_else(|| "unknown".to_string());
                                     call_seq += 1;
                                     let msg = err
                                         .get("message")
@@ -1542,7 +1587,7 @@ fn parse_reader<R: BufRead>(
                                         file_path: file.canonical.clone(),
                                         session_id: sid.clone(),
                                         model_id: model.clone(),
-                                        provider_id: "openai".to_string(),
+                                        provider_id: provider_id.clone(),
                                         agent: resolve_agent(
                                             sid,
                                             is_subagent,
@@ -1582,14 +1627,17 @@ fn parse_reader<R: BufRead>(
                     &mut saw_post_fork_gap,
                 );
                 if !replay {
-                    if let (Some(model), Some(sid)) = (cur_model.as_ref(), session_id.as_ref()) {
+                    if let Some(sid) = session_id.as_ref() {
+                        let model = cur_model
+                            .clone()
+                            .unwrap_or_else(|| "unknown".to_string());
                         call_seq += 1;
                         models.push(ModelRow {
                             id: format!("{file_tag}:abort:{call_seq}"),
                             file_path: file.canonical.clone(),
                             session_id: sid.clone(),
                             model_id: model.clone(),
-                            provider_id: "openai".to_string(),
+                            provider_id: provider_id.clone(),
                             agent: resolve_agent(
                                 sid,
                                 is_subagent,
@@ -1722,33 +1770,30 @@ fn parse_reader<R: BufRead>(
         };
     };
 
-    if !provider_decided
-        && state_meta.effective_provider(&sid, file_provider.as_deref()) != Some("openai")
-    {
-        return ParsedFile {
-            canonical: file.canonical.clone(),
-            size: file.size,
-            mtime: file.mtime,
-            session_id: Some(sid),
-            skipped: true,
-            session: None,
-            models: Vec::new(),
-            tools: Vec::new(),
-        };
+    // provider 是会话元数据，不是入库门槛；解析完成后统一落到所有请求行，避免早退或硬编码。
+    let provider_id = state_meta
+        .effective_provider(&sid, file_provider.as_deref())
+        .map(str::to_string)
+        .unwrap_or_else(|| "unknown".to_string());
+    for m in &mut models {
+        m.provider_id = provider_id.clone();
     }
 
     // 文件末尾仍有未闭合且不在等待工具执行的 10 分钟内新鲜调用：记一条 running 供实时速度在途感知；
     // 若正在等待工具返回，则把 15 分钟内新鲜的 pending_tools 记为 running 工具（不进 model_usage，不污染实时流速）
     let parse_now = now_ms();
     if pending_tools.is_empty() {
-        if let (Some(st), Some(model)) = (active_call_start_ms, cur_model.as_ref()) {
+        if let Some(st) = active_call_start_ms {
             if st > 0 && parse_now >= st && parse_now - st <= 600_000 {
+                let model = cur_model
+                    .clone()
+                    .unwrap_or_else(|| "unknown".to_string());
                 models.push(ModelRow {
                     id: format!("{file_tag}:running"),
                     file_path: file.canonical.clone(),
                     session_id: sid.clone(),
-                    model_id: model.clone(),
-                    provider_id: "openai".to_string(),
+                    model_id: model,
+                    provider_id: provider_id.clone(),
                     agent: resolve_agent(
                         &sid,
                         is_subagent,
@@ -1793,8 +1838,7 @@ fn parse_reader<R: BufRead>(
         .get(&sid)
         .cloned()
         .or(source_parent_id)
-        // 只挂接到同样是官方 OpenAI 的父会话，避免指向已被剔除的自定义中转父会话
-        .filter(|pid| state_meta.effective_provider(pid, Some("openai")) == Some("openai"));
+        .filter(|pid| pid != &sid);
     let directory = tm
         .map(|t| t.cwd.clone())
         .filter(|d| !d.is_empty())
@@ -1893,7 +1937,7 @@ fn is_fork_replay(
     false
 }
 
-/// 提取 OpenAI Responses usage，并对偶发脏行（cached > input / reasoning > output）做钳制。
+/// 提取 Codex Responses usage，并对偶发脏行（cached > input / reasoning > output）做钳制。
 fn extract_usage_fields(u: &Value) -> (i64, i64, i64, i64, i64) {
     let inp = i64_field(u, "input_tokens").max(0);
     let cached = i64_field(u, "cached_input_tokens").max(0).min(inp);
@@ -2135,17 +2179,22 @@ mod tests {
         conn.execute_batch(sql).unwrap();
     }
 
+    fn iso_after_ms(offset_ms: i64) -> String {
+        (chrono::Utc::now() + chrono::Duration::milliseconds(offset_ms))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    }
+
     #[test]
-    fn filters_custom_recovers_provider_sync_and_includes_archived() {
+    fn indexes_all_providers_recovers_provider_sync_and_includes_archived() {
         let dir = temp_dir("provider-sync");
         let codex_home = dir.join(".codex");
         let index_db = dir.join("index.sqlite");
 
         // 1) 历史官方会话：当前被 Codex++ 改成了 custom，但在 provider-sync 备份里是 openai
         let sid_recovered = "019f79a0-ee76-7981-a351-e92701051d8c";
-        // 2) 真正的自定义中转会话：备份与当前都是 custom → 必须彻底剔除
+        // 2) 真正的自定义中转会话：备份与当前都是 custom → 必须纳入并保留 custom provider
         let sid_custom = "01a09c64-c703-7691-8315-8f0fcab52415";
-        // 3) 归档的官方会话 → 必须纳入
+        // 3) 归档的官方会话：备份是 openai、当前被改写为 custom → 恢复 openai 并纳入
         let sid_archived = "019f5ae5-3adf-7722-95ac-3e94d76a54da";
 
         make_state_db(
@@ -2170,7 +2219,7 @@ mod tests {
             &codex_home.join(format!("sessions/2026/07/19/rollout-2026-07-19-{sid_recovered}.jsonl.zst")),
             &[
                 &format!(r#"{{"timestamp":"2026-07-19T09:00:00.000Z","type":"session_meta","payload":{{"id":"{sid_recovered}","model_provider":"custom","cwd":"C:\\proj","thread_source":"user"}}}}"#),
-                // 无模型名调用 → 必须剔除
+                // 无模型名但带真实用量 → 记 unknown，不丢请求
                 r#"{"timestamp":"2026-07-19T09:00:01.000Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":10,"reasoning_output_tokens":0,"total_tokens":110},"last_token_usage":{"input_tokens":100,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":10,"reasoning_output_tokens":0,"total_tokens":110}}}}"#,
                 r#"{"timestamp":"2026-07-19T09:00:02.000Z","type":"event_msg","payload":{"type":"task_started"}}"#,
                 r#"{"timestamp":"2026-07-19T09:00:02.001Z","type":"turn_context","payload":{"turn_id":"019f79a0-f32a-77f0-9bef-bf49f1849673","model":"gpt-5.6-luna"}}"#,
@@ -2204,21 +2253,32 @@ mod tests {
         let mut indexer = CodexIndexer::new(codex_home, index_db.clone());
         let stats = indexer.ensure_fresh(true).unwrap();
         assert!(stats.available);
-        assert_eq!(stats.sessions, 2); // recovered + archived; custom excluded
-        assert_eq!(stats.requests, 2); // 1 in recovered (no-model + dup skipped), 1 in archived
+        assert_eq!(stats.sessions, 3);
+        assert_eq!(stats.requests, 4);
         assert_eq!(stats.tools, 1);
 
         let conn = Connection::open(&index_db).unwrap();
         let (dur, inp, cached, out, reason): (Option<i64>, i64, i64, i64, Option<i64>) = conn
             .query_row(
                 "SELECT duration_ms, input_tokens, cache_read_input_tokens, output_tokens, reasoning_tokens
-                   FROM codex_model_usage WHERE session_id = ?1",
+                   FROM codex_model_usage WHERE session_id = ?1 AND model_id = 'gpt-5.6-luna'",
                 [sid_recovered],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .unwrap();
         assert_eq!(dur, Some(3000));
         assert_eq!((inp, cached, out, reason), (1000, 800, 200, Some(90)));
+
+        let (unknown_model, unknown_input): (String, i64) = conn
+            .query_row(
+                "SELECT model_id, input_tokens FROM codex_model_usage
+                  WHERE session_id = ?1 AND model_id = 'unknown'",
+                [sid_recovered],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(unknown_model, "unknown");
+        assert_eq!(unknown_input, 100);
 
         let (tname, tstatus, tdur): (String, String, Option<i64>) = conn
             .query_row(
@@ -2228,6 +2288,33 @@ mod tests {
             )
             .unwrap();
         assert_eq!((tname.as_str(), tstatus.as_str(), tdur), ("exec_command", "completed", Some(10_000)));
+
+        let custom_provider: String = conn
+            .query_row(
+                "SELECT provider_id FROM codex_model_usage WHERE session_id = ?1",
+                [sid_custom],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(custom_provider, "custom");
+        let custom_tokens: i64 = conn
+            .query_row(
+                "SELECT input_tokens FROM codex_model_usage WHERE session_id = ?1",
+                [sid_custom],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(custom_tokens, 99_999);
+        for sid in [sid_recovered, sid_archived] {
+            let provider: String = conn
+                .query_row(
+                    "SELECT provider_id FROM codex_model_usage WHERE session_id = ?1",
+                    [sid],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(provider, "openai");
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2389,7 +2476,11 @@ mod tests {
             &qconn,
             &range,
             &pricing_path,
-            &HashMap::from([("cx:openai".to_string(), "OpenAI".to_string())]),
+            &HashMap::from([
+                ("cx:openai".to_string(), "OpenAI".to_string()),
+                ("cx:custom".to_string(), "Custom".to_string()),
+                ("cx:unknown".to_string(), "Unknown".to_string()),
+            ]),
         )
         .unwrap();
 
@@ -2440,11 +2531,308 @@ mod tests {
         }
 
         assert!(stats.available);
-        assert_eq!(inc.parsed_files, 0);
-        assert!(summary.unpriced_models.is_empty(), "unpriced={:?}", summary.unpriced_models);
-        assert!(models.iter().all(|m| !m.model_id.contains("gemini") && !m.model_id.contains("deepseek")));
+        assert!(stats.requests > 0);
+        assert!(inc.parsed_files <= stats.files);
+        assert!(!models.is_empty());
         assert!(summary.decode_tokens_per_sec.is_some());
         assert!(ttft_rows > 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn indexes_custom_provider_completed_and_running() {
+        let dir = temp_dir("custom-running");
+        let codex_home = dir.join(".codex");
+        let index_db = dir.join("index.sqlite");
+        let sid = "01a2ac23-bef7-7353-b9ea-427f4424cd03";
+        let path = codex_home.join(format!(
+            "sessions/2026/12/25/rollout-2026-12-25T15-39-13-{sid}.jsonl"
+        ));
+        let t0 = iso_after_ms(0);
+        let t1 = iso_after_ms(500);
+        let lines = vec![
+            format!(
+                r#"{{"timestamp":"{t0}","type":"session_meta","payload":{{"id":"{sid}","cwd":"C:\\proj","model_provider":"custom"}}}}"#
+            ),
+            format!(
+                r#"{{"timestamp":"{t0}","type":"turn_context","payload":{{"model":"deepseek-v4.1-flash","cwd":"C:\\proj"}}}}"#
+            ),
+            format!(
+                r#"{{"timestamp":"{t0}","type":"event_msg","payload":{{"type":"task_started"}}}}"#
+            ),
+        ];
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        write_jsonl(&path, &refs);
+
+        let mut indexer = CodexIndexer::new(codex_home.clone(), index_db.clone());
+        let st1 = indexer.ensure_fresh(true).unwrap();
+        assert_eq!(st1.parsed_files, 1);
+        assert_eq!(st1.requests, 1);
+
+        let conn = Connection::open(&index_db).unwrap();
+        let (status, model, provider): (String, String, String) = conn
+            .query_row(
+                "SELECT status, model_id, provider_id FROM codex_model_usage WHERE session_id = ?1",
+                [sid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "running");
+        assert_eq!(model, "deepseek-v4.1-flash");
+        assert_eq!(provider, "custom");
+        drop(conn);
+
+        let usage = format!(
+            r#"{{"timestamp":"{t1}","type":"token_usage_record","payload":{{"response_id":"resp_custom_1","usage":{{"input_tokens":1200,"cached_input_tokens":200,"cache_write_input_tokens":0,"output_tokens":150,"reasoning_output_tokens":30,"total_tokens":1350}}}}}}"#
+        );
+        let mut body = fs::read_to_string(&path).unwrap();
+        body.push_str(&usage);
+        body.push('\n');
+        fs::write(&path, body).unwrap();
+
+        indexer.last_check = None;
+        let st2 = indexer.ensure_fresh(false).unwrap();
+        assert_eq!(st2.parsed_files, 1);
+        assert_eq!(st2.requests, 1);
+
+        let conn = Connection::open(&index_db).unwrap();
+        let (status, model, provider, input, output): (String, String, String, i64, i64) = conn
+            .query_row(
+                "SELECT status, model_id, provider_id, input_tokens, output_tokens
+                   FROM codex_model_usage WHERE session_id = ?1",
+                [sid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "completed");
+        assert_eq!(model, "deepseek-v4.1-flash");
+        assert_eq!(provider, "custom");
+        assert_eq!((input, output), (1200, 150));
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM codex_model_usage WHERE session_id = ?1",
+                [sid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1, "running 行应被 completed 行替换而非叠加");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uses_payload_model_fallback_and_unknown_provider() {
+        let dir = temp_dir("payload-model");
+        let codex_home = dir.join(".codex");
+        let index_db = dir.join("index.sqlite");
+        let sid = "01a2ac23-0000-7000-8000-000000000001";
+        let path = codex_home.join(format!(
+            "sessions/2026/12/25/rollout-2026-12-25T15-40-00-{sid}.jsonl"
+        ));
+        let t0 = iso_after_ms(0);
+        let lines = vec![
+            format!(
+                r#"{{"timestamp":"{t0}","type":"session_meta","payload":{{"id":"{sid}","cwd":"C:\\proj"}}}}"#
+            ),
+            format!(
+                r#"{{"timestamp":"{t0}","type":"token_usage_record","payload":{{"model":"deepseek-v4.1-flash","response_id":"resp_fallback","usage":{{"input_tokens":300,"cached_input_tokens":100,"cache_write_input_tokens":0,"output_tokens":40,"reasoning_output_tokens":5,"total_tokens":340}}}}}}"#
+            ),
+        ];
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        write_jsonl(&path, &refs);
+
+        let mut indexer = CodexIndexer::new(codex_home, index_db.clone());
+        let st = indexer.ensure_fresh(true).unwrap();
+        assert_eq!(st.requests, 1);
+
+        let conn = Connection::open(&index_db).unwrap();
+        let (model, provider, status): (String, String, String) = conn
+            .query_row(
+                "SELECT model_id, provider_id, status FROM codex_model_usage WHERE session_id = ?1",
+                [sid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(model, "deepseek-v4.1-flash");
+        assert_eq!(provider, "unknown");
+        assert_eq!(status, "completed");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_subagent_attaches_to_custom_parent() {
+        let dir = temp_dir("custom-subagent");
+        let codex_home = dir.join(".codex");
+        let index_db = dir.join("index.sqlite");
+        let parent_sid = "019f79a0-ee76-7981-a351-e92701051d8c";
+        let child_sid = "019f79a0-f32a-77f0-9bef-bf49f1849673";
+        let t0 = iso_after_ms(0);
+
+        let parent_lines = vec![
+            format!(
+                r#"{{"timestamp":"{t0}","type":"session_meta","payload":{{"id":"{parent_sid}","cwd":"C:\\proj","model_provider":"custom"}}}}"#
+            ),
+            format!(
+                r#"{{"timestamp":"{t0}","type":"turn_context","payload":{{"model":"deepseek-v4.1-flash","cwd":"C:\\proj"}}}}"#
+            ),
+            format!(
+                r#"{{"timestamp":"{t0}","type":"token_usage_record","payload":{{"response_id":"resp_parent","usage":{{"input_tokens":100,"output_tokens":10}}}}}}"#
+            ),
+        ];
+        let parent_refs: Vec<&str> = parent_lines.iter().map(String::as_str).collect();
+        write_jsonl(
+            &codex_home.join(format!(
+                "sessions/2026/12/25/rollout-2026-12-25T15-41-00-{parent_sid}.jsonl"
+            )),
+            &parent_refs,
+        );
+
+        let child_lines = vec![
+            format!(
+                r#"{{"timestamp":"{t0}","type":"session_meta","payload":{{"id":"{child_sid}","cwd":"C:\\proj","model_provider":"custom","thread_source":"subagent","source":{{"subagent":{{"thread_spawn":{{"parent_thread_id":"{parent_sid}","agent_role":"researcher"}}}}}}}}}}"#
+            ),
+            format!(
+                r#"{{"timestamp":"{t0}","type":"turn_context","payload":{{"model":"deepseek-v4.1-flash","cwd":"C:\\proj"}}}}"#
+            ),
+            format!(
+                r#"{{"timestamp":"{t0}","type":"token_usage_record","payload":{{"response_id":"resp_child","usage":{{"input_tokens":50,"output_tokens":5}}}}}}"#
+            ),
+        ];
+        let child_refs: Vec<&str> = child_lines.iter().map(String::as_str).collect();
+        write_jsonl(
+            &codex_home.join(format!(
+                "sessions/2026/12/25/rollout-2026-12-25T15-41-01-{child_sid}.jsonl"
+            )),
+            &child_refs,
+        );
+
+        let mut indexer = CodexIndexer::new(codex_home, index_db.clone());
+        let st = indexer.ensure_fresh(true).unwrap();
+        assert_eq!(st.sessions, 2);
+
+        let conn = Connection::open(&index_db).unwrap();
+        let (parent_id, task_type): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT parent_id, task_type FROM codex_session WHERE id = ?1",
+                [child_sid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(parent_id.as_deref(), Some(parent_sid));
+        assert_eq!(task_type.as_deref(), Some("subagent_child"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migration_reparses_skipped_files_without_clearing_history() {
+        let dir = temp_dir("provider-migration");
+        let codex_home = dir.join(".codex");
+        let index_db = dir.join("index.sqlite");
+        let sid = "01a2ac23-0000-7000-8000-000000000002";
+        let path = codex_home.join(format!(
+            "sessions/2026/12/25/rollout-2026-12-25T15-42-00-{sid}.jsonl"
+        ));
+        let lines = vec![
+            format!(
+                r#"{{"timestamp":"2026-12-25T00:00:00.000Z","type":"session_meta","payload":{{"id":"{sid}","cwd":"C:\\proj","model_provider":"custom"}}}}"#
+            ),
+            format!(
+                r#"{{"timestamp":"2026-12-25T00:00:01.000Z","type":"turn_context","payload":{{"model":"deepseek-v4.1-flash","cwd":"C:\\proj"}}}}"#
+            ),
+            format!(
+                r#"{{"timestamp":"2026-12-25T00:00:02.000Z","type":"token_usage_record","payload":{{"response_id":"resp_migrated","usage":{{"input_tokens":100,"output_tokens":10}}}}}}"#
+            ),
+        ];
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        write_jsonl(&path, &refs);
+
+        let meta = fs::metadata(&path).unwrap();
+        let mtime = meta
+            .modified()
+            .unwrap()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let canonical = canonical_key(&path);
+
+        {
+            let conn = open_index_db(&index_db).unwrap();
+            ensure_tables(&conn).unwrap();
+            conn.execute(
+                "INSERT INTO codex_meta(key,value) VALUES('schema_version', ?1)",
+                [SCHEMA_VERSION],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO codex_files(path,size,mtime,session_id,skipped)
+                 VALUES(?1,?2,?3,?4,1)",
+                params![canonical, meta.len() as i64, mtime, sid],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO codex_session(id,parent_id,directory,title,task_type)
+                 VALUES('hist-official',NULL,'C:\\old','history','interactive')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO codex_model_usage(
+                    id,file_path,session_id,model_id,provider_id,agent,status,
+                    started_at,duration_ms,time_to_first_token_ms,input_tokens,output_tokens,
+                    reasoning_tokens,cache_read_input_tokens,cache_creation_input_tokens,
+                    retry_count,cancelled_by_user,context_exceeded,error_type,error_code,error_message
+                 ) VALUES(
+                    'hist-row','old-path','hist-official','gpt-5.6-luna','openai','main','completed',
+                    1000,100,10,50,10,0,0,0,0,0,0,NULL,NULL,NULL
+                 )",
+                [],
+            )
+            .unwrap();
+        }
+
+        let mut indexer = CodexIndexer::new(codex_home, index_db.clone());
+        let st = indexer.ensure_fresh(false).unwrap();
+        assert_eq!(st.parsed_files, 1);
+        assert_eq!(st.files, 1);
+        assert_eq!(st.sessions, 2);
+        assert_eq!(st.requests, 2);
+
+        let conn = Connection::open(&index_db).unwrap();
+        let provider: String = conn
+            .query_row(
+                "SELECT provider_id FROM codex_model_usage WHERE session_id = ?1",
+                [sid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(provider, "custom");
+        let historical: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM codex_model_usage WHERE id = 'hist-row'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(historical, 1, "迁移不应清空已入库历史总账");
+        let scope: String = conn
+            .query_row(
+                "SELECT value FROM codex_meta WHERE key = 'provider_scope_version'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(scope, PROVIDER_SCOPE_VERSION);
+        let skipped: i64 = conn
+            .query_row(
+                "SELECT skipped FROM codex_files WHERE path = ?1",
+                [canonical],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(skipped, 0);
 
         let _ = fs::remove_dir_all(&dir);
     }

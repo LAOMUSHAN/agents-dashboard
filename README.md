@@ -87,7 +87,7 @@ Agents Dashboard 是一个本地优先的多 AI 编码代理用量与实时监�
 | 数据源 | 默认数据路径 | 接入方式 | 环境变量覆盖 |
 | --- | --- | --- | --- |
 | **zcode** | `~/.zcode/cli/db/db.sqlite` | 只读同步实时库 + 早期历史消息反推物化 | `ZCODE_DB_PATH`、`ZCODE_PROVIDER_CONFIG_PATH`、`ZCODE_CONFIG_PATH` |
-| **Codex** | `~/.codex` | 增量解析会话 JSONL，支持正文段解码速度与首字反推 | `CODEX_HOME` |
+| **Codex** | `~/.codex` | 增量解析会话 JSONL（不限制 model_provider），支持正文段解码速度与首字反推 | `CODEX_HOME` |
 | **DSH** | `~/.dsh/sessions` | 流式解压多帧 zstd JSONL 增量索引 | `DSH_SESSIONS_PATH` / `DSH_HOME`、`DSH_PROFILES_DIR` |
 | **Claude Code** | `~/.claude/projects` | 追加读 + 尾部指纹增量索引 | `CLAUDE_PROJECTS_PATH` / `CLAUDE_CONFIG_DIR` |
 | **Antigravity** | `~/.gemini/antigravity*`（桌面 / CLI / IDE / backup） | 增量解析会话、步骤、工具与子智能体元数据 | `ANTIGRAVITY_HOME` / `GEMINI_HOME` |

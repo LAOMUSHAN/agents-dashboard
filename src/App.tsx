@@ -34,6 +34,7 @@ import { TrendChart } from "./components/TrendChart";
 import { WasteRankPanel } from "./components/WasteRankPanel";
 import type { Committed } from "./data/committed";
 import { dashboardKeys, dashboardViewKey, useDashboardQuery } from "./data/dashboard";
+import { useLiveStateQuery } from "./data/live";
 import type { DashboardRequest, ViewRequest } from "./data/requests";
 import { useDebouncedValue } from "./hooks/useDebouncedValue";
 import { syncToday } from "./hooks/useTodayStart";
@@ -227,7 +228,6 @@ export default function App() {
 
   const summary = payload?.summary ?? null;
   const previousSummary = payload?.previousSummary ?? null;
-  const liveSummary = payload?.liveSummary ?? null;
   const trend = payload?.trend ?? [];
   const modelTrend = payload?.modelTrend ?? [];
   const providerTrend = payload?.providerTrend ?? [];
@@ -245,6 +245,17 @@ export default function App() {
   // 数据视图用已提交的请求；控件用实时值。短暂不一致是刻意的。
   const committedSource = snapshot?.request.source ?? source;
   const committedRange = snapshot?.request.range ?? range;
+  // 运行态轻量心跳与重聚合仪表盘解耦：活跃 2 秒 / 空闲 5 秒探测，只返回速度与运行态汇总
+  const liveRateWindowSec = rateWindowMode === "auto" ? refreshSec : rateWindowMode;
+  const liveRateWindowAuto = rateWindowMode === "auto";
+  const live = useLiveStateQuery({
+    source: committedSource,
+    rateWindowSec: liveRateWindowSec,
+    rateWindowAuto: liveRateWindowAuto,
+    enabled: visible && prefsReady,
+  });
+  const liveSummary = live.data?.liveSummary ?? payload?.liveSummary ?? null;
+  const tokenRate = live.data?.tokenRate ?? payload?.tokenRate ?? null;
 
   // 趋势图图例用展示名；同名供应商（同一中转被两个源使用）追加来源后缀
   const providerNames = useMemo(() => {
@@ -615,7 +626,7 @@ export default function App() {
           scrolled={scrolled}
         >
           <TokenRateBadge
-            rate={payload?.tokenRate ?? null}
+            rate={tokenRate}
             refreshSec={refreshSec}
             rateWindowMode={rateWindowMode}
             onRateWindowModeChange={setRateWindowMode}
@@ -838,6 +849,7 @@ export default function App() {
                   prefsReady={prefsReady}
                   showTime={showRequestLogTime}
                   dashboardLiveSummary={liveSummary}
+                  dashboardLiveSource={committedSource}
                   drillFilter={logDrillFilter}
                   onUpdateDrillFilter={setLogDrillFilter}
                   onClearDrillFilter={() => setLogDrillFilter(null)}

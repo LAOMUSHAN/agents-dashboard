@@ -1088,6 +1088,7 @@ export function RequestLog({
   prefsReady = true,
   showTime = true,
   dashboardLiveSummary = null,
+  dashboardLiveSource = null,
   drillFilter = null,
   onUpdateDrillFilter,
   onClearDrillFilter,
@@ -1101,6 +1102,8 @@ export function RequestLog({
   /** 是否显示「时间」列（设置 → 请求日志 → 在请求日志中显示时间） */
   showTime?: boolean;
   dashboardLiveSummary?: LiveSessionsSummary | null;
+  /** 顶部运行态心跳当前对应的数据源；相同则直接复用，避免重复轮询 */
+  dashboardLiveSource?: SourceFilter | null;
   drillFilter?: RequestLogDrillFilter | null;
   onUpdateDrillFilter?: (next: RequestLogDrillFilter | null) => void;
   onClearDrillFilter?: () => void;
@@ -1349,13 +1352,16 @@ export function RequestLog({
     refetchIntervalInBackground: true,
   });
 
-  // 2) 轻量实时运行态心跳（< 1 ms 内存态）：每 min(refreshSec, 5)s 同步活跃线程数与实时吞吐
+  // 2) 轻量实时运行态心跳：顶部已按当前源做 2 秒/5 秒自适应轮询时直接复用；
+  //    仅当局部下钻切到别的源（sourceOverride）时才补一条本页自己的 5 秒心跳。
+  const sameLiveSource = dashboardLiveSource != null && effectiveSource === dashboardLiveSource;
+  const localLiveEnabled =
+    visible && prefsReady && effectiveSource !== "others" && !sameLiveSource;
   const liveQuery = useQuery({
     queryKey: ["dashboard", "liveSessions", effectiveSource],
     queryFn: () => api.liveSessions(effectiveSource),
-    enabled: visible && prefsReady && effectiveSource !== "others",
-    refetchInterval:
-      visible && prefsReady && effectiveSource !== "others" ? Math.min(refreshSec, 5) * 1000 : false,
+    enabled: localLiveEnabled,
+    refetchInterval: localLiveEnabled ? Math.min(refreshSec, 5) * 1000 : false,
     refetchIntervalInBackground: true,
   });
 
@@ -1537,7 +1543,11 @@ export function RequestLog({
   ]);
 
   const liveSummary =
-    liveQuery.data ?? query.data?.pages[0]?.liveSummary ?? dashboardLiveSummary ?? null;
+    (sameLiveSource ? dashboardLiveSummary : null) ??
+    liveQuery.data ??
+    query.data?.pages[0]?.liveSummary ??
+    (sameLiveSource ? dashboardLiveSummary : null) ??
+    null;
 
   queryFetchingRef.current = query.isFetching;
   const refetchRequests = query.refetch;
