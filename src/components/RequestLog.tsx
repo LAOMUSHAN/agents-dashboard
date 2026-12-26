@@ -23,6 +23,9 @@ import type {
   SourceFilter,
   SourceId,
   StepToolSummary,
+  ErrorAttributionBreakdown,
+  WorkerFailureSummary,
+  WorkerRunOutcome,
 } from "../../shared/types";
 import { api, type Range } from "../api";
 import {
@@ -79,6 +82,10 @@ import {
   BreakdownCard,
   bucketFill,
   bucketSegmentColor,
+  CompositionBar,
+  Legend,
+  modelOpacity,
+  Swatch,
   type BreakdownBucket,
   type BreakdownLive,
   StatStrip,
@@ -780,6 +787,7 @@ interface SubtaskTimelineItem {
   stats: ReturnType<typeof groupStats>;
   sortTime: number;
   liveSub: LiveSubagentStatus | null;
+  workerOutcome?: WorkerRunOutcome | null;
 }
 
 interface MainTimelineItem {
@@ -1033,6 +1041,260 @@ function cleanSubtaskTitle(rawTitle: string | null | undefined, roleName: string
   return t;
 }
 
+function workerFailureLabel(w: WorkerRunOutcome): string {
+  switch (w.failureKind) {
+    case "timeout":
+      return "超时强杀";
+    case "crash":
+      return "进程崩溃";
+    case "no_receipt":
+      return "外部强杀";
+    case "rule_abort":
+      return "规则中止";
+    case "exit_error":
+      return w.exitCode != null ? `退出码 ${w.exitCode}` : "异常退出";
+    default:
+      return "Worker 失败";
+  }
+}
+
+function fmtClockHms(ms: number): string {
+  if (!ms) return "—";
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+/** 报错类别中文标签（与后端 normalize_model_error_category 的 key 一一对应） */
+const MODEL_ERROR_LABEL: Record<string, string> = {
+  rate_limit: "限流 / 配额",
+  timeout: "请求超时",
+  server_error: "服务端错误",
+  network_stream: "网络 / 流中断",
+  context_exceeded: "上下文超限",
+  auth: "鉴权 / 凭据",
+  invalid_request: "请求参数错误",
+  worker_timeout: "超时强杀中断",
+  worker_crash: "进程崩溃中断",
+  worker_no_receipt: "外部强杀中断",
+  worker_rule_abort: "规则中止中断",
+  worker_exit_error: "异常退出中断",
+  session_terminated: "会话终止中断",
+  other_model: "其他模型错误",
+};
+
+interface AttributionSliceRow {
+  key: string;
+  label: string;
+  kindTag?: string;
+  mono?: boolean;
+  count: number;
+  other?: boolean;
+}
+
+/** 超过 5 类时收敛为前 4 + 其他，沿用模型卡行收敛节奏，防悬停卡过高 */
+function collapseSlices(rows: AttributionSliceRow[], maxRows = 5): AttributionSliceRow[] {
+  const sorted = [...rows].filter((r) => r.count > 0).sort((a, b) => b.count - a.count || a.key.localeCompare(b.key));
+  if (sorted.length <= maxRows) return sorted;
+  const head = sorted.slice(0, maxRows - 1);
+  const rest = sorted.slice(maxRows - 1);
+  const sum = rest.reduce((s, r) => s + r.count, 0);
+  return [
+    ...head,
+    { key: "__other__", label: "其他类型", kindTag: `${rest.length} 项`, count: sum, other: true },
+  ];
+}
+
+/**
+ * 报错归属悬停卡：直接复用 BreakdownCard 的原语与排版规范
+ * （Legend / Swatch / CompositionBar / StatStrip + border-border/50 发丝线 + 主实色/子斜纹同色透明度梯度，无灰底框）。
+ * 主智能体、子智能体各为一个平行单元：标题与大数字 → 本单元构成条 → 本单元类型明细。
+ */
+function ErrorAttributionHintCard({
+  mainSource,
+  subSource,
+  breakdown,
+  workerSummary,
+  ownWorker,
+  hiddenInSingleScope,
+}: {
+  mainSource: string;
+  subSource: string | null;
+  breakdown: ErrorAttributionBreakdown | null;
+  workerSummary: WorkerFailureSummary | null;
+  ownWorker: WorkerRunOutcome | null;
+  hiddenInSingleScope: boolean;
+}) {
+  const mainModelErr = breakdown?.mainModelErrors ?? 0;
+  const mainToolErr = breakdown?.mainToolErrors ?? 0;
+  const childModelErr = breakdown?.childModelErrors ?? 0;
+  const childToolErr = breakdown?.childToolErrors ?? 0;
+
+  const buildCallErrorRows = (
+    modelSlices: { key: string; count: number }[] | undefined,
+    toolSlices: { key: string; count: number }[] | undefined,
+  ): AttributionSliceRow[] =>
+    collapseSlices([
+      ...(modelSlices ?? []).map((s) => ({
+        key: s.key,
+        label: MODEL_ERROR_LABEL[s.key] ?? MODEL_ERROR_LABEL.other_model,
+        kindTag: "模型",
+        count: s.count,
+      })),
+      ...(toolSlices ?? []).map((s) => {
+        const toolName = s.key.startsWith("tool:") ? s.key.slice(5) : s.key;
+        return { key: s.key, label: toolName, kindTag: "工具", mono: true, count: s.count };
+      }),
+    ]);
+
+  const mainRows = buildCallErrorRows(breakdown?.mainModelSlices, breakdown?.mainToolSlices);
+  const mainTotal = mainRows.reduce((s, r) => s + r.count, 0) || mainModelErr + mainToolErr;
+
+  const hasFailedWorkers = Boolean(workerSummary && workerSummary.failedRuns > 0);
+  let subRows: AttributionSliceRow[];
+  let subTotal: number;
+  let subUnitLabel: string;
+  if (hasFailedWorkers && workerSummary) {
+    subRows = [
+      { key: "timeout", label: "超时强杀", count: workerSummary.timeoutCount },
+      { key: "crash", label: "进程崩溃", count: workerSummary.crashCount },
+      { key: "no_receipt", label: "外部强杀", count: workerSummary.noReceiptCount },
+      { key: "rule_abort", label: "规则中止", count: workerSummary.ruleAbortCount },
+      { key: "exit_error", label: "异常退出", count: workerSummary.exitErrorCount },
+    ].filter((r) => r.count > 0);
+    subTotal = workerSummary.failedRuns;
+    subUnitLabel = `/ ${fmtNumber(workerSummary.totalRuns)} 次失败`;
+  } else {
+    subRows = buildCallErrorRows(breakdown?.childModelSlices, breakdown?.childToolSlices);
+    subTotal = subRows.reduce((s, r) => s + r.count, 0) || childModelErr + childToolErr;
+    subUnitLabel = "次报错";
+  }
+
+  const effSubSource = workerSummary && workerSummary.totalRuns > 0 ? "dsh" : subSource ?? mainSource;
+  const mainAllCount = mainRows.reduce((s, r) => s + r.count, 0) || mainTotal || 1;
+  const subAllCount = subRows.reduce((s, r) => s + r.count, 0) || subTotal || 1;
+
+  const renderUnit = (
+    tier: BucketTier,
+    source: string,
+    title: string,
+    total: number,
+    unitLabel: string,
+    rows: AttributionSliceRow[],
+    shareBase: number,
+  ) => (
+    <div>
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <Swatch tier={tier} source={source} />
+          <span className="text-[11px] font-medium" style={{ color: "var(--cds-text-primary)" }}>
+            {title}
+          </span>
+          <span className="truncate text-[10px] text-muted-foreground">{sourceLabel(source)}</span>
+        </div>
+        <div className="flex shrink-0 items-baseline gap-1 tabular-nums">
+          <span className="text-[20px] font-semibold leading-none">{fmtNumber(total)}</span>
+          <span className="text-[11px] text-muted-foreground">{unitLabel}</span>
+        </div>
+      </div>
+
+      <CompositionBar
+        groups={[
+          {
+            key: title,
+            parts: rows.map((r, i) => ({
+              key: r.key,
+              value: r.count,
+              style: { ...bucketFill(tier, source), opacity: modelOpacity(i, r.other) },
+            })),
+          },
+        ]}
+      />
+
+      {rows.length > 0 ? (
+        <table className="mt-1.5 w-full table-fixed border-separate border-spacing-0">
+          <colgroup>
+            <col />
+            <col style={{ width: 34 }} />
+            <col style={{ width: 38 }} />
+          </colgroup>
+          <tbody>
+            {rows.map((r, i) => {
+              const share = shareBase > 0 ? Math.round((r.count / shareBase) * 100) : 0;
+              return (
+                <tr key={r.key} className="transition-colors hover:[&>td]:text-foreground">
+                  <td className="py-[3px] pr-2">
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <Swatch tier={tier} source={source} opacity={modelOpacity(i, r.other)} />
+                      <span
+                        className={cn("min-w-0 truncate text-[10.5px] text-foreground/80", r.mono && "font-mono text-[10px]")}
+                        title={r.mono ? `${r.label} 工具报错` : r.label}
+                      >
+                        {r.label}
+                      </span>
+                      {r.kindTag && (
+                        <span className={cn("shrink-0 text-[9.5px] text-muted-foreground", r.other && "tabular-nums")}>
+                          {r.kindTag}
+                        </span>
+                      )}
+                    </div>
+                  </td>
+                  <td className="py-[3px] text-right text-[11px] tabular-nums text-foreground">{fmtNumber(r.count)}</td>
+                  <td className="py-[3px] text-right text-[9.5px] tabular-nums text-muted-foreground">{share}%</td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      ) : (
+        <div className="mt-1.5 text-[10.5px] text-muted-foreground">无报错</div>
+      )}
+    </div>
+  );
+
+  const statItems = [
+    { label: "主模型报错", value: String(mainModelErr) },
+    { label: "主工具报错", value: String(mainToolErr) },
+    { label: "子模型报错", value: String(childModelErr) },
+    { label: "子工具报错", value: String(childToolErr) },
+  ];
+  const okReceipts =
+    workerSummary && workerSummary.totalRuns > 0
+      ? Math.max(0, workerSummary.totalRuns - workerSummary.failedRuns)
+      : null;
+
+  return (
+    <div className="w-full">
+      <div className="flex items-center justify-between gap-2">
+        <span className="truncate text-[10px] font-medium tracking-[0.04em] text-muted-foreground">报错归属</span>
+        <Legend />
+      </div>
+
+      <div className="mt-1">
+        {renderUnit("main", mainSource, "主智能体", mainTotal, "次报错", mainRows, mainAllCount)}
+      </div>
+
+      <div className="mt-3 border-t border-border/50 pt-3">
+        {renderUnit("sub", effSubSource, "子智能体", subTotal, subUnitLabel, subRows, subAllCount)}
+      </div>
+
+      <StatStrip items={statItems} />
+
+      <div className="mt-2 text-[9.5px] leading-snug text-muted-foreground/75">
+        {ownWorker && (
+          <div className="mb-1 text-foreground/75">
+            本 Worker 失败：{workerFailureLabel(ownWorker)}
+            {ownWorker.exitCode != null ? `（exit ${ownWorker.exitCode}）` : ""}
+          </div>
+        )}
+        {okReceipts != null && `正常回执 ${fmtNumber(okReceipts)} 次 · `}
+        模型 / 工具报错按调用状态计（含全部子任务，重试另计）；Worker 失败按进程退出计，未返回结果的工具中断不计工具报错
+        {hiddenInSingleScope && <div className="mt-0.5">当前单源视图子智能体仅作外部归属提示，未计入行内红点。</div>}
+      </div>
+    </div>
+  );
+}
+
 /**
  * 将主对话内的请求与运行态组装为「主步 + 二级可折叠子任务」时间轴：
  * - 所有同源子智能体与跨源外挂按子 `sessionId` 归并成 1 条子任务汇总行，按首次出现时间嵌在主线原位；
@@ -1042,6 +1304,7 @@ function buildGroupTimeline(
   g: RequestGroup,
   liveInfo: LiveSessionStatus | null,
   nowMs: number,
+  workerBySid?: Map<string, WorkerRunOutcome>,
 ): GroupTimelineItem[] {
   const liveSubBySid = new Map<string, LiveSubagentStatus>();
   for (const sub of liveInfo?.subagents ?? []) {
@@ -1102,6 +1365,7 @@ function buildGroupTimeline(
       stats: groupStats(rows),
       sortTime: first.startedAt,
       liveSub,
+      workerOutcome: workerBySid?.get(sid) ?? null,
     });
   }
 
@@ -1131,6 +1395,7 @@ function buildGroupTimeline(
       stats: groupStats([]),
       sortTime: Math.max(0, nowMs - sub.elapsedMs),
       liveSub: sub,
+      workerOutcome: workerBySid?.get(sub.sessionId) ?? null,
     });
   }
 
@@ -2298,6 +2563,13 @@ export function RequestLog({
               : groups.map((g) => {
               const open = expanded.has(g.sessionId);
               const s = groupStats(g.requests);
+              const workerSummary = g.workerSummary ?? null;
+              const failedWorkerRuns = workerSummary?.failedRuns ?? 0;
+              const workerBySid = new Map((g.workerRuns ?? []).map((w) => [w.sessionId, w]));
+              const ownWorkerOutcome = g.source === "dsh" ? workerBySid.get(g.sessionId) ?? null : null;
+              const hiddenWorkerChildren = (g.delegatedChildren?.length ?? 0) > 0;
+              const ownWorkerFailed = Boolean(ownWorkerOutcome && !ownWorkerOutcome.ok);
+              const errBadgeNum = s.errors > 0 ? s.errors : failedWorkerRuns;
               const first = g.requests[0];
               const srcColor = sourceColorVar(g.source);
               const liveInfo = liveByRoot.get(g.sessionId) ?? null;
@@ -2688,7 +2960,7 @@ export function RequestLog({
                 );
               };
 
-              const timeline = open ? buildGroupTimeline(g, liveInfo, nowMs) : [];
+              const timeline = open ? buildGroupTimeline(g, liveInfo, nowMs, workerBySid) : [];
               const runningSids = new Set(
                 g.requests.filter((r) => r.status === "running").map((r) => r.sessionId),
               );
@@ -2820,11 +3092,35 @@ export function RequestLog({
                             {fmtNumber(s.calls)}
                           </span>
                         </Hint>
-                        {s.errors > 0 && (
-                          <span className="inline-flex shrink-0 items-center gap-1 text-[10px] text-danger tabular-nums">
-                            <StatusDot kind="error" />
-                            {s.errors}
-                          </span>
+                        {(s.errors > 0 || failedWorkerRuns > 0 || ownWorkerFailed) && (
+                          <Hint
+                            className={cn(BREAKDOWN_CARD_CLASS, "w-[360px]")}
+                            openDelay={120}
+                            content={
+                              <ErrorAttributionHintCard
+                                mainSource={g.source}
+                                subSource={
+                                  workerSummary && workerSummary.totalRuns > 0
+                                    ? "dsh"
+                                    : g.requests.find((rr) => isGroupChildRow(g, rr))?.source ?? null
+                                }
+                                breakdown={g.errorBreakdown ?? null}
+                                workerSummary={workerSummary}
+                                ownWorker={
+                                  ownWorkerOutcome && !ownWorkerOutcome.ok ? ownWorkerOutcome : null
+                                }
+                                hiddenInSingleScope={hiddenWorkerChildren}
+                              />
+                            }
+                          >
+                            <span
+                              className="inline-flex shrink-0 cursor-default items-center gap-1 text-[10px] text-danger tabular-nums"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <StatusDot kind="error" />
+                              {errBadgeNum > 0 ? errBadgeNum : null}
+                            </span>
+                          </Hint>
                         )}
                       </div>
                     </td>
@@ -3007,7 +3303,9 @@ export function RequestLog({
                       const subColor = sourceColorVar(item.source);
                       const subMeta = sourceMeta(item.source);
                       const subHasRunningRow = item.rows.some((r) => r.status === "running");
-                      const subIsLive = Boolean(item.liveSub) || subHasRunningRow;
+                      const subOutcome = item.workerOutcome ?? null;
+                      const subWorkerFailed = subOutcome != null && !subOutcome.ok;
+                      const subIsLive = (Boolean(item.liveSub) || subHasRunningRow) && !subWorkerFailed;
                       const subLiveTps = item.liveSub?.liveTps ?? 0;
                       const subTokens = item.stats.input + item.stats.output;
                       const subCellKey = `sub:${item.key}`;
@@ -3077,8 +3375,14 @@ export function RequestLog({
                                   />
                                 ) : (
                                   <StatusDot
-                                    kind={item.stats.errors > 0 ? "error" : "completed"}
-                                    title={item.stats.errors > 0 ? "含失败步骤" : "子智能体已完成"}
+                                    kind={subWorkerFailed || item.stats.errors > 0 ? "error" : "completed"}
+                                    title={
+                                      subWorkerFailed
+                                        ? `Worker 失败：${workerFailureLabel(subOutcome)}`
+                                        : item.stats.errors > 0
+                                          ? "含失败步骤"
+                                          : "子智能体已完成"
+                                    }
                                   />
                                 )}
                                 {item.isCrossSource && (
@@ -3145,7 +3449,10 @@ export function RequestLog({
                                   </span>
                                 )}
                                 {item.stats.errors > 0 && (
-                                  <span className="inline-flex shrink-0 items-center gap-1 text-[10px] text-danger tabular-nums">
+                                  <span
+                                    className="inline-flex shrink-0 items-center gap-1 text-[10px] text-danger tabular-nums"
+                                    title={`该子智能体内部失败模型请求 ${item.stats.errors} 条`}
+                                  >
                                     <StatusDot kind="error" />
                                     {item.stats.errors}
                                   </span>

@@ -448,6 +448,59 @@ export interface RequestGroup {
   delegatedChildren?: DelegatedSourceCount[];
   /** 该根会话属于 AI Bench（benchmark）隔离评测调用 */
   benchmark?: boolean;
+  /** 派出的子 worker 调用失败汇总（按外层进程退出回执计调用次数，与主 Agent 模型报错分开） */
+  workerSummary?: WorkerFailureSummary | null;
+  /** 本组相关 DSH worker 单次调用结果（含跨源子会话与组自身），按 sessionId 匹配子任务 */
+  workerRuns?: WorkerRunOutcome[];
+  /** 主/子智能体对称的报错类型构成（模型按错误类别、工具按工具名；与进程回执失败分开） */
+  errorBreakdown?: ErrorAttributionBreakdown | null;
+}
+
+export interface ErrorTypeSlice {
+  /** 模型类为归一化错误类别键；工具类为 `tool:<工具名>` */
+  key: string;
+  count: number;
+}
+
+export interface ErrorAttributionBreakdown {
+  mainModelErrors: number;
+  mainToolErrors: number;
+  mainModelSlices: ErrorTypeSlice[];
+  mainToolSlices: ErrorTypeSlice[];
+  childModelErrors: number;
+  childToolErrors: number;
+  childModelSlices: ErrorTypeSlice[];
+  childToolSlices: ErrorTypeSlice[];
+}
+
+/** 单次 DSH worker 委派的退出结果（来自 metrics.jsonl 回执或无回执死透推断） */
+export interface WorkerRunOutcome {
+  /** 带 `dsh:` 前缀的会话键（与 RequestRow.sessionId 对齐） */
+  sessionId: string;
+  ok: boolean;
+  /** true = delegate_dsh.py metrics.jsonl 回执；false = 无回执但无 turn/end 且日志静止超 10 分钟 */
+  hasReceipt: boolean;
+  exitCode: number | null;
+  /** timeout | crash | exit_error | rule_abort | no_receipt */
+  failureKind: string | null;
+  errorMessage: string | null;
+  startedAt: number;
+  endedAt: number;
+  elapsedMs: number | null;
+  preset: string | null;
+}
+
+/** 派出的子 worker 调用次数口径汇总 */
+export interface WorkerFailureSummary {
+  totalRuns: number;
+  failedRuns: number;
+  timeoutCount: number;
+  crashCount: number;
+  exitErrorCount: number;
+  ruleAbortCount: number;
+  noReceiptCount: number;
+  /** 子 worker 会话的模型请求报错总数（三态视图一致） */
+  childModelErrors: number;
 }
 
 export interface RequestLogResponse {

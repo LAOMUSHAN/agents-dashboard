@@ -2322,6 +2322,9 @@ pub fn get_request_log_filtered(
                 collab_sources: vec![],
                 delegated_from: None,
                 delegated_children: vec![],
+                worker_summary: None,
+                worker_runs: vec![],
+                error_breakdown: None,
             }
         })
         .collect();
@@ -2393,6 +2396,10 @@ pub fn get_request_log_filtered(
     enrich_step_tools(conn, &mut groups);
     // 仅对本页 ≤15 个会话回填跨源多 Agent 协作元数据（三态视图一致圆点 + 溯源/只读提示）
     enrich_cross_agent_meta(conn, range, &mut groups);
+    // 回填 DSH worker 单次委派退出结果（回执 + 无回执死透推断），与主 Agent 自身报错分开呈现
+    enrich_worker_outcomes(conn, range, &mut groups);
+    // 主/子智能体对称的报错类型构成（模型按错误类别、工具按工具名，口径在两边严格一致）
+    enrich_error_breakdown(conn, range, &mut groups);
 
     Ok(RequestLogResponse {
         groups,
@@ -3077,11 +3084,549 @@ fn lookup_session_title_by_key(conn: &Connection, prefixed_key: &str) -> Option<
         .filter(|s| !s.is_empty())
 }
 
-/// 为当前页请求日志分组与子行回填跨源多 Agent 协作元数据：
-/// - `collab_sources`：在「全部 / 仅 DSH / 仅 Antigravity」三态视图下保持一致的主+协有序圆点列表；
-/// - `delegated_from`：单源子视图（或降级独立态）记录派发父对话，驱动完整「由 <Source> 派发」跳转；
-/// - `delegated_children`：单源父视图统计未计入当前账本的外部子会话数，驱动只读「↗ N <Source>」跳转；
-/// - `RequestRow.delegation_role / delegation_label`：跨源子行携带语义角色与任务标题。
+/// 为当前页请求日志分组回填 DSH worker 调用结果：
+/// - `worker_runs`：本组相关的子 worker（以及组自身为 DSH worker 时的自身）退出结果，供子任务行按 sessionId 精确匹配；
+/// - `worker_summary`：仅统计派出的子 worker 调用失败构成（不含组自身），与主 Agent 自身模型报错彻底分开。
+/// 数据源为 `dsh_worker_runs`（`metrics.jsonl` 回执 + 无回执死透推断）与 `cross_agent_links` 拓扑；
+/// 单源父视图（如「仅 Antigravity」）下即使子行不在本视图，也能拿到子 worker 失败汇总用于提示徽标。
+/// 将模型 `error_type` / `error_code` 归一化为稳定的类别键，供主/子智能体两侧用同一套类别映射展示。
+fn normalize_model_error_category(
+    error_type: Option<&str>,
+    error_code: Option<&str>,
+    context_exceeded: bool,
+    error_message: Option<&str>,
+) -> &'static str {
+    let et = error_type.unwrap_or("").trim();
+    let code = error_code.unwrap_or("").trim();
+    let msg = error_message.unwrap_or("");
+    match et {
+        "worker_timeout" => return "worker_timeout",
+        "worker_crash" => return "worker_crash",
+        "worker_no_receipt" => return "worker_no_receipt",
+        "worker_rule_abort" => return "worker_rule_abort",
+        "worker_exit_error" => return "worker_exit_error",
+        "session_terminated" => return "session_terminated",
+        _ => {}
+    }
+    if context_exceeded || et.eq_ignore_ascii_case("context_exceeded") {
+        return "context_exceeded";
+    }
+    let hay = format!("{et} {code} {msg}").to_ascii_lowercase();
+    if et.eq_ignore_ascii_case("rate_limit")
+        || et.eq_ignore_ascii_case("QUOTA")
+        || code == "429"
+        || hay.contains("rate_limit")
+        || hay.contains("ratelimit")
+        || hay.contains("quota")
+        || hay.contains("resource_exhausted")
+        || hay.contains("429")
+    {
+        return "rate_limit";
+    }
+    if hay.contains("context")
+        && (hay.contains("exceed")
+            || hay.contains("length")
+            || hay.contains("long")
+            || hay.contains("window")
+            || hay.contains("max_tokens"))
+    {
+        return "context_exceeded";
+    }
+    if et.eq_ignore_ascii_case("auth_error")
+        || et.eq_ignore_ascii_case("AUTH")
+        || et.eq_ignore_ascii_case("MISSING_CREDENTIAL")
+        || code == "401"
+        || code == "403"
+        || hay.contains("unauthorized")
+        || hay.contains("invalid api key")
+        || hay.contains("authentication")
+    {
+        return "auth";
+    }
+    if et.eq_ignore_ascii_case("TIMEOUT")
+        || hay.contains("timed out")
+        || hay.contains("timeout")
+        || hay.contains("etimedout")
+    {
+        return "timeout";
+    }
+    if et.eq_ignore_ascii_case("INVALID_REQUEST") || code == "400" || hay.contains("invalid_request") {
+        return "invalid_request";
+    }
+    if et.eq_ignore_ascii_case("stream_error")
+        || et.eq_ignore_ascii_case("STREAM_CLOSED")
+        || et.eq_ignore_ascii_case("TRANSPORT")
+        || hay.contains("connection")
+        || hay.contains("stream")
+        || hay.contains("socket")
+        || hay.contains("network")
+        || hay.contains("econnreset")
+    {
+        return "network_stream";
+    }
+    if et.eq_ignore_ascii_case("api_error")
+        || et.eq_ignore_ascii_case("SERVER")
+        || et.eq_ignore_ascii_case("PI_AI_ERROR")
+        || code.starts_with('5')
+        || hay.contains("overload")
+        || hay.contains("internal server")
+        || hay.contains("bad gateway")
+    {
+        return "server_error";
+    }
+    "other_model"
+}
+
+fn is_group_child_request(g: &RequestGroup, r: &RequestRow) -> bool {
+    r.task_type.as_deref() == Some("subagent_child")
+        || r.source != g.source
+        || (!r.session_id.is_empty() && r.session_id != g.session_id)
+}
+
+fn sorted_slices(map: &std::collections::BTreeMap<String, i64>) -> Vec<ErrorTypeSlice> {
+    let mut v: Vec<ErrorTypeSlice> = map
+        .iter()
+        .filter(|(_, c)| **c > 0)
+        .map(|(k, c)| ErrorTypeSlice { key: k.clone(), count: *c })
+        .collect();
+    v.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.key.cmp(&b.key)));
+    v
+}
+
+fn push_count(map: &mut std::collections::BTreeMap<String, i64>, key: String, n: i64) {
+    if n <= 0 {
+        return;
+    }
+    *map.entry(key).or_insert(0) += n;
+}
+
+/// 回填主/子智能体对称的报错类型构成：
+/// - 主模型报错与 `g.requests` 中非子行 `status='error'` 完全同口径（与行内主模型红点数一致）；
+/// - 子模型报错包含 DSH 子 worker（直接查 `dsh_model_usage`，三态视图一致）+ 组内非 DSH 子行；
+/// - 工具报错只统计工具真实返回失败的行（`status='error' AND duration_ms IS NOT NULL`），
+///   排除进程被强杀时未来得及返回结果的未闭合工具（避免与 Worker 进程失败重复计一次）。
+fn enrich_error_breakdown(conn: &Connection, range: &Range, groups: &mut [RequestGroup]) {
+    use rusqlite::types::Value as SqlVal;
+    use std::collections::{BTreeMap, HashSet};
+
+    if groups.is_empty() {
+        return;
+    }
+    let has_tool_view: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_temp_master WHERE type='view' AND name='tool_usage_with_session')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    let has_dsh_model: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='dsh_model_usage')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    let has_dsh_tool: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='dsh_tool_usage')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+
+    let time_cond = |prefix: &str, vals: &mut Vec<SqlVal>| -> String {
+        let mut s = String::new();
+        if let Some(f) = range.from {
+            s.push_str(&format!(" AND {prefix}started_at >= ?"));
+            vals.push(SqlVal::Integer(f));
+        }
+        if let Some(t) = range.to {
+            s.push_str(&format!(" AND {prefix}started_at <= ?"));
+            vals.push(SqlVal::Integer(t));
+        }
+        s
+    };
+
+    for g in groups.iter_mut() {
+        let mut main_model_map: BTreeMap<String, i64> = BTreeMap::new();
+        let mut child_model_map: BTreeMap<String, i64> = BTreeMap::new();
+        let mut main_tool_map: BTreeMap<String, i64> = BTreeMap::new();
+        let mut child_tool_map: BTreeMap<String, i64> = BTreeMap::new();
+        let mut main_model_errors: i64 = 0;
+        let mut child_model_errors: i64 = 0;
+        let mut main_tool_errors: i64 = 0;
+        let mut child_tool_errors: i64 = 0;
+
+        let mut non_dsh_child_sids: HashSet<String> = HashSet::new();
+        for r in &g.requests {
+            if is_group_child_request(g, r) {
+                if r.source != "dsh" && !r.session_id.is_empty() {
+                    non_dsh_child_sids.insert(r.session_id.clone());
+                }
+                if r.source != "dsh" && r.status == "error" {
+                    let n = r.call_count.max(1);
+                    let k = normalize_model_error_category(
+                        r.error_type.as_deref(),
+                        r.error_code.as_deref(),
+                        r.context_exceeded,
+                        r.error_message.as_deref(),
+                    );
+                    push_count(&mut child_model_map, k.to_string(), n);
+                    child_model_errors += n;
+                }
+            } else if r.status == "error" {
+                let n = r.call_count.max(1);
+                let k = normalize_model_error_category(
+                    r.error_type.as_deref(),
+                    r.error_code.as_deref(),
+                    r.context_exceeded,
+                    r.error_message.as_deref(),
+                );
+                push_count(&mut main_model_map, k.to_string(), n);
+                main_model_errors += n;
+            }
+        }
+
+        // DSH 子 worker 会话集合：复用 enrich_worker_outcomes 已合并好的子会话结果（排除组自身）
+        let child_dsh_sids: Vec<String> = g
+            .worker_runs
+            .iter()
+            .filter(|w| w.session_id != g.session_id)
+            .map(|w| w.session_id.trim_start_matches("dsh:").to_string())
+            .collect();
+
+        // 子 DSH 模型报错构成（与 workerSummary.childModelErrors 同一批会话、同一 status='error' 条件）
+        if has_dsh_model && !child_dsh_sids.is_empty() {
+            for chunk in child_dsh_sids.chunks(400) {
+                let ph = vec!["?"; chunk.len()].join(",");
+                let sql = format!(
+                    "SELECT COALESCE(error_type,''), COALESCE(error_code,''), COALESCE(context_exceeded,0), COALESCE(error_message,''), COUNT(*)
+                     FROM dsh_model_usage
+                     WHERE status='error' AND session_id IN ({ph})
+                     GROUP BY error_type, error_code, context_exceeded, error_message"
+                );
+                let vals: Vec<SqlVal> = chunk.iter().map(|s| SqlVal::Text(s.clone())).collect();
+                if let Ok(mut st) = conn.prepare(&sql) {
+                    if let Ok(rows) = st.query_map(params_from_iter(vals.iter()), |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, i64>(4)?,
+                        ))
+                    }) {
+                        for row in rows.flatten() {
+                            let k = normalize_model_error_category(
+                                Some(&row.0),
+                                Some(&row.1),
+                                row.2 != 0,
+                                Some(&row.3),
+                            );
+                            push_count(&mut child_model_map, k.to_string(), row.4);
+                            child_model_errors += row.4;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 主工具报错（tool_usage_with_session 按带前缀 session_id 精确匹配主会话，天然排除子会话）
+        if has_tool_view {
+            let mut vals: Vec<SqlVal> = vec![SqlVal::Text(g.session_id.clone())];
+            let tc = time_cond("", &mut vals);
+            let sql = format!(
+                "SELECT tool_name, COUNT(*) FROM tool_usage_with_session
+                 WHERE session_id = ? AND status='error' AND duration_ms IS NOT NULL{tc}
+                 GROUP BY tool_name"
+            );
+            if let Ok(mut st) = conn.prepare(&sql) {
+                if let Ok(rows) = st.query_map(params_from_iter(vals.iter()), |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                }) {
+                    for row in rows.flatten() {
+                        push_count(&mut main_tool_map, format!("tool:{}", row.0), row.1);
+                        main_tool_errors += row.1;
+                    }
+                }
+            }
+        }
+
+        // 子工具报错：DSH 子 worker 查物理表（三态一致），非 DSH 子会话查 tool_usage_with_session
+        if has_dsh_tool && !child_dsh_sids.is_empty() {
+            for chunk in child_dsh_sids.chunks(400) {
+                let ph = vec!["?"; chunk.len()].join(",");
+                let mut vals: Vec<SqlVal> = chunk.iter().map(|s| SqlVal::Text(s.clone())).collect();
+                let tc = time_cond("", &mut vals);
+                let sql = format!(
+                    "SELECT tool_name, COUNT(*) FROM dsh_tool_usage
+                     WHERE status='error' AND duration_ms IS NOT NULL AND session_id IN ({ph}){tc}
+                     GROUP BY tool_name"
+                );
+                if let Ok(mut st) = conn.prepare(&sql) {
+                    if let Ok(rows) = st.query_map(params_from_iter(vals.iter()), |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                    }) {
+                        for row in rows.flatten() {
+                            push_count(&mut child_tool_map, format!("tool:{}", row.0), row.1);
+                            child_tool_errors += row.1;
+                        }
+                    }
+                }
+            }
+        }
+        if has_tool_view && !non_dsh_child_sids.is_empty() {
+            let sids: Vec<String> = non_dsh_child_sids.iter().cloned().collect();
+            for chunk in sids.chunks(400) {
+                let ph = vec!["?"; chunk.len()].join(",");
+                let mut vals: Vec<SqlVal> = chunk.iter().map(|s| SqlVal::Text(s.clone())).collect();
+                let tc = time_cond("", &mut vals);
+                let sql = format!(
+                    "SELECT tool_name, COUNT(*) FROM tool_usage_with_session
+                     WHERE status='error' AND duration_ms IS NOT NULL AND session_id IN ({ph}){tc}
+                     GROUP BY tool_name"
+                );
+                if let Ok(mut st) = conn.prepare(&sql) {
+                    if let Ok(rows) = st.query_map(params_from_iter(vals.iter()), |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                    }) {
+                        for row in rows.flatten() {
+                            push_count(&mut child_tool_map, format!("tool:{}", row.0), row.1);
+                            child_tool_errors += row.1;
+                        }
+                    }
+                }
+            }
+        }
+
+        if main_model_errors == 0
+            && main_tool_errors == 0
+            && child_model_errors == 0
+            && child_tool_errors == 0
+        {
+            g.error_breakdown = None;
+        } else {
+            g.error_breakdown = Some(ErrorAttributionBreakdown {
+                main_model_errors,
+                main_tool_errors,
+                main_model_slices: sorted_slices(&main_model_map),
+                main_tool_slices: sorted_slices(&main_tool_map),
+                child_model_errors,
+                child_tool_errors,
+                child_model_slices: sorted_slices(&child_model_map),
+                child_tool_slices: sorted_slices(&child_tool_map),
+            });
+        }
+    }
+}
+
+fn enrich_worker_outcomes(conn: &Connection, range: &Range, groups: &mut [RequestGroup]) {
+    use rusqlite::types::Value as SqlVal;
+
+    if groups.is_empty() {
+        return;
+    }
+    let has_table: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='dsh_worker_runs')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if !has_table {
+        return;
+    }
+
+    // 1. 拉取本页根会话名下已登记的 DSH 子会话关联（覆盖跨源子行未进入当前过滤结果的情况）
+    let mut linked_by_root: HashMap<String, Vec<String>> = HashMap::new();
+    let has_cal: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='cross_agent_links')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    let group_ids: Vec<String> = groups.iter().map(|g| g.session_id.clone()).collect();
+    if has_cal && !group_ids.is_empty() {
+        let ph = vec!["?"; group_ids.len()].join(",");
+        let sql = format!(
+            "SELECT parent_root_key, child_session_id FROM cross_agent_links
+             WHERE child_source = 'dsh' AND parent_root_key IN ({ph})"
+        );
+        if let Ok(mut st) = conn.prepare(&sql) {
+            let vals: Vec<SqlVal> = group_ids.iter().map(|s| SqlVal::Text(s.clone())).collect();
+            if let Ok(rows) = st.query_map(params_from_iter(vals.iter()), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            }) {
+                for row in rows.flatten() {
+                    linked_by_root
+                        .entry(row.0)
+                        .or_default()
+                        .push(format!("dsh:{}", row.1));
+                }
+            }
+        }
+    }
+
+    // 2. 收集所有候选带前缀会话键
+    let mut key_set: HashSet<String> = HashSet::new();
+    for g in groups.iter() {
+        if g.source == "dsh" && g.session_id.starts_with("dsh:") {
+            key_set.insert(g.session_id.clone());
+        }
+        for r in &g.requests {
+            if r.session_id.starts_with("dsh:") {
+                key_set.insert(r.session_id.clone());
+            }
+        }
+        if let Some(children) = linked_by_root.get(&g.session_id) {
+            for c in children {
+                key_set.insert(c.clone());
+            }
+        }
+    }
+    if key_set.is_empty() {
+        return;
+    }
+
+    let keys: Vec<String> = key_set.into_iter().collect();
+    let mut outcome_by_key: HashMap<String, WorkerRunOutcome> = HashMap::new();
+    for chunk in keys.chunks(400) {
+        let ph = vec!["?"; chunk.len()].join(",");
+        let sql = format!(
+            "SELECT session_id, has_receipt, ok, exit_code, failure_kind, error_message,
+                    started_at, ended_at, elapsed_ms, preset
+             FROM dsh_worker_runs WHERE session_id IN ({ph})"
+        );
+        let Ok(mut st) = conn.prepare(&sql) else {
+            return;
+        };
+        let vals: Vec<SqlVal> = chunk
+            .iter()
+            .map(|k| SqlVal::Text(k.trim_start_matches("dsh:").to_string()))
+            .collect();
+        let Ok(rows) = st.query_map(params_from_iter(vals.iter()), |r| {
+            let raw_sid: String = r.get(0)?;
+            Ok((
+                format!("dsh:{raw_sid}"),
+                WorkerRunOutcome {
+                    session_id: format!("dsh:{raw_sid}"),
+                    has_receipt: r.get::<_, i64>(1)? != 0,
+                    ok: r.get::<_, i64>(2)? != 0,
+                    exit_code: r.get(3)?,
+                    failure_kind: r.get(4)?,
+                    error_message: r.get(5)?,
+                    started_at: r.get(6)?,
+                    ended_at: r.get(7)?,
+                    elapsed_ms: r.get(8)?,
+                    preset: r.get(9)?,
+                },
+            ))
+        }) else {
+            continue;
+        };
+        for item in rows.flatten() {
+            outcome_by_key.insert(item.0, item.1);
+        }
+    }
+    if outcome_by_key.is_empty() {
+        return;
+    }
+
+    // 子 worker 模型报错精确计数（一次 GROUP BY 聚合，三态视图一致）
+    let mut err_count_by_key: HashMap<String, i64> = HashMap::new();
+    for chunk in keys.chunks(400) {
+        let ph = vec!["?"; chunk.len()].join(",");
+        let sql = format!(
+            "SELECT session_id, COUNT(*) FROM dsh_model_usage
+             WHERE status = 'error' AND session_id IN ({ph}) GROUP BY session_id"
+        );
+        if let Ok(mut st) = conn.prepare(&sql) {
+            let vals: Vec<SqlVal> = chunk
+                .iter()
+                .map(|k| SqlVal::Text(k.trim_start_matches("dsh:").to_string()))
+                .collect();
+            if let Ok(rows) = st.query_map(params_from_iter(vals.iter()), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            }) {
+                for row in rows.flatten() {
+                    err_count_by_key.insert(format!("dsh:{}", row.0), row.1);
+                }
+            }
+        }
+    }
+
+    // 与 enrich_cross_agent_meta 一致的时间容差（±60s）
+    let in_time_range = |w: &WorkerRunOutcome| -> bool {
+        let ts = if w.started_at > 0 { w.started_at } else { w.ended_at };
+        let ok_from = range.from.map_or(true, |f| ts >= f - 60_000);
+        let ok_to = range.to.map_or(true, |t| ts <= t + 60_000);
+        ok_from && ok_to
+    };
+
+    for g in groups.iter_mut() {
+        let mut merged: HashMap<String, WorkerRunOutcome> = HashMap::new();
+
+        // 跨源关联子会话：按时间范围过滤（与列表 range 对齐）
+        if let Some(children) = linked_by_root.get(&g.session_id) {
+            for ckey in children {
+                if let Some(w) = outcome_by_key.get(ckey) {
+                    if in_time_range(w) {
+                        merged.insert(w.session_id.clone(), w.clone());
+                    }
+                }
+            }
+        }
+        // 组内实际出现的 DSH 子行：已在当前视图过滤结果内，直接纳入（与 effective 回退逻辑一致）
+        for r in &g.requests {
+            if r.session_id.starts_with("dsh:") && r.session_id != g.session_id {
+                if let Some(w) = outcome_by_key.get(&r.session_id) {
+                    merged.insert(w.session_id.clone(), w.clone());
+                }
+            }
+        }
+
+        let mut child_runs: Vec<WorkerRunOutcome> = merged.into_values().collect();
+        child_runs.sort_by(|a, b| a.started_at.cmp(&b.started_at).then_with(|| a.session_id.cmp(&b.session_id)));
+
+        let mut summary = WorkerFailureSummary::default();
+        for w in &child_runs {
+            summary.total_runs += 1;
+            summary.child_model_errors += err_count_by_key.get(&w.session_id).copied().unwrap_or(0);
+            if w.ok {
+                continue;
+            }
+            summary.failed_runs += 1;
+            match w.failure_kind.as_deref().unwrap_or("exit_error") {
+                "timeout" => summary.timeout_count += 1,
+                "crash" => summary.crash_count += 1,
+                "no_receipt" => summary.no_receipt_count += 1,
+                "rule_abort" => summary.rule_abort_count += 1,
+                _ => summary.exit_error_count += 1,
+            }
+        }
+
+        // 组自身为 DSH worker 时附上自身结果（供「仅 DSH」单源视图直接看到该 worker 成败）
+        let mut all_runs = child_runs;
+        if g.source == "dsh" {
+            if let Some(own) = outcome_by_key.get(&g.session_id) {
+                all_runs.push(own.clone());
+                all_runs.sort_by(|a, b| {
+                    a.started_at.cmp(&b.started_at).then_with(|| a.session_id.cmp(&b.session_id))
+                });
+            }
+        }
+
+        g.worker_summary = if summary.total_runs > 0 {
+            Some(summary)
+        } else {
+            None
+        };
+        g.worker_runs = all_runs;
+    }
+
+}
+
 fn enrich_cross_agent_meta(conn: &Connection, range: &Range, groups: &mut [RequestGroup]) {
     use crate::delegations::source_sort_rank;
     use rusqlite::types::Value as SqlVal;

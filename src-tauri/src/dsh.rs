@@ -18,6 +18,7 @@
 //! - 逐帧流式解压、逐行解析，不把整个解压文件读进内存。
 
 use crate::error::AppError;
+use chrono::{Local, NaiveDateTime, TimeZone};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -30,7 +31,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// v5：从 v4 的 `assistant/message.data.stream` 提取首 token 时间（此前只认 v0 的独立 chunk 事件，
 /// 导致 v4 会话的 TTFT/解码速度全空）。
 /// v6：批量 chunk 的首 token 取 `time0`（首个成员时间），不再错误地叠加 `dt[0]`。
-const SCHEMA_VERSION: i64 = 6;
+/// v7：`dsh_session` 增加 `is_headless`/`has_turn_end`/`turn_end_kind`；新增 `dsh_worker_runs` 表
+/// 消费 `delegate_dsh.py` 的 `metrics.jsonl` 退出回执（含无回执死透兜底），并持久收口卡死的 `running` 行。
+const SCHEMA_VERSION: i64 = 7;
+/// 模型步在途新鲜窗口（与查询层 MAX_INFLIGHT_MS 一致）。
+const MAX_INFLIGHT_MS: i64 = 600_000;
+/// 工具调用在途新鲜窗口。
+const MAX_OPEN_TOOL_MS: i64 = 900_000;
 /// 增量刷新单次时间预算；超过就把剩余文件留给下一次刷新。
 const DEFAULT_BUDGET_MS: u64 = 250;
 
@@ -207,6 +214,9 @@ struct ParsedSession {
     agent: String,
     time_created: i64,
     time_updated: i64,
+    is_headless: bool,
+    has_turn_end: bool,
+    turn_end_kind: Option<String>,
     rows: Vec<ModelRow>,
     tools: Vec<ToolRow>,
 }
@@ -224,6 +234,30 @@ pub struct DshIndexer {
     schema_ready: bool,
     last_stats: Option<IndexStats>,
     data_version: u64,
+    /// `delegate_dsh.py` 的 `metrics.jsonl` 路径（只读消费退出回执）；测试默认 None 以隔离真实环境。
+    worker_metrics_path: Option<PathBuf>,
+    metrics_stamp_in_mem: Option<(u64, i64)>,
+}
+
+/// 默认 `delegate_dsh.py` 指标台账路径；可用 `DSH_WORKER_METRICS_FILE` 或 `DSH_WORKER_HOME` 覆盖。
+pub fn default_worker_metrics_path() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("DSH_WORKER_METRICS_FILE") {
+        let t = p.trim();
+        if !t.is_empty() {
+            return Some(PathBuf::from(t));
+        }
+    }
+    if cfg!(test) {
+        // 单测隔离：避免无关测试读到本机真实 metrics.jsonl
+        return None;
+    }
+    if let Ok(h) = std::env::var("DSH_WORKER_HOME") {
+        let t = h.trim();
+        if !t.is_empty() {
+            return Some(PathBuf::from(t).join("metrics.jsonl"));
+        }
+    }
+    dirs::home_dir().map(|h| h.join("AgentTools/dsh-worker/metrics.jsonl"))
 }
 
 /// 兜底创建 DSH 索引表，保证尚未扫描 DSH 时统一查询视图也能创建。
@@ -253,7 +287,10 @@ pub fn ensure_tables(conn: &Connection) -> Result<(), AppError> {
             origin TEXT,
             agent TEXT,
             time_created INTEGER NOT NULL,
-            time_updated INTEGER NOT NULL
+            time_updated INTEGER NOT NULL,
+            is_headless INTEGER NOT NULL DEFAULT 0,
+            has_turn_end INTEGER NOT NULL DEFAULT 0,
+            turn_end_kind TEXT
          );
          CREATE TABLE IF NOT EXISTS dsh_model_usage (
             id TEXT PRIMARY KEY,
@@ -294,7 +331,27 @@ pub fn ensure_tables(conn: &Connection) -> Result<(), AppError> {
             duration_ms INTEGER
          );
          CREATE INDEX IF NOT EXISTS idx_dsh_tool_session ON dsh_tool_usage(session_id);
-         CREATE INDEX IF NOT EXISTS idx_dsh_tool_started ON dsh_tool_usage(started_at);",
+         CREATE INDEX IF NOT EXISTS idx_dsh_tool_started ON dsh_tool_usage(started_at);
+         CREATE INDEX IF NOT EXISTS idx_dsh_mu_running ON dsh_model_usage(session_id) WHERE status='running';
+         CREATE INDEX IF NOT EXISTS idx_dsh_tool_running ON dsh_tool_usage(session_id) WHERE status='running';
+         CREATE INDEX IF NOT EXISTS idx_dsh_files_session ON dsh_files(session_id);
+         CREATE TABLE IF NOT EXISTS dsh_worker_runs (
+            session_id TEXT PRIMARY KEY,
+            has_receipt INTEGER NOT NULL DEFAULT 1,
+            ok INTEGER NOT NULL,
+            exit_code INTEGER,
+            failure_kind TEXT,
+            error_message TEXT,
+            started_at INTEGER NOT NULL DEFAULT 0,
+            ended_at INTEGER NOT NULL DEFAULT 0,
+            elapsed_ms INTEGER,
+            preset TEXT,
+            mode TEXT,
+            project TEXT,
+            stdout_bytes INTEGER NOT NULL DEFAULT 0,
+            fallback_to_neon INTEGER NOT NULL DEFAULT 0
+         );
+         CREATE INDEX IF NOT EXISTS idx_dsh_worker_runs_ended ON dsh_worker_runs(ended_at);",
     )?;
     Ok(())
 }
@@ -316,7 +373,15 @@ impl DshIndexer {
             schema_ready: false,
             last_stats: None,
             data_version: 1,
+            worker_metrics_path: default_worker_metrics_path(),
+            metrics_stamp_in_mem: None,
         }
+    }
+
+    /// 指定 `metrics.jsonl` 路径（测试与自定义部署用）。
+    pub fn with_worker_metrics_path(mut self, path: Option<PathBuf>) -> Self {
+        self.worker_metrics_path = path;
+        self
     }
 
     pub fn data_version(&self) -> u64 {
@@ -433,7 +498,18 @@ impl DshIndexer {
             tx.commit()?;
         }
 
-        let mutated = parsed_files > 0 || effective_full;
+        // 回执同步与 running 持久收口：即使本批没有文件变更（unchanged 跳过）也必须执行，
+        // 否则被杀后日志不再增长的会话会永远卡在 running。
+        let (closed_rows, worker_changed) =
+            match self.reconcile_worker_runs_and_running(&mut conn, now_ms()) {
+                Ok(v) => v,
+                Err(e) => {
+                    errors.push(format!("DSH 运行态收口失败: {e}"));
+                    (0, false)
+                }
+            };
+
+        let mutated = parsed_files > 0 || effective_full || closed_rows > 0 || worker_changed;
         if mutated {
             conn.execute(
                 "INSERT INTO meta(key,value) VALUES('last_indexed_at',?1)
@@ -531,15 +607,11 @@ impl DshIndexer {
         }
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version == SCHEMA_VERSION {
-            // 为旧索引库一次性补建 started_at 索引（幂等，不触发全量重建）
-            let _ = conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_dsh_tool_started ON dsh_tool_usage(started_at)",
-                [],
-            );
+            ensure_tables(conn)?;
             self.schema_ready = true;
             return Ok(());
         }
-        // 索引是缓存：版本不符直接重建，不做迁移
+        // 索引是缓存：版本不符直接重建，不做迁移（dsh_worker_runs 为跨重启留存台账，保留不清）
         conn.execute_batch(
             "DROP TABLE IF EXISTS dsh_files;
              DROP TABLE IF EXISTS dsh_session;
@@ -548,6 +620,11 @@ impl DshIndexer {
              DROP TABLE IF EXISTS meta;",
         )?;
         ensure_tables(conn)?;
+        // 仅在新 schema 完整建表后创建依赖新增列的部分索引（ensure_tables 兼容旧表，不建此索引）
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_dsh_sess_open_headless ON dsh_session(is_headless) WHERE has_turn_end = 0",
+            [],
+        )?;
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         self.schema_ready = true;
         Ok(())
@@ -664,8 +741,9 @@ impl DshIndexer {
         tx.execute("DELETE FROM dsh_session WHERE id=?1", params![parsed.id])?;
         tx.execute(
             "INSERT OR REPLACE INTO dsh_session
-             (id,raw_id,parent_id,directory,title,task_type,origin,agent,time_created,time_updated)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+             (id,raw_id,parent_id,directory,title,task_type,origin,agent,time_created,time_updated,
+              is_headless,has_turn_end,turn_end_kind)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
             params![
                 parsed.id,
                 parsed.raw_id,
@@ -676,7 +754,10 @@ impl DshIndexer {
                 parsed.origin,
                 parsed.agent,
                 parsed.time_created,
-                parsed.time_updated
+                parsed.time_updated,
+                i64::from(parsed.is_headless),
+                i64::from(parsed.has_turn_end),
+                parsed.turn_end_kind
             ],
         )?;
         {
@@ -752,6 +833,348 @@ impl DshIndexer {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// 同步 `metrics.jsonl` 退出回执到 `dsh_worker_runs`，并持久收口已终止会话的 `running` 模型/工具行。
+    /// 返回 `(closed_running_rows, worker_runs_changed)`；所有 SQL 均幂等且条件更新，零变更时事务不落盘。
+    fn reconcile_worker_runs_and_running(
+        &mut self,
+        conn: &mut Connection,
+        now: i64,
+    ) -> Result<(i64, bool), AppError> {
+        let tx = conn.transaction()?;
+        let mut closed_rows: i64 = 0;
+        let mut worker_changed = false;
+
+        // 1. 读取 delegate_dsh.py 的 metrics.jsonl（按 (size, mtime) 指纹跳过未变化文件）
+        if let Some(mpath) = &self.worker_metrics_path {
+            if let Ok(meta) = fs::metadata(mpath) {
+                let stamp = (meta.len(), mtime_ms(&meta));
+                let stamp_str = format!("{}:{}", stamp.0, stamp.1);
+                let stored: Option<String> = tx
+                    .query_row("SELECT value FROM meta WHERE key='worker_metrics_stamp'", [], |r| {
+                        r.get(0)
+                    })
+                    .optional()?;
+                if stored.as_deref() != Some(stamp_str.as_str())
+                    || self.metrics_stamp_in_mem != Some(stamp)
+                {
+                    if let Ok(text) = fs::read_to_string(mpath) {
+                        let receipts = parse_metrics_receipts(&text);
+                        let mut stmt = tx.prepare(
+                            "INSERT INTO dsh_worker_runs
+                              (session_id,has_receipt,ok,exit_code,failure_kind,error_message,
+                               started_at,ended_at,elapsed_ms,preset,mode,project,stdout_bytes,fallback_to_neon)
+                             VALUES (?1,1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+                             ON CONFLICT(session_id) DO UPDATE SET
+                               has_receipt=excluded.has_receipt, ok=excluded.ok,
+                               exit_code=excluded.exit_code, failure_kind=excluded.failure_kind,
+                               error_message=excluded.error_message, started_at=excluded.started_at,
+                               ended_at=excluded.ended_at, elapsed_ms=excluded.elapsed_ms,
+                               preset=excluded.preset, mode=excluded.mode, project=excluded.project,
+                               stdout_bytes=excluded.stdout_bytes, fallback_to_neon=excluded.fallback_to_neon
+                             WHERE dsh_worker_runs.has_receipt != 1
+                                OR dsh_worker_runs.ok IS NOT excluded.ok
+                                OR dsh_worker_runs.exit_code IS NOT excluded.exit_code
+                                OR dsh_worker_runs.failure_kind IS NOT excluded.failure_kind
+                                OR dsh_worker_runs.error_message IS NOT excluded.error_message
+                                OR dsh_worker_runs.started_at IS NOT excluded.started_at
+                                OR dsh_worker_runs.ended_at IS NOT excluded.ended_at
+                                OR dsh_worker_runs.elapsed_ms IS NOT excluded.elapsed_ms",
+                        )?;
+                        for r in receipts.values() {
+                            let n = stmt.execute(params![
+                                r.session_id,
+                                i64::from(r.ok),
+                                r.exit_code,
+                                r.failure_kind,
+                                r.error_message,
+                                r.started_at,
+                                r.ended_at,
+                                r.elapsed_ms,
+                                r.preset,
+                                r.mode,
+                                r.project,
+                                r.stdout_bytes,
+                                i64::from(r.fallback_to_neon)
+                            ])?;
+                            if n > 0 {
+                                worker_changed = true;
+                            }
+                        }
+                        drop(stmt);
+                        tx.execute(
+                            "INSERT INTO meta(key,value) VALUES('worker_metrics_stamp',?1)
+                             ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE meta.value <> excluded.value",
+                            params![stamp_str],
+                        )?;
+                    }
+                }
+                self.metrics_stamp_in_mem = Some(stamp);
+            }
+        }
+
+        // 2. 有回执的会话：回执 ts 即 delegate_dsh.py 杀树/进程 wait 完成时刻，立即收口残留 running 行
+        {
+            let mut stmt = tx.prepare(
+                "SELECT m.id, m.started_at, w.ok, w.exit_code, w.failure_kind, w.error_message, w.ended_at
+                 FROM dsh_model_usage m
+                 JOIN dsh_worker_runs w ON w.session_id = m.session_id
+                 WHERE m.status = 'running'",
+            )?;
+            let rows: Vec<(String, i64, i64, Option<i64>, Option<String>, Option<String>, i64)> = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(stmt);
+            let mut upd = tx.prepare(
+                "UPDATE dsh_model_usage
+                 SET status=?1, completed_at=?2, duration_ms=?3, error_type=?4, error_code=?5, error_message=?6
+                 WHERE id=?7 AND status='running'",
+            )?;
+            for (id, started_at, ok, exit_code, kind, msg, ended_at) in rows {
+                if ended_at > 0 && started_at > ended_at + 60_000 {
+                    // 防御未来会话 ID 被复用：不碰回执退出之后才开始的步骤
+                    continue;
+                }
+                let base_end = if ended_at > 0 { ended_at } else { now };
+                let end = base_end.max(started_at);
+                let dur = if end > started_at { Some(end - started_at) } else { None };
+                if ok != 0 {
+                    closed_rows += upd.execute(params![
+                        "cancelled",
+                        end,
+                        dur,
+                        Option::<String>::None,
+                        Option::<String>::None,
+                        "worker 已退出，该步骤未单独完成",
+                        id
+                    ])? as i64;
+                } else {
+                    let kind = kind.unwrap_or_else(|| "exit_error".to_string());
+                    let code = exit_code
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| kind.to_ascii_uppercase());
+                    let message = msg.unwrap_or_else(|| match kind.as_str() {
+                        "timeout" => "Worker 超时被强杀".to_string(),
+                        "crash" => "Worker 进程异常崩溃退出".to_string(),
+                        _ => "Worker 非正常结束".to_string(),
+                    });
+                    closed_rows += upd.execute(params![
+                        "error",
+                        end,
+                        dur,
+                        worker_model_error_type(&kind),
+                        code,
+                        message,
+                        id
+                    ])? as i64;
+                }
+            }
+            drop(upd);
+
+            let mut tstmt = tx.prepare(
+                "SELECT t.id, t.started_at, w.ok, w.ended_at
+                 FROM dsh_tool_usage t
+                 JOIN dsh_worker_runs w ON w.session_id = t.session_id
+                 WHERE t.status = 'running'",
+            )?;
+            let trows: Vec<(String, i64, i64, i64)> = tstmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(tstmt);
+            let mut tupd = tx.prepare(
+                "UPDATE dsh_tool_usage
+                 SET status=?1, completed_at=?2, duration_ms=?3
+                 WHERE id=?4 AND status='running'",
+            )?;
+            for (id, started_at, ok, ended_at) in trows {
+                if ended_at > 0 && started_at > ended_at + 60_000 {
+                    continue;
+                }
+                let base_end = if ended_at > 0 { ended_at } else { now };
+                let end = base_end.max(started_at);
+                let dur = if end > started_at { Some(end - started_at) } else { None };
+                closed_rows += tupd.execute(params![
+                    if ok != 0 { "cancelled" } else { "error" },
+                    end,
+                    dur,
+                    id
+                ])? as i64;
+            }
+            drop(tupd);
+        }
+
+        // 3. 无回执的 headless 死透会话（delegate_dsh.py 自身被外部强杀、来不及写 metrics）：
+        // 无 turn/end 且日志静止超过 10 分钟 → 记为 no_receipt 失败并收口残留 running 行。
+        {
+            let mut stmt = tx.prepare(
+                "SELECT s.id, s.time_created, s.agent, COALESCE(f.mtime, s.time_updated)
+                 FROM dsh_session s
+                 LEFT JOIN dsh_files f ON f.session_id = s.id
+                 LEFT JOIN dsh_worker_runs w ON w.session_id = s.id
+                 WHERE s.is_headless = 1 AND s.has_turn_end = 0 AND w.session_id IS NULL",
+            )?;
+            let cands: Vec<(String, i64, Option<String>, i64)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(stmt);
+            for (sid, created, agent, last_write) in cands {
+                if last_write <= 0 || now.saturating_sub(last_write) <= MAX_INFLIGHT_MS {
+                    continue;
+                }
+                let msg = "Worker 未正常结束且无退出回执（可能被外部强杀或宿主进程崩溃）";
+                let preset = agent
+                    .as_deref()
+                    .and_then(|a| a.strip_prefix("dsh-worker:"))
+                    .filter(|s| !s.is_empty());
+                let elapsed = if last_write > created { Some(last_write - created) } else { None };
+                let ins = tx.execute(
+                    "INSERT INTO dsh_worker_runs
+                      (session_id,has_receipt,ok,exit_code,failure_kind,error_message,
+                       started_at,ended_at,elapsed_ms,preset,mode,project,stdout_bytes,fallback_to_neon)
+                     VALUES (?1,0,0,NULL,'no_receipt',?2,?3,?4,?5,?6,NULL,NULL,0,0)
+                     ON CONFLICT(session_id) DO NOTHING",
+                    params![sid, msg, created, last_write, elapsed, preset],
+                )?;
+                if ins == 0 {
+                    continue;
+                }
+                worker_changed = true;
+                closed_rows += tx.execute(
+                    "UPDATE dsh_model_usage
+                     SET status='error', completed_at=MAX(started_at, ?1),
+                         duration_ms=CASE WHEN ?1 > started_at THEN ?1 - started_at ELSE NULL END,
+                         error_type='worker_no_receipt', error_code='NO_RECEIPT', error_message=?2
+                     WHERE session_id=?3 AND status='running'",
+                    params![last_write, msg, sid],
+                )? as i64;
+                closed_rows += tx.execute(
+                    "UPDATE dsh_tool_usage
+                     SET status='error', completed_at=MAX(started_at, ?1),
+                         duration_ms=CASE WHEN ?1 > started_at THEN ?1 - started_at ELSE NULL END
+                     WHERE session_id=?2 AND status='running'",
+                    params![last_write, sid],
+                )? as i64;
+            }
+        }
+
+        // 3.5 已判错的未闭合占位行（parse_session_file 对超期未闭合步写 error_type='ERROR'/'ERROR'）：
+        // 按该失败 worker 的真实失败类别回填 error_type/error_code/error_message，供主/子报错类型构成准确归类。
+        // 只匹配占位标记（不碰真实 API 报错如 RATE_LIMIT/SERVER），回填后不再命中 WHERE，天然幂等零空写。
+        {
+            let mut stmt = tx.prepare(
+                "SELECT m.id, w.exit_code, w.failure_kind, w.error_message
+                 FROM dsh_model_usage m
+                 JOIN dsh_worker_runs w ON w.session_id = m.session_id
+                 WHERE m.status = 'error' AND w.ok = 0
+                   AND ((m.error_type = 'ERROR' AND m.error_code = 'ERROR')
+                        OR m.error_type = 'session_terminated')",
+            )?;
+            let prows: Vec<(String, Option<i64>, Option<String>, Option<String>)> = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(stmt);
+            let mut pupd = tx.prepare(
+                "UPDATE dsh_model_usage
+                 SET error_type=?1, error_code=?2, error_message=?3
+                 WHERE id=?4 AND status='error'",
+            )?;
+            for (id, exit_code, kind, msg) in prows {
+                let kind = kind.unwrap_or_else(|| "exit_error".to_string());
+                let code = exit_code
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| kind.to_ascii_uppercase());
+                let message = msg
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| match kind.as_str() {
+                        "timeout" => "Worker 超时被强杀".to_string(),
+                        "crash" => "Worker 进程异常崩溃退出".to_string(),
+                        "no_receipt" => "Worker 未正常结束且无退出回执（可能被外部强杀）".to_string(),
+                        "rule_abort" => "Worker 规则或资源预检中止".to_string(),
+                        _ => "Worker 非正常结束".to_string(),
+                    });
+                closed_rows += pupd.execute(params![
+                    worker_model_error_type(&kind),
+                    code,
+                    message,
+                    id
+                ])? as i64;
+            }
+            drop(pupd);
+        }
+
+        // 4. 通用兜底：其余所有日志静止超时（含文件已被上游清理的孤儿会话）的 running 行收口为终态
+        {
+            let mut stmt = tx.prepare(
+                "SELECT m.id, COALESCE(f.mtime, s.time_updated, m.started_at)
+                 FROM dsh_model_usage m
+                 LEFT JOIN dsh_files f ON f.session_id = m.session_id
+                 LEFT JOIN dsh_session s ON s.id = m.session_id
+                 WHERE m.status = 'running'",
+            )?;
+            let mrows: Vec<(String, i64)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(stmt);
+            for (id, last_write) in mrows {
+                if now.saturating_sub(last_write) <= MAX_INFLIGHT_MS {
+                    continue;
+                }
+                closed_rows += tx.execute(
+                    "UPDATE dsh_model_usage
+                     SET status='error', completed_at=MAX(started_at, ?1),
+                         duration_ms=CASE WHEN ?1 > started_at THEN ?1 - started_at ELSE NULL END,
+                         error_type='session_terminated', error_code='STALE_OPEN_STEP',
+                         error_message='DSH 日志超过 10 分钟无写入且未收到结束事件，判定会话已终止'
+                     WHERE id=?2 AND status='running'",
+                    params![last_write, id],
+                )? as i64;
+            }
+
+            let mut tstmt = tx.prepare(
+                "SELECT t.id, COALESCE(f.mtime, s.time_updated, t.started_at)
+                 FROM dsh_tool_usage t
+                 LEFT JOIN dsh_files f ON f.session_id = t.session_id
+                 LEFT JOIN dsh_session s ON s.id = t.session_id
+                 WHERE t.status = 'running'",
+            )?;
+            let trows: Vec<(String, i64)> = tstmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(tstmt);
+            for (id, last_write) in trows {
+                if now.saturating_sub(last_write) <= MAX_OPEN_TOOL_MS {
+                    continue;
+                }
+                closed_rows += tx.execute(
+                    "UPDATE dsh_tool_usage
+                     SET status='error', completed_at=MAX(started_at, ?1),
+                         duration_ms=CASE WHEN ?1 > started_at THEN ?1 - started_at ELSE NULL END
+                     WHERE id=?2 AND status='running'",
+                    params![last_write, id],
+                )? as i64;
+            }
+        }
+
+        tx.commit()?;
+        Ok((closed_rows, worker_changed))
     }
 }
 
@@ -884,6 +1307,33 @@ fn parse_session_file(path: &Path, is_headless: bool) -> Result<ParsedSession, A
             "subagent/descriptor" => {
                 if let Some(label) = data.and_then(|d| d.get("label")).and_then(Value::as_str) {
                     descriptor = Some(label.to_string());
+                }
+            }
+            "request/context" => {
+                if let Some(m) = data.and_then(|d| d.get("model")).and_then(Value::as_str) {
+                    if !m.trim().is_empty() {
+                        last_model = Some(m.to_string());
+                    }
+                }
+                if let Some(p) = data.and_then(|d| d.get("provider")).and_then(Value::as_str) {
+                    if !p.trim().is_empty() {
+                        last_provider = Some(p.to_string());
+                    }
+                }
+            }
+            "request/header" => {
+                let cfg = data
+                    .and_then(|d| d.get("header"))
+                    .and_then(|h| h.get("config"));
+                if let Some(m) = cfg.and_then(|c| c.get("model")).and_then(Value::as_str) {
+                    if !m.trim().is_empty() {
+                        last_model = Some(m.to_string());
+                    }
+                }
+                if let Some(p) = cfg.and_then(|c| c.get("provider")).and_then(Value::as_str) {
+                    if !p.trim().is_empty() {
+                        last_provider = Some(p.to_string());
+                    }
                 }
             }
             "step/start" => {
@@ -1137,7 +1587,6 @@ fn parse_session_file(path: &Path, is_headless: bool) -> Result<ParsedSession, A
         .filter(|t| !t.trim().is_empty())
         .unwrap_or_else(|| "-".to_string());
 
-    const MAX_INFLIGHT_MS: i64 = 600_000;
     let parse_now = now_ms();
     let latest_step_key = steps.keys().next_back().copied();
     let mut rows = Vec::with_capacity(steps.len());
@@ -1165,7 +1614,8 @@ fn parse_session_file(path: &Path, is_headless: bool) -> Result<ParsedSession, A
         let completed_at = if status == "running" {
             None
         } else {
-            s.message_time.or(s.end).or(Some(s.start))
+            // 未闭合错误步以日志最后事件时间收口，保证耗时非空且不超过进程存活窗口
+            s.message_time.or(s.end).or(Some(last_time.max(s.start)))
         };
         let duration = completed_at.and_then(|c| if c > s.start { Some(c - s.start) } else { None });
         let ttft = s
@@ -1179,9 +1629,14 @@ fn parse_session_file(path: &Path, is_headless: bool) -> Result<ParsedSession, A
             (None, None, None)
         } else if let Some(f) = failure {
             (Some(f.code.clone()), Some(f.code.clone()), Some(f.message.clone()))
+        } else if reason.is_empty() {
+            (
+                Some("ERROR".to_string()),
+                Some("ERROR".to_string()),
+                Some("会话未正常结束：日志停在该步骤，未收到模型完成事件".to_string()),
+            )
         } else {
-            let code = if reason.is_empty() { "ERROR" } else { reason };
-            (Some(code.to_string()), Some(code.to_string()), None)
+            (Some(reason.to_string()), Some(reason.to_string()), None)
         };
         let context_exceeded = failure
             .map(|f| {
@@ -1242,7 +1697,7 @@ fn parse_session_file(path: &Path, is_headless: bool) -> Result<ParsedSession, A
             && !turn_reason.contains_key(&t.turn)
             && t.start > 0
             && parse_now >= t.start
-            && parse_now - t.start <= 900_000;
+            && parse_now - t.start <= MAX_OPEN_TOOL_MS;
         let status = if t.is_error {
             "error"
         } else if t.result_seen || end.is_some() {
@@ -1279,9 +1734,150 @@ fn parse_session_file(path: &Path, is_headless: bool) -> Result<ParsedSession, A
         agent,
         time_created: created,
         time_updated: last_time,
+        is_headless,
+        has_turn_end: !turn_reason.is_empty(),
+        turn_end_kind: turn_reason
+            .iter()
+            .max_by_key(|(t, _)| **t)
+            .map(|(_, k)| k.clone()),
         rows,
         tools: tool_rows,
     })
+}
+
+fn worker_model_error_type(kind: &str) -> &'static str {
+    match kind {
+        "timeout" => "worker_timeout",
+        "crash" => "worker_crash",
+        "rule_abort" => "worker_rule_abort",
+        "no_receipt" => "worker_no_receipt",
+        _ => "worker_exit_error",
+    }
+}
+
+/// 判定 `delegate_dsh.py` 回执失败类别（仅在 ok=false 时调用）。
+fn classify_receipt_failure(exit_code: Option<i64>, error: &str) -> &'static str {
+    if exit_code == Some(124) || error.contains("Timed out after") {
+        return "timeout";
+    }
+    if let Some(c) = exit_code {
+        if c == 0 {
+            // exit 0 但 delegate_dsh.py 判定失败：显存预检中止、空回执、stderr 402/429/503 等
+            return "rule_abort";
+        }
+        let u = c as u32;
+        if c < 0 || u >= 0xC000_0000 {
+            // Windows 异常/快失败码（如 0xC0000409 = 3221226505）或 POSIX 信号
+            return "crash";
+        }
+    }
+    "exit_error"
+}
+
+fn parse_local_ts_ms(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    for fmt in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S"] {
+        if let Ok(ndt) = NaiveDateTime::parse_from_str(s, fmt) {
+            if let Some(dt) = Local.from_local_datetime(&ndt).earliest() {
+                return Some(dt.timestamp_millis());
+            }
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct MetricReceipt {
+    session_id: String,
+    ok: bool,
+    exit_code: Option<i64>,
+    failure_kind: Option<String>,
+    error_message: Option<String>,
+    started_at: i64,
+    ended_at: i64,
+    elapsed_ms: Option<i64>,
+    preset: Option<String>,
+    mode: Option<String>,
+    project: Option<String>,
+    stdout_bytes: i64,
+    fallback_to_neon: bool,
+}
+
+/// 解析 `metrics.jsonl`（容忍尾部半行与坏行，同一 dsh_session_id 后者覆盖前者）。
+fn parse_metrics_receipts(text: &str) -> HashMap<String, MetricReceipt> {
+    let mut out = HashMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || !line.starts_with('{') {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let Some(raw_sid) = v.get("dsh_session_id").and_then(Value::as_str) else {
+            continue;
+        };
+        if raw_sid.trim().is_empty() {
+            continue;
+        }
+        let sid = normalize_id(raw_sid);
+        let ok = v.get("ok").and_then(Value::as_bool).unwrap_or(false);
+        let exit_code = v.get("exit_code").and_then(Value::as_i64);
+        let err = v
+            .get("error")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let failure_kind = if ok {
+            None
+        } else {
+            Some(classify_receipt_failure(exit_code, err.as_deref().unwrap_or("")).to_string())
+        };
+        let ended_at = v
+            .get("ts")
+            .and_then(Value::as_str)
+            .and_then(parse_local_ts_ms)
+            .unwrap_or(0);
+        let elapsed_ms = v
+            .get("elapsed_s")
+            .and_then(Value::as_f64)
+            .filter(|f| f.is_finite() && *f >= 0.0)
+            .map(|f| (f * 1000.0).round() as i64);
+        let started_at = match (ended_at > 0, elapsed_ms) {
+            (true, Some(ms)) => (ended_at - ms).max(0),
+            _ => 0,
+        };
+        let get_str = |k: &str| {
+            v.get(k)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        out.insert(
+            sid.clone(),
+            MetricReceipt {
+                session_id: sid,
+                ok,
+                exit_code,
+                failure_kind,
+                error_message: err,
+                started_at,
+                ended_at,
+                elapsed_ms,
+                preset: get_str("preset"),
+                mode: get_str("mode"),
+                project: get_str("project"),
+                stdout_bytes: v.get("stdout_bytes").and_then(Value::as_i64).unwrap_or(0),
+                fallback_to_neon: v
+                    .get("fallback_to_neon")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            },
+        );
+    }
+    out
 }
 
 fn one_line(text: &str, max: usize) -> String {
@@ -2019,4 +2615,283 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+
+    fn write_session_zstd_at(path: &Path, lines: &str, mtime_val: Option<i64>) {
+        fs::write(path, zstd::stream::encode_all(lines.as_bytes(), 3).unwrap()).unwrap();
+        if let Some(mt) = mtime_val {
+            let f = fs::OpenOptions::new().write(true).open(path).unwrap();
+            let st = UNIX_EPOCH + Duration::from_millis(mt.max(0) as u64);
+            f.set_times(std::fs::FileTimes::new().set_modified(st)).unwrap();
+        }
+    }
+
+    fn local_iso_now_offset(offset_ms: i64) -> String {
+        chrono::Local
+            .timestamp_millis_opt(now_ms() + offset_ms)
+            .single()
+            .unwrap()
+            .format("%Y-%m-%dT%H:%M:%S")
+            .to_string()
+    }
+
+    #[test]
+    fn worker_receipt_closes_running_and_records_all_failure_kinds_without_empty_writes() {
+        let dir = temp_dir("worker-receipt");
+        let hl = dir.join("sessions-headless").join("proj");
+        let w1 = hl.join("session-w1");
+        let w2 = hl.join("session-w2");
+        let w3 = hl.join("session-w3");
+        for d in [&w1, &w2, &w3] {
+            fs::create_dir_all(d).unwrap();
+        }
+
+        let w1_txt = [
+            format!(r#"{{"type":"session","version":4,"id":"session-w1","createdAt":{},"cwd":"C:\\proj"}}"#, now_ms() - 40_000),
+            r#"{"type":"request/context","time":1,"data":{"provider":"workbuddy","model":"deepseek-v4.1-flash"}}"#.to_string(),
+            format!(r#"{{"type":"step/start","time":{},"data":{{"turn":1,"step":1}}}}"#, now_ms() - 35_000),
+            format!(r#"{{"type":"assistant/message","time":{},"data":{{"turn":1,"step":1,"message":{{"source":{{"provider":"workbuddy","model":"deepseek-v4.1-flash"}}}},"usage":{{"inputTokens":100,"outputTokens":20}}}}}}"#, now_ms() - 34_000),
+            format!(r#"{{"type":"step/start","time":{},"data":{{"turn":1,"step":2}}}}"#, now_ms() - 15_000),
+        ]
+        .join("\n")
+            + "\n";
+        write_session_zstd_at(&w1.join("session.jsonl.zstd"), &w1_txt, None);
+
+        let w2_txt = [
+            format!(r#"{{"type":"session","version":4,"id":"session-w2","createdAt":{},"cwd":"C:\\proj"}}"#, now_ms() - 40_000),
+            format!(r#"{{"type":"step/start","time":{},"data":{{"turn":1,"step":1}}}}"#, now_ms() - 25_000),
+            format!(r#"{{"type":"assistant/message","time":{},"data":{{"turn":1,"step":1,"message":{{"source":{{"provider":"workbuddy","model":"deepseek-v4.1-flash"}}}},"usage":{{"inputTokens":50,"outputTokens":10}}}}}}"#, now_ms() - 24_000),
+            format!(r#"{{"type":"tool/call","time":{},"data":{{"turn":1,"step":1,"callId":"c1","name":"pwsh"}}}}"#, now_ms() - 23_000),
+        ]
+        .join("\n")
+            + "\n";
+        write_session_zstd_at(&w2.join("session.jsonl.zstd"), &w2_txt, None);
+
+        let w3_txt = [
+            format!(r#"{{"type":"session","version":4,"id":"session-w3","createdAt":{},"cwd":"C:\\proj"}}"#, now_ms() - 40_000),
+            format!(r#"{{"type":"step/start","time":{},"data":{{"turn":1,"step":1}}}}"#, now_ms() - 25_000),
+            format!(r#"{{"type":"assistant/message","time":{},"data":{{"turn":1,"step":1,"message":{{"source":{{"provider":"workbuddy","model":"deepseek-v4.1-flash"}}}},"usage":{{"inputTokens":50,"outputTokens":10}}}}}}"#, now_ms() - 24_000),
+            format!(r#"{{"type":"step/end","time":{},"data":{{"turn":1,"step":1}}}}"#, now_ms() - 23_900),
+            format!(r#"{{"type":"turn/end","time":{},"data":{{"turn":1,"reason":{{"kind":"completed"}}}}}}"#, now_ms() - 23_800),
+        ]
+        .join("\n")
+            + "\n";
+        write_session_zstd_at(&w3.join("session.jsonl.zstd"), &w3_txt, None);
+
+        let ts_w1 = local_iso_now_offset(-5_000);
+        let ts_w2 = local_iso_now_offset(-4_000);
+        let ts_w3 = local_iso_now_offset(-3_000);
+        let metrics_path = dir.join("metrics.jsonl");
+        fs::write(
+            &metrics_path,
+            format!(
+                "{}\n{}\n{}\n{{\"dsh_session_id\":\"partial\"",
+                format!(
+                    r#"{{"ts":"{ts_w1}","preset":"custom","mode":"ro","project":"game-creator-ai","ok":false,"exit_code":124,"elapsed_s":25.0,"stdout_bytes":0,"dsh_session_id":"w1","error":"Timed out after 360s; process tree terminated cleanly"}}"#
+                ),
+                format!(
+                    r#"{{"ts":"{ts_w2}","preset":"custom","mode":"ro","project":"game-creator-ai","ok":false,"exit_code":124,"elapsed_s":26.0,"stdout_bytes":0,"dsh_session_id":"w2","error":"Timed out after 360s; process tree terminated cleanly"}}"#
+                ),
+                format!(
+                    r#"{{"ts":"{ts_w3}","preset":"vision","mode":"ro","project":"game-creator-ai","ok":false,"exit_code":0,"elapsed_s":1.2,"stdout_bytes":80,"dsh_session_id":"w3","error":"VRAM precheck failed (vram-low)"}}"#
+                ),
+            ),
+        )
+        .unwrap();
+
+        let index_path = dir.join("index.sqlite");
+        let mut indexer = DshIndexer::new_multi(vec![dir.join("sessions-headless")], index_path.clone())
+            .with_worker_metrics_path(Some(metrics_path));
+        indexer.ensure_fresh(true).unwrap();
+
+        let conn = Connection::open(&index_path).unwrap();
+        // w1：死在模型步 -> 1 completed + 1 error（带超时回执原因与有效耗时）
+        let (st, et, code, msg, dur): (String, Option<String>, Option<String>, Option<String>, Option<i64>) = conn
+            .query_row(
+                "SELECT status, error_type, error_code, error_message, duration_ms FROM dsh_model_usage WHERE session_id='w1' AND step=2",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(st, "error");
+        assert_eq!(et.as_deref(), Some("worker_timeout"));
+        assert_eq!(code.as_deref(), Some("124"));
+        assert!(msg.as_deref().unwrap_or("").contains("Timed out after 360s"));
+        assert!(dur.unwrap_or(0) > 0, "收口行应有非空有效耗时，而非 NULL");
+        let running_w1: i64 = conn
+            .query_row("SELECT COUNT(*) FROM dsh_model_usage WHERE session_id='w1' AND status='running'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(running_w1, 0);
+
+        // w2：死在 pwsh 工具 -> 模型步仍 completed 不误伤，工具行收口 error
+        let m_err_w2: i64 = conn
+            .query_row("SELECT COUNT(*) FROM dsh_model_usage WHERE session_id='w2' AND status='error'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(m_err_w2, 0, "模型请求本身已完成，不应被伪造为模型报错");
+        let (tst, tdur): (String, Option<i64>) = conn
+            .query_row("SELECT status, duration_ms FROM dsh_tool_usage WHERE session_id='w2'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(tst, "error");
+        assert!(tdur.is_some());
+
+        // w3：turn/end completed + exit 0 ok:false（显存预检规则中止）-> 记入 worker 失败，模型行不动
+        let w3_err_m: i64 = conn
+            .query_row("SELECT COUNT(*) FROM dsh_model_usage WHERE session_id='w3' AND status='error'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(w3_err_m, 0);
+        let (ok_w3, fk_w3): (i64, Option<String>) = conn
+            .query_row("SELECT ok, failure_kind FROM dsh_worker_runs WHERE session_id='w3'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(ok_w3, 0);
+        assert_eq!(fk_w3.as_deref(), Some("rule_abort"));
+
+        drop(conn);
+        // 第二次增量：文件与 metrics 均未变，不应有任何空写或 data_version 递增
+        let dv1 = indexer.data_version();
+        let st2 = indexer.force_refresh().unwrap();
+        assert_eq!(st2.parsed_files, 0);
+        assert_eq!(indexer.data_version(), dv1, "回执与 running 收口必须幂等零空写");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unchanged_dead_sessions_close_after_quiescence_without_killing_live_ones() {
+        let dir = temp_dir("stale-running");
+        let hl = dir.join("sessions-headless").join("proj");
+        let desk = dir.join("sessions").join("proj");
+        for sub in ["session-dead", "session-live"] {
+            fs::create_dir_all(hl.join(sub)).unwrap();
+        }
+        fs::create_dir_all(desk.join("session-desk")).unwrap();
+
+        let mk = |sid: &str, start: i64| -> String {
+            format!(
+                "{}\n{}\n",
+                format!(r#"{{"type":"session","version":4,"id":"session-{sid}","createdAt":{start},"cwd":"C:\\proj"}}"#),
+                format!(r#"{{"type":"step/start","time":{start},"data":{{"turn":1,"step":1}}}}"#)
+            )
+        };
+        let t_start = now_ms() - 5_000;
+        write_session_zstd_at(&hl.join("session-dead/session.jsonl.zstd"), &mk("dead", t_start), None);
+        write_session_zstd_at(&hl.join("session-live/session.jsonl.zstd"), &mk("live", t_start), None);
+        write_session_zstd_at(&desk.join("session-desk/session.jsonl.zstd"), &mk("desk", t_start), None);
+
+        let index_path = dir.join("index.sqlite");
+        let mut indexer = DshIndexer::new_multi(
+            vec![dir.join("sessions"), dir.join("sessions-headless")],
+            index_path.clone(),
+        );
+        indexer.ensure_fresh(true).unwrap();
+        {
+            let c = Connection::open(&index_path).unwrap();
+            let r: i64 = c.query_row("SELECT COUNT(*) FROM dsh_model_usage WHERE status='running'", [], |r| r.get(0)).unwrap();
+            assert_eq!(r, 3, "新鲜未闭合步骤初始应索引为 running");
+        }
+
+        // 模拟 dead 与 desk 两个进程已死 12 分钟但内容不变：磁盘 mtime 与 dsh_files.mtime 同步改到 12 分钟前
+        // 这样 unchanged 判定命中跳过解析（parsed_files=0），专测收口 sweep。
+        let old_mt = now_ms() - 720_000;
+        for p in [
+            hl.join("session-dead/session.jsonl.zstd"),
+            desk.join("session-desk/session.jsonl.zstd"),
+        ] {
+            let f = fs::OpenOptions::new().write(true).open(&p).unwrap();
+            let st = UNIX_EPOCH + Duration::from_millis(old_mt as u64);
+            f.set_times(std::fs::FileTimes::new().set_modified(st)).unwrap();
+        }
+        {
+            let c = Connection::open(&index_path).unwrap();
+            c.execute("UPDATE dsh_files SET mtime=?1 WHERE session_id IN ('dead','desk')", params![old_mt])
+                .unwrap();
+        }
+
+        let st = indexer.force_refresh().unwrap();
+        assert_eq!(st.parsed_files, 0, "size/mtime 未变应走 unchanged 跳过解析路径");
+        let c = Connection::open(&index_path).unwrap();
+        let dead_st: String = c.query_row("SELECT status FROM dsh_model_usage WHERE session_id='dead'", [], |r| r.get(0)).unwrap();
+        let desk_st: String = c.query_row("SELECT status FROM dsh_model_usage WHERE session_id='desk'", [], |r| r.get(0)).unwrap();
+        let live_st: String = c.query_row("SELECT status FROM dsh_model_usage WHERE session_id='live'", [], |r| r.get(0)).unwrap();
+        assert_eq!(dead_st, "error", "死透的 headless 会话不应再残留 running");
+        assert_eq!(desk_st, "error", "死透的桌面会话也不应永久 running");
+        assert_eq!(live_st, "running", "仍在持续写入的活跃会话绝不能被误收口");
+
+        let (has_rcpt, fk): (i64, Option<String>) = c
+            .query_row("SELECT has_receipt, failure_kind FROM dsh_worker_runs WHERE session_id='dead'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(has_rcpt, 0);
+        assert_eq!(fk.as_deref(), Some("no_receipt"));
+        let desk_in_wr: i64 = c
+            .query_row("SELECT COUNT(*) FROM dsh_worker_runs WHERE session_id='desk'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(desk_in_wr, 0, "非 headless 桌面会话不计入 worker 委派失败台账");
+        drop(c);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn placeholder_error_rows_backfilled_with_worker_failure_kind() {
+        let dir = temp_dir("placeholder-backfill");
+        let hl = dir.join("sessions-headless").join("proj");
+        fs::create_dir_all(hl.join("session-old")).unwrap();
+        fs::create_dir_all(hl.join("session-norcpt")).unwrap();
+
+        let base = now_ms() - 3_600_000; // 1 小时前启动，解析时已超 10min 窗口 → 解析器直接写占位 error_type='ERROR'
+        let mk = |sid: &str, start: i64| -> String {
+            format!(
+                "{}\n{}\n",
+                format!(r#"{{"type":"session","version":4,"id":"session-{sid}","createdAt":{start},"cwd":"C:\\proj"}}"#),
+                format!(r#"{{"type":"step/start","time":{start},"data":{{"turn":1,"step":1}}}}"#)
+            )
+        };
+        write_session_zstd_at(&hl.join("session-old/session.jsonl.zstd"), &mk("old", base), None);
+        write_session_zstd_at(&hl.join("session-norcpt/session.jsonl.zstd"), &mk("norcpt", base), None);
+
+        // metrics.jsonl 回执：old 超时被杀
+        let metrics = dir.join("metrics.jsonl");
+        let line = format!(
+            "{{\"dsh_session_id\":\"old\",\"ok\":false,\"exit_code\":124,\"ts\":\"{}\",\"elapsed_s\":360,\"error\":\"Timed out after 360s; process tree terminated cleanly\"}}\n",
+            local_iso_now_offset(-3_240_000)
+        );
+        fs::write(&metrics, line).unwrap();
+
+        let index_path = dir.join("index.sqlite");
+        let mut indexer = DshIndexer::new_multi(
+            vec![dir.join("sessions"), dir.join("sessions-headless")],
+            index_path.clone(),
+        )
+        .with_worker_metrics_path(Some(metrics));
+        indexer.ensure_fresh(true).unwrap();
+
+        // 构造时已把 norcpt 的 mtime 也停在 1 小时前？没有的话补设 mtime 到 12 分钟前触发 no_receipt
+        let old_mt = now_ms() - 720_000;
+        let p = hl.join("session-norcpt/session.jsonl.zstd");
+        let f = fs::OpenOptions::new().write(true).open(&p).unwrap();
+        f.set_times(std::fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_millis(old_mt as u64))).unwrap();
+        {
+            let c = Connection::open(&index_path).unwrap();
+            c.execute("UPDATE dsh_files SET mtime=?1 WHERE session_id='norcpt'", params![old_mt]).unwrap();
+        }
+        indexer.force_refresh().unwrap();
+
+        let c = Connection::open(&index_path).unwrap();
+        let (st1, et1): (String, Option<String>) = c
+            .query_row("SELECT status, error_type FROM dsh_model_usage WHERE session_id='old'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(st1, "error");
+        assert_eq!(et1.as_deref(), Some("worker_timeout"), "占位 ERROR 应按回执回填为 worker_timeout");
+
+        let (st2, et2): (String, Option<String>) = c
+            .query_row("SELECT status, error_type FROM dsh_model_usage WHERE session_id='norcpt'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(st2, "error");
+        assert_eq!(et2.as_deref(), Some("worker_no_receipt"), "无回执死透会话占位行应回填 worker_no_receipt");
+
+        drop(c);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
 }
+

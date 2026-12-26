@@ -118,9 +118,9 @@ export function bucketSegmentColor(tier: BucketTier, source: string): string {
 
 /** 模型行色块深浅：按用量排名递减；折叠行最浅 */
 const MODEL_OPACITY = [1, 0.62, 0.4, 0.26];
-const modelOpacity = (index: number, other?: boolean) => (other ? 0.18 : (MODEL_OPACITY[index] ?? 0.2));
+export const modelOpacity = (index: number, other?: boolean) => (other ? 0.18 : (MODEL_OPACITY[index] ?? 0.2));
 
-function Swatch({
+export function Swatch({
   tier,
   source,
   color,
@@ -140,7 +140,7 @@ function Swatch({
   );
 }
 
-function Legend() {
+export function Legend() {
   const neutral = "var(--cds-text-secondary)";
   return (
     <span className="flex shrink-0 items-center gap-2.5 text-[9.5px] text-muted-foreground">
@@ -160,7 +160,7 @@ function Legend() {
 }
 
 /** 构成条：组间 3px 缝、组内 1px 发丝缝，flex-grow 按值分配 */
-function CompositionBar({
+export function CompositionBar({
   groups,
 }: {
   groups: { key: string; parts: { key: string; value: number; style: CSSProperties }[] }[];

@@ -686,6 +686,71 @@ pub struct RequestGroup {
     /// 单源父视图中派发出去的外部源计数（只读提示，0 混入本视图统计）
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub delegated_children: Vec<DelegatedSourceCount>,
+    /// 本组派出的 DSH worker 调用失败汇总（按 worker 调用次数计，区别于模型请求报错）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_summary: Option<WorkerFailureSummary>,
+    /// 本组相关（含跨源子会话及自身）的 DSH worker 单次调用结果明细，key = 带前缀 sessionId
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub worker_runs: Vec<WorkerRunOutcome>,
+    /// 主/子智能体报错类型构成（模型报错按错误类别、工具报错按工具名；不含进程回执失败次数，避免与模型步中断重复计）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_breakdown: Option<ErrorAttributionBreakdown>,
+}
+
+/// 报错类型构成中的一类（模型类 key 为归一化错误类别；工具类 key 为 `tool:<工具名>`）
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ErrorTypeSlice {
+    pub key: String,
+    pub count: i64,
+}
+
+/// 主智能体与子智能体对称的报错类型构成（模型报错与工具报错分开，两边同口径对齐）
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ErrorAttributionBreakdown {
+    pub main_model_errors: i64,
+    pub main_tool_errors: i64,
+    pub main_model_slices: Vec<ErrorTypeSlice>,
+    pub main_tool_slices: Vec<ErrorTypeSlice>,
+    pub child_model_errors: i64,
+    pub child_tool_errors: i64,
+    pub child_model_slices: Vec<ErrorTypeSlice>,
+    pub child_tool_slices: Vec<ErrorTypeSlice>,
+}
+
+/// 单次 DSH worker 委派的退出结果（来自 delegate_dsh.py `metrics.jsonl` 回执或无回执死透推断）
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerRunOutcome {
+    /// 带 `dsh:` 前缀的会话键（与 `RequestRow.session_id` 对齐）
+    pub session_id: String,
+    pub ok: bool,
+    /// true = 有 `delegate_dsh.py` metrics 回执；false = 无回执但无 turn/end 且日志静止死透
+    pub has_receipt: bool,
+    pub exit_code: Option<i64>,
+    /// timeout | crash | exit_error | rule_abort | no_receipt（ok=true 时为 None）
+    pub failure_kind: Option<String>,
+    pub error_message: Option<String>,
+    pub started_at: i64,
+    pub ended_at: i64,
+    pub elapsed_ms: Option<i64>,
+    pub preset: Option<String>,
+}
+
+/// 派出的子 worker 调用次数口径汇总（重试算新的一次调用，不混入主 Agent 自身报错）
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerFailureSummary {
+    pub total_runs: i64,
+    pub failed_runs: i64,
+    pub timeout_count: i64,
+    pub crash_count: i64,
+    pub exit_error_count: i64,
+    pub rule_abort_count: i64,
+    pub no_receipt_count: i64,
+    /// 这些子 worker 会话名下的模型 `status='error'` 请求总数（三态视图一致，不受子行是否混入当前视图影响）
+    pub child_model_errors: i64,
 }
 
 #[derive(Debug, Serialize)]

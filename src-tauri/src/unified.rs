@@ -866,4 +866,193 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn worker_failure_summary_and_outcomes_stay_separate_across_three_views() {
+        let dir = temp_dir("worker-outcomes");
+        let index = dir.join("dsh-index.sqlite");
+        let pricing = dir.join("pricing.json");
+        let now = crate::queries::now_ms();
+
+        {
+            let conn = Connection::open(&index).unwrap();
+            crate::dsh::ensure_tables(&conn).unwrap();
+            crate::antigravity::ensure_tables(&conn).unwrap();
+            crate::delegations::ensure_tables(&conn).unwrap();
+            conn.execute_batch(&format!(
+                "INSERT INTO antigravity_session(id,parent_id,directory,title,task_type,time_created,time_updated)
+                    VALUES('root1', NULL, 'C:\\proj', '主调研对话', 'interactive', {now}-600000, {now}-10000);
+                 INSERT INTO antigravity_model_usage(id,session_id,turn,step,model_id,provider_id,agent,status,started_at,completed_at,duration_ms,time_to_first_token_ms,input_tokens,output_tokens,reasoning_tokens,cache_read_input_tokens,cache_creation_input_tokens,retry_count,cancelled_by_user,context_exceeded,error_type,error_code,error_message)
+                    VALUES('ag-ok','root1',1,1,'gemini-4-neon','google-gemini','main','completed',{now}-500000,{now}-496000,4000,1200,1000,200,50,800,0,0,0,0,NULL,NULL,NULL),
+                          ('ag-err','root1',1,2,'gemini-4-neon','google-gemini','main','error',{now}-200000,{now}-196000,4000,NULL,0,0,0,0,0,0,0,0,'rate_limit','429','RESOURCE_EXHAUSTED');
+
+                 INSERT INTO dsh_session(id,raw_id,parent_id,directory,title,task_type,origin,agent,time_created,time_updated)
+                    VALUES('w-tool','session-w-tool',NULL,'C:\\proj','[worker:t1]','interactive',NULL,'dsh-worker:t',{now}-590000,{now}-230000),
+                          ('w-crash','session-w-crash',NULL,'C:\\proj','[worker:t2]','interactive',NULL,'dsh-worker:t',{now}-180000,{now}-170000),
+                          ('w-ok','session-w-ok',NULL,'C:\\proj','[worker:t3]','interactive',NULL,'dsh-worker:t',{now}-100000,{now}-90000);
+                 INSERT INTO dsh_model_usage(id,session_id,turn,step,model_id,provider_id,agent,status,started_at,completed_at,duration_ms,time_to_first_token_ms,input_tokens,output_tokens,cache_read_input_tokens,cache_creation_input_tokens)
+                    VALUES('m-w1','w-tool',1,1,'deepseek-v4.1-flash','workbuddy','dsh-worker:t','completed',{now}-590000,{now}-588000,2000,500,500,100,400,0),
+                          ('m-w2a','w-crash',1,1,'deepseek-v4.1-flash','workbuddy','dsh-worker:t','completed',{now}-180000,{now}-178000,2000,500,500,100,400,0),
+                          ('m-w2b','w-crash',1,2,'deepseek-v4.1-flash','workbuddy','dsh-worker:t','error',{now}-172000,{now}-170000,2000,NULL,0,0,0,0),
+                          ('m-w3','w-ok',1,1,'deepseek-v4.1-flash','workbuddy','dsh-worker:t','completed',{now}-100000,{now}-98000,2000,500,500,100,400,0);
+                 UPDATE dsh_model_usage SET error_type='worker_crash', error_code='3221226505', error_message='crash' WHERE id='m-w2b';
+                 INSERT INTO antigravity_tool_usage(id,session_id,tool_call_id,tool_name,status,started_at,completed_at,duration_ms)
+                    VALUES('ag-t-err','root1','ac1','read_file','error',{now}-490000,{now}-489000,1000),
+                          ('ag-t-open','root1','ac2','pwsh','error',{now}-480000,NULL,NULL);
+                 INSERT INTO dsh_tool_usage(id,session_id,tool_call_id,tool_name,status,started_at,completed_at,duration_ms)
+                    VALUES('t-w1','w-tool','c1','pwsh','error',{now}-588000,{now}-230000,120000),
+                          ('t-w2-open','w-crash','c2','bash','error',{now}-175000,NULL,NULL);
+
+                 INSERT INTO dsh_worker_runs(session_id,has_receipt,ok,exit_code,failure_kind,error_message,started_at,ended_at,elapsed_ms)
+                    VALUES('w-tool',1,0,124,'timeout','Timed out after 360s; process tree terminated cleanly',{now}-590000,{now}-230000,360000),
+                          ('w-crash',1,0,3221226505,'crash','dsh exited with code 3221226505',{now}-180000,{now}-180000,180000),
+                          ('w-ok',1,1,0,NULL,'',{now}-100000,{now}-40000,60000);
+
+                 INSERT INTO cross_agent_links(child_key,child_source,child_session_id,parent_key,parent_source,parent_session_id,parent_root_key,parent_root_session_id,framework,role,task_label,created_at)
+                    VALUES('dsh:w-tool','dsh','w-tool','ag:root1','antigravity','root1','ag:root1','root1','dsh-worker','dsh-worker:t','[worker:t1]',{now}-590000),
+                          ('dsh:w-crash','dsh','w-crash','ag:root1','antigravity','root1','ag:root1','root1','dsh-worker','dsh-worker:t','[worker:t2]',{now}-180000),
+                          ('dsh:w-ok','dsh','w-ok','ag:root1','antigravity','root1','ag:root1','root1','dsh-worker','dsh-worker:t','[worker:t3]',{now}-100000);"
+            )).unwrap();
+        }
+
+        let range = crate::types::Range::default();
+        let filters = crate::types::RequestLogFilters::default();
+
+        // 1) 全部视图：主 Agent 自身模型报错 1 条，子 worker 失败 2 次（其中 w-tool 0 条模型报错也有失败明细）
+        let conn_all = open_index_query(&index, SourceFilter::All).unwrap();
+        let all_res = crate::queries::get_request_log_filtered(&conn_all, &range, 1, 15, &pricing, crate::types::DataScope::All, &filters, None, None).unwrap();
+        let g = all_res.groups.iter().find(|g| g.session_id == "ag:root1").unwrap();
+        let main_err = g.requests.iter().filter(|r| r.source == "antigravity" && r.status == "error").count();
+        assert_eq!(main_err, 1, "主 Agent 自身模型报错保持 1 条");
+        let ws = g.worker_summary.as_ref().expect("应有子 worker 汇总");
+        assert_eq!(ws.total_runs, 3);
+        assert_eq!(ws.failed_runs, 2);
+        assert_eq!(ws.timeout_count, 1);
+        assert_eq!(ws.crash_count, 1);
+        assert_eq!(ws.child_model_errors, 1);
+        let w_tool = g.worker_runs.iter().find(|w| w.session_id == "dsh:w-tool").unwrap();
+        assert!(!w_tool.ok);
+        assert_eq!(w_tool.failure_kind.as_deref(), Some("timeout"));
+
+        let eb = g.error_breakdown.as_ref().expect("应有主/子报错类型构成");
+        assert_eq!(eb.main_model_errors, 1);
+        assert_eq!(eb.main_model_slices[0].key, "rate_limit");
+        assert_eq!(eb.main_tool_errors, 1, "未闭合无 duration 的工具不计入工具报错");
+        assert_eq!(eb.main_tool_slices[0].key, "tool:read_file");
+        assert_eq!(eb.child_model_errors, 1);
+        assert_eq!(eb.child_model_slices[0].key, "worker_crash");
+        assert_eq!(eb.child_tool_errors, 1, "子侧未闭合工具同样不计入工具报错");
+        assert_eq!(eb.child_tool_slices[0].key, "tool:pwsh");
+
+        // 2) 仅 Antigravity：不混入 DSH 请求行，但能看到派出的 2 次 worker 失败
+        let conn_ag = open_index_query(&index, SourceFilter::Antigravity).unwrap();
+        let ag_res = crate::queries::get_request_log_filtered(&conn_ag, &range, 1, 15, &pricing, crate::types::DataScope::All, &filters, None, None).unwrap();
+        let ga = ag_res.groups.iter().find(|g| g.session_id == "ag:root1").unwrap();
+        assert!(ga.requests.iter().all(|r| r.source == "antigravity"));
+        assert_eq!(ga.worker_summary.as_ref().unwrap().failed_runs, 2);
+        let eba = ga.error_breakdown.as_ref().expect("单源 AG 也应有完整主/子报错构成");
+        assert_eq!(eba.main_model_errors, 1);
+        assert_eq!(eba.main_tool_errors, 1);
+        assert_eq!(eba.child_model_errors, 1, "单源 AG 子模型报错仍从 DSH 物理表精确统计");
+        assert_eq!(eba.child_tool_errors, 1, "单源 AG 子工具报错仍从 DSH 物理表精确统计");
+
+        // 3) 仅 DSH：worker 自身组带上自身结果，供单源列表直接显示该 worker 失败徽标
+        let conn_dsh = open_index_query(&index, SourceFilter::Dsh).unwrap();
+        let dsh_res = crate::queries::get_request_log_filtered(&conn_dsh, &range, 1, 15, &pricing, crate::types::DataScope::All, &filters, None, None).unwrap();
+        let gw = dsh_res.groups.iter().find(|g| g.session_id == "dsh:w-tool").unwrap();
+        let own = gw.worker_runs.iter().find(|w| w.session_id == "dsh:w-tool").expect("DSH 组应有自身 outcome");
+        assert!(!own.ok);
+        assert!(gw.worker_summary.is_none(), "无子 worker 时 worker_summary 应为空");
+        let ebw = gw.error_breakdown.as_ref().expect("worker 自身组也应有报错构成");
+        assert_eq!(ebw.main_model_errors, 0);
+        assert_eq!(ebw.main_tool_errors, 1, "DSH 组自身的 pwsh 工具报错归到该组主智能体工具报错");
+        assert_eq!(ebw.child_model_errors, 0);
+        assert_eq!(ebw.child_tool_errors, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    /// 真实数据冒烟：VACUUM INTO 只读快照生产库 → 跑真实 ~/.dsh 与真实 metrics.jsonl → 核对 8bc66c88 对话。
+    /// 运行：cargo test --lib real_worker_failure_reconcile_smoke -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn real_worker_failure_reconcile_smoke() {
+        let config_dir = dirs::config_dir().unwrap().join("io.github.laomushan.agents-dashboard");
+        let src = crate::sources::dsh_index_path(&config_dir);
+        assert!(src.exists(), "生产索引库不存在: {}", src.display());
+
+        let dir = temp_dir("real-worker-smoke");
+        let copy = dir.join("snapshot.sqlite");
+        {
+            let src_conn = Connection::open_with_flags(&src, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            src_conn
+                .execute("VACUUM INTO ?1", rusqlite::params![copy.to_string_lossy().to_string()])
+                .unwrap();
+        }
+
+        let metrics_path = dirs::home_dir().unwrap().join("AgentTools/dsh-worker/metrics.jsonl");
+        let mut indexer = crate::dsh::DshIndexer::new_multi(crate::dsh::default_sessions_roots(), copy.clone())
+            .with_worker_metrics_path(Some(metrics_path));
+        let st = indexer.force_refresh().unwrap();
+        eprintln!(
+            "index stats: sessions={} requests={} tools={} parsed={} last_err={:?}",
+            st.sessions, st.requests, st.tools, st.parsed_files, st.last_error
+        );
+
+        let raw = Connection::open(&copy).unwrap();
+        let (m_running, t_running, wr_fail, wr_ok): (i64, i64, i64, i64) = raw
+            .query_row(
+                "SELECT
+                    (SELECT COUNT(*) FROM dsh_model_usage WHERE status='running'),
+                    (SELECT COUNT(*) FROM dsh_tool_usage WHERE status='running'),
+                    (SELECT COUNT(*) FROM dsh_worker_runs WHERE ok=0),
+                    (SELECT COUNT(*) FROM dsh_worker_runs WHERE ok=1)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        eprintln!(
+            "after reconcile: running_model={m_running} running_tool={t_running} worker_fail={wr_fail} worker_ok={wr_ok}"
+        );
+        assert_eq!(m_running, 0, "死透的模型 running 应全部收口（当前无活跃 DSH 吐字）");
+        assert_eq!(t_running, 0, "死透的工具 running 应全部收口");
+
+        let range = crate::types::Range::default();
+        let mut filters = crate::types::RequestLogFilters::default();
+        filters.search = Some("抖音视频动效".to_string());
+        let target = "ag:8bc66c88-154d-40d6-a34b-1b9524297a0a";
+
+        let conn_all = open_index_query(&copy, SourceFilter::All).unwrap();
+        let res_all = crate::queries::get_request_log_filtered(
+            &conn_all, &range, 1, 15,
+            &config_dir.join("pricing.json"),
+            crate::types::DataScope::All, &filters, None, None,
+        ).unwrap();
+        let g = res_all.groups.iter().find(|g| g.session_id == target).expect("应找到目标主对话组");
+        let main_err = g.requests.iter().filter(|r| r.source == "antigravity" && r.status == "error").count();
+        let child_err = g.requests.iter().filter(|r| r.source != "antigravity" && r.status == "error").count();
+        let ws = g.worker_summary.as_ref().unwrap();
+        eprintln!(
+            "ALL view: main_model_errors={main_err} child_model_errors={child_err} worker_summary={ws:?}"
+        );
+        assert_eq!(main_err, 1);
+        assert_eq!(ws.failed_runs, 46);
+        assert_eq!(ws.timeout_count, 34);
+        assert_eq!(ws.crash_count, 2);
+        assert_eq!(ws.no_receipt_count, 10);
+
+        let conn_ag = open_index_query(&copy, SourceFilter::Antigravity).unwrap();
+        let res_ag = crate::queries::get_request_log_filtered(
+            &conn_ag, &range, 1, 15,
+            &config_dir.join("pricing.json"),
+            crate::types::DataScope::All, &filters, None, None,
+        ).unwrap();
+        let ga = res_ag.groups.iter().find(|g| g.session_id == target).expect("单源也应找到目标组");
+        assert_eq!(ga.worker_summary.as_ref().unwrap().failed_runs, 46);
+        assert!(ga.requests.iter().all(|r| r.source == "antigravity"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }
