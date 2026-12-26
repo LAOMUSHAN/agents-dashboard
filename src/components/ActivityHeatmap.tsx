@@ -195,7 +195,7 @@ function SourceLegend({ sources }: { sources: string[] }) {
         <span
           key={id}
           className="inline-flex items-center gap-1.5"
-          title={id === "others" ? "Others 仅计入总量，不参与热力图着色" : undefined}
+          title={id === "others" ? "外部调用仅计入总量，不参与热力图着色" : undefined}
         >
           <span
             aria-hidden
@@ -231,7 +231,7 @@ function Legend({ cap }: { cap?: number }) {
       className="w-[270px]"
       content={
         <HintText title="色阶与融合口径">
-          深浅按区间内非零小时的 P90 归一化（{fmtTokens(cap)} Token）；多来源时段按各 Agent 的 Token 占比做 OKLab 柔焦融合，Others 仅计入总量、不参与着色。
+          深浅按区间内非零小时的 P90 归一化（{fmtTokens(cap)} Token）；多来源时段按各 Agent 的 Token 占比做 OKLab 柔焦融合，外部调用仅计入总量、不参与着色。
         </HintText>
       }
     >

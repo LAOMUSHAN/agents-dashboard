@@ -755,10 +755,6 @@ function computeRequestColumns(containerW: number, showTime: boolean) {
   };
 }
 
-const BASE_STATUS_TABS: SegmentedOption<RequestLogTab>[] = [
-  { value: "all", label: "全部" },
-  { value: "running", label: "运行中" },
-];
 const ALL_STATUS_TABS: SegmentedOption<RequestLogTab>[] = [
   { value: "all", label: "全部" },
   { value: "running", label: "运行中" },
@@ -1156,6 +1152,7 @@ export function RequestLog({
   drillFilter = null,
   onUpdateDrillFilter,
   onClearDrillFilter,
+  onSwitchSource,
   onSwitchToAllCollab,
 }: {
   range: Range;
@@ -1174,6 +1171,8 @@ export function RequestLog({
   drillFilter?: RequestLogDrillFilter | null;
   onUpdateDrillFilter?: (next: RequestLogDrillFilter | null) => void;
   onClearDrillFilter?: () => void;
+  /** 切换侧栏全局数据源（从外部调用单源切回全部/其他源页签时使用） */
+  onSwitchSource?: (source: SourceFilter) => void;
   /** 从单源视图点击「由 <Source> 派发」或「↗ N <Source>」切回「全部」并直达展开协作根对话 */
   onSwitchToAllCollab?: (sessionId: string) => void;
 }) {
@@ -1298,15 +1297,40 @@ export function RequestLog({
   }, [drillFilter?.project]);
 
   const effectiveSource: SourceFilter = drillFilter?.sourceOverride ?? source;
-  const supportsOthersTab = effectiveSource === "all";
-  const isOthersView = effectiveSource === "others" || (supportsOthersTab && statusTab === "others");
+  const isOthersSource = effectiveSource === "others";
+  const supportsOthersTab = effectiveSource === "all" || isOthersSource;
+  const isOthersView = isOthersSource || (effectiveSource === "all" && statusTab === "others");
+  // 分段开关当前高亮值：外部调用单源与「全部」下的外部调用页签统一落在 "others" 上
+  const activeSegmentTab: RequestLogTab = isOthersView ? "others" : statusTab;
 
-  // 切换到非 all / 非 others 的单源（如 Claude / Codex）时自动退出「外部调用」页签
+  // 切换到其他单源（如 Claude / Codex）时自动退出「外部调用」页签
   useEffect(() => {
-    if (!supportsOthersTab && statusTab === "others") {
+    if (effectiveSource !== "all" && effectiveSource !== "others" && statusTab === "others") {
       setStatusTab("all");
     }
-  }, [supportsOthersTab, statusTab]);
+  }, [effectiveSource, statusTab]);
+
+  // 切换页签：外部调用单源下点「全部 / 运行中」时，切回「全部来源」并选中对应页签
+  const handleSegmentChange = (next: RequestLogTab) => {
+    if (next === "others") {
+      if (isOthersSource) return;
+      if (source === "all" && drillFilter?.sourceOverride && onUpdateDrillFilter) {
+        updateDrill({ sourceOverride: undefined });
+      } else if (source !== "all" && onSwitchSource) {
+        onSwitchSource("all");
+      }
+      setStatusTab("others");
+      return;
+    }
+    setStatusTab(next);
+    if (isOthersSource) {
+      onSwitchSource?.("all");
+      // 清除下钻覆写（如有），保证切回的是干净的全部来源视图
+      if (drillFilter?.sourceOverride && onUpdateDrillFilter) {
+        updateDrill({ sourceOverride: undefined });
+      }
+    }
+  };
 
   // 外部调用波次查询范围：不受「运行中」无截止范围影响，始终跟随局部下钻时间或全局时间范围
   const othersRange: Range = useMemo(() => {
@@ -1449,9 +1473,9 @@ export function RequestLog({
       othersRange.lastHours ?? null,
     ],
     queryFn: () => api.othersSummary(othersRange, dataScope),
-    enabled: visible && prefsReady && (supportsOthersTab || effectiveSource === "others"),
+    enabled: visible && prefsReady && supportsOthersTab,
     refetchInterval:
-      visible && prefsReady && (supportsOthersTab || effectiveSource === "others")
+      visible && prefsReady && supportsOthersTab
         ? Math.min(refreshSec, 5) * 1000
         : false,
     refetchIntervalInBackground: true,
@@ -2064,15 +2088,15 @@ export function RequestLog({
           clients={othersClientTicksHint}
           nowMs={nowMs}
           pulseSeq={globalPulseSeq}
-          active={statusTab === "others"}
+          active={isOthersView}
           compact={containerW < 720}
-          onClick={() => setStatusTab((prev) => (prev === "others" ? "all" : "others"))}
+          onClick={() => handleSegmentChange(isOthersView ? "all" : "others")}
         />
       )}
     </span>
   );
 
-  const segmentedOptions = supportsOthersTab ? ALL_STATUS_TABS : BASE_STATUS_TABS;
+  const segmentedOptions = ALL_STATUS_TABS;
   const scopeEmptyLabel =
     dataScope === "benchmark" ? " benchmark " : dataScope === "native" ? "原生" : null;
   const emptyMessage = isOthersView
@@ -2113,7 +2137,13 @@ export function RequestLog({
             >
               {chip.icon === "time" && <CalendarClock size={11} className="shrink-0 opacity-85" />}
               {chip.icon === "source" && chip.sourceId && (
-                <SourceDot source={chip.sourceId} active showTitle={false} className="shrink-0" />
+                <SourceDot
+                  source={chip.sourceId}
+                  active
+                  shape={chip.sourceId === "others" ? "ring" : "dot"}
+                  showTitle={false}
+                  className="shrink-0"
+                />
               )}
               <span className="max-w-[180px] truncate">{chip.text}</span>
               <button
@@ -2144,9 +2174,7 @@ export function RequestLog({
         className="w-[156px]"
         clearLabel="清空搜索"
       />
-      {effectiveSource !== "others" && (
-        <Segmented value={statusTab} options={segmentedOptions} onChange={setStatusTab} />
-      )}
+      <Segmented value={activeSegmentTab} options={segmentedOptions} onChange={handleSegmentChange} />
     </div>
   );
 
@@ -2394,7 +2422,13 @@ export function RequestLog({
                           </span>
                         )}
                         {!nestedInSubtask && child && r.source !== g.source && (
-                          <SourceDot source={r.source} active showTitle={false} className="shrink-0" />
+                          <SourceDot
+                            source={r.source}
+                            active
+                            shape={r.benchmark || r.source === "others" ? "ring" : "dot"}
+                            showTitle={false}
+                            className="shrink-0"
+                          />
                         )}
                         {!nestedInSubtask && child && agentName && (
                           <>
@@ -2676,6 +2710,7 @@ export function RequestLog({
                             activeSources={activeSources}
                             breatheDurSec={liveDotDurationSec(liveTps)}
                             max={3}
+                            shape={g.benchmark || g.source === "others" ? "ring" : "dot"}
                             className="shrink-0"
                           />
                         )}
@@ -2781,7 +2816,7 @@ export function RequestLog({
                           openDelay={160}
                           content={<GroupBreakdown g={g} metric="calls" />}
                         >
-                          <span className="shrink-0 rounded-full bg-accent px-1.5 py-px text-[10px] text-muted-foreground tabular-nums transition-colors hover:text-foreground">
+                          <span className="shrink-0 rounded-full bg-accent px-1.5 py-0.5 text-[10px] text-muted-foreground tabular-nums transition-colors hover:text-foreground">
                             {fmtNumber(s.calls)}
                           </span>
                         </Hint>
@@ -3033,7 +3068,13 @@ export function RequestLog({
                                     title="子智能体运行中"
                                   />
                                 ) : item.isCrossSource ? (
-                                  <SourceDot source={item.source} active showTitle={false} className="shrink-0" />
+                                  <SourceDot
+                                    source={item.source}
+                                    active
+                                    shape={item.source === "others" || item.rows.some((r) => r.benchmark) ? "ring" : "dot"}
+                                    showTitle={false}
+                                    className="shrink-0"
+                                  />
                                 ) : (
                                   <StatusDot
                                     kind={item.stats.errors > 0 ? "error" : "completed"}

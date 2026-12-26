@@ -886,6 +886,7 @@ export default function App() {
                   drillFilter={logDrillFilter}
                   onUpdateDrillFilter={setLogDrillFilter}
                   onClearDrillFilter={() => setLogDrillFilter(null)}
+                  onSwitchSource={setSourceScope}
                   onSwitchToAllCollab={(targetSessionId) => {
                     setSourceScope("all");
                     drillToLog({ sessionId: targetSessionId });

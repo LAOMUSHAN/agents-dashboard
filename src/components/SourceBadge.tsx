@@ -27,6 +27,7 @@ export function SourceDot({
   breathing = false,
   breatheDurSec,
   size = "sm",
+  shape = "dot",
   className,
   showTitle = true,
 }: {
@@ -36,14 +37,42 @@ export function SourceDot({
   breathing?: boolean;
   breatheDurSec?: number;
   size?: "sm" | "md";
+  /** dot = 实心圆点（默认）；ring = 空心圆环（请求日志来源标识） */
+  shape?: "dot" | "ring";
   className?: string;
   showTitle?: boolean;
 }) {
   const isAll = source === "all";
   const meta = sourceMeta(source);
-  const dim = size === "md" ? "size-2.5" : "size-[7px]";
+  const isRing = shape === "ring";
+  const dim = isRing ? (size === "md" ? "size-3" : "size-[8.5px]") : size === "md" ? "size-2.5" : "size-[7px]";
+  const ringWidth = size === "md" ? 1.8 : 1.6;
 
   if (isAll) {
+    const allGradient =
+      "conic-gradient(from 210deg, var(--src-claude), var(--src-antigravity), var(--src-mimo), var(--src-hermes), var(--src-dsh), var(--src-codex), var(--src-zcode), var(--src-others), var(--src-claude))";
+    if (isRing) {
+      return (
+        <span
+          aria-hidden={!showTitle}
+          title={showTitle ? "全部数据源" : undefined}
+          className={cn(
+            "relative inline-block shrink-0 rounded-full transition-opacity duration-200",
+            breathing && "dot-live",
+            dim,
+            className,
+          )}
+          style={{
+            background: allGradient,
+            ...(breathing
+              ? { ["--dot-dur" as string]: `${breatheDurSec ?? 2.4}s` }
+              : { opacity: active ? 1 : 0.88 }),
+          }}
+        >
+          <span className="absolute inset-[1.6px] rounded-full bg-card" />
+        </span>
+      );
+    }
     return (
       <span
         aria-hidden={!showTitle}
@@ -65,6 +94,29 @@ export function SourceDot({
   const color = meta?.colorVar ?? "var(--cds-text-muted)";
   const soft = meta?.softVar ?? "var(--cds-alpha-2)";
   const title = showTitle ? (meta ? `${meta.label} · ${meta.description}` : source) : undefined;
+
+  if (isRing) {
+    return (
+      <span
+        aria-hidden={!showTitle}
+        title={title}
+        className={cn(
+          "inline-block shrink-0 rounded-full border-solid transition-opacity duration-200",
+          breathing && "dot-live",
+          dim,
+          className,
+        )}
+        style={{
+          background: "transparent",
+          borderWidth: `${ringWidth}px`,
+          borderColor: warn ? "var(--cds-fill-warn)" : color,
+          ...(breathing
+            ? { ["--dot-dur" as string]: `${breatheDurSec ?? 2.4}s` }
+            : { opacity: warn ? 0.95 : active ? 1 : 0.88 }),
+        }}
+      />
+    );
+  }
 
   return (
     <span
@@ -101,6 +153,7 @@ export function SourceDotStack({
   breatheDurSec,
   max = 3,
   size = "sm",
+  shape = "dot",
   title,
   className,
 }: {
@@ -109,6 +162,7 @@ export function SourceDotStack({
   breatheDurSec?: number;
   max?: number;
   size?: "sm" | "md";
+  shape?: "dot" | "ring";
   title?: string;
   className?: string;
 }) {
@@ -130,6 +184,7 @@ export function SourceDotStack({
         breathing={isAct(id)}
         breatheDurSec={breatheDurSec}
         size={size}
+        shape={shape}
         className={className}
       />
     );
@@ -137,6 +192,28 @@ export function SourceDotStack({
 
   const stackTitle =
     title ?? `多 Agent 协作：${unique.map((id) => sourceLabel(id)).join(" + ")}`;
+
+  if (shape === "ring") {
+    // 空心圆环不互相穿叠（避免后环穿过前环中心孔），并排紧排展示各来源色环
+    return (
+      <span
+        title={stackTitle}
+        className={cn("isolate inline-flex shrink-0 items-center gap-1", className)}
+      >
+        {visible.map((id) => (
+          <SourceDot
+            key={id}
+            source={id}
+            active
+            breathing={isAct(id)}
+            breatheDurSec={breatheDurSec}
+            size={size}
+            shape="ring"
+          />
+        ))}
+      </span>
+    );
+  }
 
   return (
     <span

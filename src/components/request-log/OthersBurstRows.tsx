@@ -1209,7 +1209,7 @@ export function OthersBurstRow({
               <span className="inline-flex w-3 shrink-0 items-center text-muted-foreground">
                 {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
               </span>
-              <SourceDot source="others" active showTitle={false} className="shrink-0" />
+              <SourceDot source="others" active shape="ring" showTitle={false} className="shrink-0" />
               <span
                 className="max-w-[96px] shrink-0 truncate rounded bg-src-others-soft px-1.5 py-px font-mono text-[10px] font-medium text-src-others-text"
                 title={`${burst.client}${clientRoleLabel(burst.client) ? ` · ${clientRoleLabel(burst.client)}` : ""}`}
@@ -1241,7 +1241,7 @@ export function OthersBurstRow({
                 openDelay={160}
                 content={<BurstBreakdown burst={burst} metric="calls" />}
               >
-                <span className="shrink-0 rounded-full bg-accent px-1.5 py-px text-[10px] text-muted-foreground tabular-nums transition-colors hover:text-foreground">
+                <span className="shrink-0 rounded-full bg-accent px-1.5 py-0.5 text-[10px] text-muted-foreground tabular-nums transition-colors hover:text-foreground">
                   {fmtNumber(burst.calls)}
                 </span>
               </Hint>

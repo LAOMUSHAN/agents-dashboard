@@ -134,7 +134,7 @@ export const SOURCE_REGISTRY: Record<SourceId, SourceMeta> = {
   },
   others: {
     id: "others",
-    label: "Others",
+    label: "外部调用",
     shortLabel: "OT",
     description: "外部调用：SayIt / Folia / GameHot + AI Bench WorkBuddy / 豆包工作（反代独立 key + 外部会话）",
     indexed: true,
@@ -144,7 +144,7 @@ export const SOURCE_REGISTRY: Record<SourceId, SourceMeta> = {
     softVar: "var(--src-others-soft)",
     borderVar: "var(--src-others-border)",
     hex: { dark: "#94a3b8", light: "#64748b" },
-    partialNote: "（Others 为外部调用账本）",
+    partialNote: "（仅统计外部调用账本）",
   },
 };
 

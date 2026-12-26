@@ -75,7 +75,7 @@ impl SourceId {
             SourceId::Antigravity => "Antigravity",
             SourceId::Hermes => "Hermes",
             SourceId::Mimo => "MiMo",
-            SourceId::Others => "Others",
+            SourceId::Others => "外部调用",
         }
     }
 }

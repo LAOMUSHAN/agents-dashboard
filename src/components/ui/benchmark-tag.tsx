@@ -4,13 +4,13 @@ import { cn } from "@/lib/utils";
 export function BenchmarkTag({ className }: { className?: string }) {
   return (
     <span
-      title="benchmark 调用"
+      title="Benchmark 隔离评测调用"
       className={cn(
-        "inline-flex shrink-0 items-center rounded-full bg-accent px-1.5 py-px text-[10px] font-medium leading-none text-muted-foreground",
+        "inline-flex shrink-0 items-center rounded-full bg-accent px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground",
         className,
       )}
     >
-      benchmark
+      bench
     </span>
   );
 }
