@@ -1,7 +1,7 @@
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown } from "lucide-react";
 import type { SourceFilter, Summary, TrendPoint } from "../../shared/types";
-import { costSplitCandidates, fmtHitRate, fmtSpeed, fmtTokens } from "../format";
+import { costSplitCandidates, fmtCnyTotalPlain, fmtHitRate, fmtSpeed, fmtTokens } from "../format";
 import { sourcePartialNote } from "@/lib/sourceRegistry";
 import { Delta, Sparkline } from "./ui/data-viz";
 import { Hint, HintText } from "./ui/hint";
@@ -186,7 +186,7 @@ function KpiCard({ item }: { item: Kpi }) {
             type="button"
             onClick={item.onHintClick}
             className={cn(
-              "min-w-0 truncate text-left text-[11px] underline-offset-2 hover:underline",
+              "min-w-0 truncate text-left text-[11px] tabular-nums underline-offset-2 hover:underline",
               item.warn ? "font-medium text-warn" : "text-muted-foreground/85",
             )}
           >
@@ -195,7 +195,7 @@ function KpiCard({ item }: { item: Kpi }) {
         ) : (
           <span
             className={cn(
-              "min-w-0 truncate text-[11px]",
+              "min-w-0 truncate text-[11px] tabular-nums",
               item.warn ? "font-medium text-warn" : "text-muted-foreground/85",
             )}
           >
@@ -214,7 +214,6 @@ export function SummaryCards({
   trend = [],
   capabilities = [],
   source = "all",
-  onOpenUnpriced,
 }: {
   summary: Summary | null;
   previousSummary?: Summary | null;
@@ -283,12 +282,7 @@ export function SummaryCards({
           label: "估算费用",
           value: costCandidates[0] ?? "$0.00",
           candidates: costCandidates,
-          hint:
-            summary.unpricedModels.length > 0
-              ? `${summary.unpricedModels.length} 个模型未配置单价 → 去配置`
-              : "逐请求计价 · 含峰谷",
-          warn: summary.unpricedModels.length > 0,
-          onHintClick: summary.unpricedModels.length > 0 ? onOpenUnpriced : undefined,
+          hint: `合计 ${fmtCnyTotalPlain(summary.costUsd, summary.costCny)}¥`,
           series: series.cost,
           deltaCur: summary.cost,
           deltaPrev: prev ? prev.cost : null,

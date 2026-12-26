@@ -510,20 +510,20 @@ impl HermesIndexer {
         }
         {
             let mut stmt = tx.prepare(
-                "INSERT OR REPLACE INTO hermes_tool_usage(id, tool_name, status, started_at, duration_ms)
-                 VALUES(?1, ?2, ?3, ?4, ?5)",
+                "INSERT OR REPLACE INTO hermes_tool_usage(id, session_id, tool_name, status, started_at, duration_ms)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
             )?;
             for t in &live_tools {
-                stmt.execute(params![t.id, t.tool_name, t.status, t.started_at, t.duration_ms])?;
+                stmt.execute(params![t.id, t.session_id, t.tool_name, t.status, t.started_at, t.duration_ms])?;
             }
         }
         tx.execute_batch(
             "INSERT OR IGNORE INTO hermes_model_usage
              SELECT * FROM hermes_archive_model_usage
              WHERE session_id NOT IN (SELECT id FROM hermes_session);
-             INSERT OR IGNORE INTO hermes_tool_usage(id, tool_name, status, started_at, duration_ms)
-             SELECT id, tool_name, status, started_at, duration_ms FROM hermes_archive_tool_usage
-             WHERE session_id NOT IN (SELECT id FROM hermes_session);
+             INSERT OR IGNORE INTO hermes_tool_usage(id, session_id, tool_name, status, started_at, duration_ms)
+              SELECT id, session_id, tool_name, status, started_at, duration_ms FROM hermes_archive_tool_usage
+              WHERE session_id NOT IN (SELECT id FROM hermes_session);
              INSERT OR IGNORE INTO hermes_session
              SELECT * FROM hermes_archive_session;",
         )?;
@@ -666,6 +666,7 @@ pub fn ensure_tables(conn: &Connection) -> Result<(), AppError> {
          CREATE INDEX IF NOT EXISTS idx_hermes_mu_session ON hermes_model_usage(session_id);
          CREATE TABLE IF NOT EXISTS hermes_tool_usage(
             id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL DEFAULT '',
             tool_name TEXT NOT NULL,
             status TEXT NOT NULL,
             started_at INTEGER NOT NULL,
@@ -711,6 +712,63 @@ pub fn ensure_tables(conn: &Connection) -> Result<(), AppError> {
             duration_ms INTEGER
          );",
     )?;
+    // 无损迁移：为 hermes_tool_usage 补 session_id（不 bump SCHEMA_VERSION、不清历史归档总账）。
+    // id 形如 "<session_id>:<msg_id>"（sess.id 不含冒号，实测与 archive.session_id 全量 0 不一致），
+    // 直接从 id 首个冒号前缀精确回填，live 独有行同样覆盖；已有 session_id 的行走索引空集毫秒级返回。
+    for attempt in 0..5 {
+        let has_col = table_cols(conn, "hermes_tool_usage").contains("session_id");
+        if has_col {
+            break;
+        }
+        if let Err(e) = conn.execute(
+            "ALTER TABLE hermes_tool_usage ADD COLUMN session_id TEXT NOT NULL DEFAULT ''",
+            [],
+        ) {
+            // 并发查询连接同时迁移时，若对方已加列则视为成功；否则短暂退避重试
+            if table_cols(conn, "hermes_tool_usage").contains("session_id") {
+                break;
+            }
+            if attempt == 4 {
+                return Err(e.into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+    }
+    for attempt in 0..5 {
+        match conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_hermes_tu_session ON hermes_tool_usage(session_id, started_at)",
+            [],
+        ) {
+            Ok(_) => break,
+            Err(e) if attempt < 4 => {
+                let _ = e;
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let has_missing_sid: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM hermes_tool_usage WHERE session_id = '' AND instr(id, ':') > 1)",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_missing_sid {
+        if let Err(e) = conn.execute(
+            "UPDATE hermes_tool_usage SET session_id = substr(id, 1, instr(id, ':') - 1)
+             WHERE session_id = '' AND instr(id, ':') > 1",
+            [],
+        ) {
+            // 并发连接同时回填同批行时允许锁竞争失败一次后重查
+            let still_missing: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM hermes_tool_usage WHERE session_id = '' AND instr(id, ':') > 1)",
+                [],
+                |r| r.get(0),
+            )?;
+            if still_missing {
+                return Err(e.into());
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1968,5 +2026,49 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+#[cfg(test)]
+mod tool_session_migration_tests {
+    use super::*;
+
+    #[test]
+    fn ensure_tables_adds_and_backfills_session_id_without_clearing_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE hermes_tool_usage(
+                id TEXT PRIMARY KEY,
+                tool_name TEXT NOT NULL,
+                status TEXT NOT NULL,
+                started_at INTEGER NOT NULL,
+                duration_ms INTEGER
+             );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO hermes_tool_usage(id, tool_name, status, started_at, duration_ms)
+             VALUES('20260528_045322_1eb4b7:m1', 'bash', 'error', 100, NULL)",
+            [],
+        )
+        .unwrap();
+
+        ensure_tables(&conn).unwrap();
+        ensure_tables(&conn).unwrap(); // 幂等
+
+        let (sid, status, dur): (String, String, Option<i64>) = conn
+            .query_row(
+                "SELECT session_id, status, duration_ms FROM hermes_tool_usage WHERE id='20260528_045322_1eb4b7:m1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(sid, "20260528_045322_1eb4b7");
+        assert_eq!(status, "error");
+        assert_eq!(dur, None);
+
+        let cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM hermes_tool_usage", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cnt, 1);
     }
 }

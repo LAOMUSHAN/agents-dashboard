@@ -53,12 +53,12 @@ const CLAUDE_INFLIGHT_MODEL: &str = "SELECT 'claude', 'cc:inflight:' || r.id, 'c
        )";
 
 const ZL_TOOL_SESS: &str = "SELECT 'zcode', CASE WHEN session_id <> '' THEN 'zc:' || session_id ELSE '' END, tool_name, status, started_at, duration_ms FROM zcode_live_tool_usage";
-const ZH_TOOL_SESS: &str = "SELECT 'zcode', '', tool_name, status, started_at, duration_ms FROM zcode_history_tool_usage";
+const ZH_TOOL_SESS: &str = "SELECT 'zcode', CASE WHEN session_id <> '' THEN 'zc:' || session_id ELSE '' END, tool_name, status, started_at, duration_ms FROM zcode_history_tool_usage";
 const DSH_TOOL_SESS: &str = "SELECT 'dsh', 'dsh:' || session_id, tool_name, status, started_at, duration_ms FROM dsh_tool_usage";
 const CLAUDE_TOOL_SESS: &str = "SELECT 'claude', 'cc:' || session_id, tool_name, status, started_at, duration_ms FROM claude_tool_usage";
 const AG_TOOL_SESS: &str = "SELECT 'antigravity', 'ag:' || session_id, tool_name, status, started_at, duration_ms FROM antigravity_tool_usage";
 const CX_TOOL_SESS: &str = "SELECT 'codex', 'cx:' || session_id, tool_name, status, started_at, duration_ms FROM codex_tool_usage";
-const HM_TOOL_SESS: &str = "SELECT 'hermes', '', tool_name, status, started_at, duration_ms FROM hermes_tool_usage";
+const HM_TOOL_SESS: &str = "SELECT 'hermes', CASE WHEN session_id <> '' THEN 'hm:' || session_id ELSE '' END, tool_name, status, started_at, duration_ms FROM hermes_tool_usage";
 const MM_TOOL_SESS: &str = "SELECT 'mimo', CASE WHEN session_id <> '' THEN 'mm:' || session_id ELSE '' END, tool_name, status, started_at, duration_ms FROM mimo_tool_usage";
 const OTHERS_TOOL_SESS: &str = "SELECT 'others', 'ot:' || session_id, tool_name, status, started_at, duration_ms FROM others_tool_usage";
 
@@ -217,6 +217,7 @@ pub fn open_query(
             index_path.display()
         ))
     })?;
+    let _ = conn.execute_batch("PRAGMA busy_timeout=5000;");
     // 各源索引表由各自索引器建；这里兜底建表，保证任意源尚未建索引时视图也能创建
     crate::dsh::ensure_tables(&conn)?;
     delegations::ensure_tables(&conn)?;
@@ -391,6 +392,22 @@ pub fn open_index_query(
          CREATE TEMP VIEW tool_usage_with_session({TOOL_SESS_COLUMNS}) AS {tool_s};"
     ))
     .map_err(|e| AppError::Unavailable(format!("创建索引查询视图失败: {e}")))?;
+    // 记录当前查询范围供行内红点计算区分「全部/DSH」与单源视图（须在 query_only=ON 前写入 TEMP 表）
+    let scope_str = match filter {
+        SourceFilter::All => "all",
+        SourceFilter::Zcode => "zcode",
+        SourceFilter::Codex => "codex",
+        SourceFilter::Dsh => "dsh",
+        SourceFilter::Claude => "claude",
+        SourceFilter::Antigravity => "antigravity",
+        SourceFilter::Hermes => "hermes",
+        SourceFilter::Mimo => "mimo",
+        SourceFilter::Others => "others",
+    };
+    conn.execute_batch(&format!(
+        "CREATE TEMP TABLE IF NOT EXISTS _query_scope(source_filter TEXT NOT NULL PRIMARY KEY);         DELETE FROM _query_scope;         INSERT INTO _query_scope(source_filter) VALUES('{scope_str}');"
+    ))
+    .map_err(|e| AppError::Unavailable(format!("写入查询范围上下文失败: {e}")))?;
     conn.execute_batch("PRAGMA query_only=ON;")
         .map_err(|e| AppError::Unavailable(format!("设置只读查询失败: {e}")))?;
     Ok(conn)
@@ -898,10 +915,12 @@ mod tests {
                  UPDATE dsh_model_usage SET error_type='worker_crash', error_code='3221226505', error_message='crash' WHERE id='m-w2b';
                  INSERT INTO antigravity_tool_usage(id,session_id,tool_call_id,tool_name,status,started_at,completed_at,duration_ms)
                     VALUES('ag-t-err','root1','ac1','read_file','error',{now}-490000,{now}-489000,1000),
-                          ('ag-t-open','root1','ac2','pwsh','error',{now}-480000,NULL,NULL);
+                          ('ag-t-open','root1','ac2','pwsh','cancelled',{now}-480000,NULL,NULL),
+                           ('ag-t-nodur','root1','ac3','read_file','error',{now}-470000,NULL,NULL);
                  INSERT INTO dsh_tool_usage(id,session_id,tool_call_id,tool_name,status,started_at,completed_at,duration_ms)
                     VALUES('t-w1','w-tool','c1','pwsh','error',{now}-588000,{now}-230000,120000),
-                          ('t-w2-open','w-crash','c2','bash','error',{now}-175000,NULL,NULL);
+                          ('t-w2-open','w-crash','c2','bash','cancelled',{now}-175000,NULL,NULL),
+                           ('t-w2-nodur','w-crash','c3','pwsh','error',{now}-174000,NULL,NULL);
 
                  INSERT INTO dsh_worker_runs(session_id,has_receipt,ok,exit_code,failure_kind,error_message,started_at,ended_at,elapsed_ms)
                     VALUES('w-tool',1,0,124,'timeout','Timed out after 360s; process tree terminated cleanly',{now}-590000,{now}-230000,360000),
@@ -937,12 +956,15 @@ mod tests {
         let eb = g.error_breakdown.as_ref().expect("应有主/子报错类型构成");
         assert_eq!(eb.main_model_errors, 1);
         assert_eq!(eb.main_model_slices[0].key, "rate_limit");
-        assert_eq!(eb.main_tool_errors, 1, "未闭合无 duration 的工具不计入工具报错");
+        assert_eq!(eb.main_tool_errors, 2, "已返回失败但无耗时的工具计入；取消的未闭合工具不计入");
         assert_eq!(eb.main_tool_slices[0].key, "tool:read_file");
+        assert_eq!(eb.main_tool_slices[0].count, 2);
         assert_eq!(eb.child_model_errors, 1);
         assert_eq!(eb.child_model_slices[0].key, "worker_crash");
-        assert_eq!(eb.child_tool_errors, 1, "子侧未闭合工具同样不计入工具报错");
+        assert_eq!(eb.child_tool_errors, 2, "子侧已返回失败无耗时工具计入，取消未闭合不计入");
         assert_eq!(eb.child_tool_slices[0].key, "tool:pwsh");
+        assert_eq!(eb.child_tool_slices[0].count, 2);
+        assert_eq!(g.row_error_count, 5, "全部视图行内红点 = 主侧 1+2 + 失败 worker 2");
 
         // 2) 仅 Antigravity：不混入 DSH 请求行，但能看到派出的 2 次 worker 失败
         let conn_ag = open_index_query(&index, SourceFilter::Antigravity).unwrap();
@@ -952,9 +974,10 @@ mod tests {
         assert_eq!(ga.worker_summary.as_ref().unwrap().failed_runs, 2);
         let eba = ga.error_breakdown.as_ref().expect("单源 AG 也应有完整主/子报错构成");
         assert_eq!(eba.main_model_errors, 1);
-        assert_eq!(eba.main_tool_errors, 1);
+        assert_eq!(eba.main_tool_errors, 2);
+        assert_eq!(ga.row_error_count, 3, "单源 AG 视图只计主侧报错，外部 DSH worker 归属提示不计入行内红点");
         assert_eq!(eba.child_model_errors, 1, "单源 AG 子模型报错仍从 DSH 物理表精确统计");
-        assert_eq!(eba.child_tool_errors, 1, "单源 AG 子工具报错仍从 DSH 物理表精确统计");
+        assert_eq!(eba.child_tool_errors, 2, "单源 AG 子工具报错仍从 DSH 物理表精确统计（含无耗时失败工具）");
 
         // 3) 仅 DSH：worker 自身组带上自身结果，供单源列表直接显示该 worker 失败徽标
         let conn_dsh = open_index_query(&index, SourceFilter::Dsh).unwrap();
@@ -966,6 +989,7 @@ mod tests {
         let ebw = gw.error_breakdown.as_ref().expect("worker 自身组也应有报错构成");
         assert_eq!(ebw.main_model_errors, 0);
         assert_eq!(ebw.main_tool_errors, 1, "DSH 组自身的 pwsh 工具报错归到该组主智能体工具报错");
+        assert_eq!(gw.row_error_count, 1, "DSH worker 自身组行内红点包含自身工具报错且不重复加失败次数");
         assert_eq!(ebw.child_model_errors, 0);
         assert_eq!(ebw.child_tool_errors, 0);
 

@@ -135,7 +135,7 @@ const DEFAULT_PEAK_WINDOWS: PeakWindow[] = [
 ];
 
 /** 分钟数 → HH:MM(1440 显示为 24:00) */
-function hhmm(min: number): string {
+export function hhmm(min: number): string {
   const v = Math.max(0, Math.min(DAY_MIN, Math.round(min)));
   return `${String(Math.floor(v / 60)).padStart(2, "0")}:${String(v % 60).padStart(2, "0")}`;
 }
@@ -154,7 +154,7 @@ function parseHHMM(s: string): number | null {
  * 当日补集:把列出的时段归并后取剩余时间。
  * 用于"选了峰时段就自动算出谷时段"(以及反之),不需要用户再填另一类
  */
-function complementWindows(windows: PeakWindow[]): PeakWindow[] {
+export function complementWindows(windows: PeakWindow[]): PeakWindow[] {
   const segs: [number, number][] = [];
   for (const w of windows) {
     const s = Math.max(0, Math.min(DAY_MIN, Math.round(w.startMin)));
@@ -305,6 +305,7 @@ export function PricingPanel({
   const [onlyUnpriced, setOnlyUnpriced] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const moneyTimer = useRef<number | null>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
   /** 提交计数:只有它变化才触发估算,输入过程不递增 */
   const [estSeq, setEstSeq] = useState(0);
   /** 汇率输入框的编辑中文本:失焦/回车才提交,避免逐键落盘与全表重算 */
@@ -337,6 +338,7 @@ export function PricingPanel({
       setSearch(initialFilter.search);
       setScopeMode("all");
     }
+    panelRef.current?.scrollIntoView({ block: "start" });
   }, [initialFilter]);
 
   const modelKey = useMemo(() => uniqueModels.map((m) => m.modelId).sort().join("|"), [uniqueModels]);
@@ -568,6 +570,7 @@ export function PricingPanel({
   }, [rows, search, onlyUnpriced]);
 
   return (
+    <div ref={panelRef} className="scroll-mt-2">
     <Panel
       title="模型单价"
       sub="支持按当前范围或全部已配置模型筛选；价格估算按各模型币种展示"
@@ -929,6 +932,7 @@ export function PricingPanel({
         </button>
       </div>
     </Panel>
+    </div>
   );
 }
 

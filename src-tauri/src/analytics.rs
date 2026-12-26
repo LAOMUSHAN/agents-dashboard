@@ -211,6 +211,19 @@ struct InFlightRow {
     is_subagent: bool,
 }
 
+#[derive(Default)]
+struct ThreadLiveAcc {
+    output: f64,
+    spans: Vec<(i64, i64)>,
+}
+
+struct LiveRateSummary {
+    by_source_output: [f64; 8],
+    global_spans: Vec<(i64, i64)>,
+    global_busy_ms: i64,
+    by_thread: HashMap<String, ThreadLiveAcc>,
+}
+
 /// 尚未结束的运行中工具调用（仅存 status='running'/'pending' 的极少数行，供请求日志运行态使用，绝不进入 token_rate）
 #[derive(Clone, Copy)]
 struct ActiveToolRow {
@@ -607,6 +620,10 @@ pub struct AnalyticsEngine {
     bench_live: crate::bench::BenchLiveSnapshot,
     /// 跨源多 Agent 委托拓扑只读快照（变更时零分区重载）
     delegations: Arc<DelegationSnapshot>,
+    /// DSH 实时流式到达吞吐快照（由 AppState 运行期注入；Arc 只读共享）
+    dsh_stream: Option<std::sync::Arc<crate::dsh_live_stream::DshStreamSnapshot>>,
+    /// 请求日志实时速度 live_tps 的采样窗口（秒），与顶栏当前生效窗口保持一致
+    live_window_sec: i64,
     /// 请求日志默认排序用：根会话进入运行态的时刻（root -> (since, last_seen)）。
     /// 运行中会话按进入运行态先后稳定排列，避免每来一条请求就把对话顺序打乱；离开运行态 90s 后清除。
     live_since: HashMap<String, (i64, i64)>,
@@ -637,7 +654,27 @@ impl AnalyticsEngine {
             bench_live: crate::bench::BenchLiveSnapshot::default(),
             delegations: Arc::new(DelegationSnapshot::default()),
             live_since: HashMap::new(),
+            dsh_stream: None,
+            live_window_sec: 30,
         }
+    }
+
+    /// 注入 DSH 实时流式吞吐快照并同步实时窗口秒数（纯内存指针替换，零分区重载、零磁盘 I/O）。
+    pub fn set_dsh_stream(
+        &mut self,
+        snap: Option<std::sync::Arc<crate::dsh_live_stream::DshStreamSnapshot>>,
+        live_window_sec: i64,
+    ) {
+        self.dsh_stream = snap;
+        self.live_window_sec = live_window_sec.clamp(1, 86_400);
+    }
+
+    /// 只更新 DSH 流式快照、不改变当前生效的实时窗口秒数（供请求日志/运行态辅助命令使用，与顶栏窗口对齐）。
+    pub fn set_dsh_stream_snapshot_only(
+        &mut self,
+        snap: Option<std::sync::Arc<crate::dsh_live_stream::DshStreamSnapshot>>,
+    ) {
+        self.dsh_stream = snap;
     }
 
     /// 注入最新的跨源多 Agent 委托拓扑快照（纯内存指针替换，零磁盘写、零分区重载）。
@@ -820,6 +857,9 @@ impl AnalyticsEngine {
         sources: Vec<SourceStatus>,
         capabilities: Vec<String>,
     ) -> DashboardPayload {
+        if let Some(w) = rate_window_sec {
+            self.live_window_sec = w.clamp(1, 86_400);
+        }
         let pricing_stamp = pricing::file_stamp(pricing_path);
         let provider_names_hash = hash_provider_names(provider_names);
         let open_clock_key = if range.to.is_some() {
@@ -2417,6 +2457,8 @@ impl AnalyticsEngine {
         }
 
         struct ThreadAcc {
+            /// 带前缀原始线程会话 id（如 "dsh:xxx"），用于从统一实时速度归集结果中回填
+            raw_key: String,
             source: String,
             agent: Option<String>,
             phase: ThreadPhase,
@@ -2447,6 +2489,7 @@ impl AnalyticsEngine {
             elapsed_ms: i64,
             strict: bool,
         ) {
+            let slot_raw_key = raw_sid.clone();
             let root = by_root.entry(root_sid).or_insert_with(|| RootAcc {
                 source: root_source.to_string(),
                 main: None,
@@ -2454,6 +2497,7 @@ impl AnalyticsEngine {
             });
             let slot = if is_subagent {
                 root.subagents.entry(raw_sid).or_insert(ThreadAcc {
+                    raw_key: slot_raw_key,
                     source: thread_source.to_string(),
                     agent: None,
                     phase,
@@ -2464,6 +2508,7 @@ impl AnalyticsEngine {
                 })
             } else {
                 root.main.get_or_insert(ThreadAcc {
+                    raw_key: slot_raw_key,
                     source: thread_source.to_string(),
                     agent: None,
                     phase,
@@ -2549,14 +2594,6 @@ impl AnalyticsEngine {
             }
         }
 
-        let mut rate_tables: HashMap<usize, (HashMap<u16, (f64, i64)>, (f64, i64))> =
-            HashMap::new();
-        for &(pidx, _) in &live_in_flight {
-            rate_tables
-                .entry(pidx)
-                .or_insert_with(|| build_causal_model_rates(&self.partitions[pidx], now));
-        }
-
         let mut by_root: HashMap<String, RootAcc> = HashMap::new();
 
         for (pidx, inf) in live_in_flight {
@@ -2575,17 +2612,7 @@ impl AnalyticsEngine {
                 .cloned()
                 .flatten();
             let elapsed = (now - inf.started_at).max(0);
-            let (per_model, fallback_rate) = &rate_tables[&pidx];
-            let (rate_tps, med_ttft_ms) = per_model
-                .get(&inf.model_idx)
-                .copied()
-                .unwrap_or(*fallback_rate);
-            // 超过模型近期首字中位数才记入实时生成吞吐，此前按思考等待 0.0 tok/s 处理
-            let thread_tps = if elapsed >= med_ttft_ms && rate_tps > 0.0 {
-                rate_tps
-            } else {
-                0.0
-            };
+            // live_tps 不在此处用固定历史速率猜测，统一在下方由 compute_live_rate_summary 回填真实窗口速度
             let thread_source = part.part_id.source().as_str();
             let (eff_root_sid, eff_root_source, eff_is_sub, eff_agent) =
                 if let Some(link) =
@@ -2610,7 +2637,7 @@ impl AnalyticsEngine {
                 eff_agent,
                 ThreadPhase::Generating,
                 None,
-                thread_tps,
+                0.0,
                 elapsed,
                 true,
             );
@@ -2909,6 +2936,39 @@ impl AnalyticsEngine {
                     (now - end).max(0),
                     false,
                 );
+            }
+        }
+
+        // 统一实时 Token 速度口径：与顶栏 live_tokens_per_sec 共用 compute_live_rate_summary。
+        // 仅当前处于模型调用期（phase == Generating）的线程贡献实时速度；工具/思考/宽限期不冒充实况速度。
+        // 单线程 live_tps = 窗口内归属输出 ÷ 窗口内该线程模型活跃并集（含首字总速度口径），会话值在下方并发叠加。
+        let live_rate = self.compute_live_rate_summary(filter, self.live_window_sec, now);
+        let thread_tps_of = |raw_key: &str| -> f64 {
+            if let Some(acc) = live_rate.by_thread.get(raw_key) {
+                if !acc.spans.is_empty() {
+                    let mut spans = acc.spans.clone();
+                    let u_ms = union_span_ms(&mut spans);
+                    if u_ms > 0 {
+                        return acc.output / (u_ms as f64 / 1000.0);
+                    }
+                }
+            }
+            0.0
+        };
+        for root in by_root.values_mut() {
+            if let Some(m) = root.main.as_mut() {
+                m.live_tps = if m.phase == ThreadPhase::Generating {
+                    thread_tps_of(&m.raw_key)
+                } else {
+                    0.0
+                };
+            }
+            for t in root.subagents.values_mut() {
+                t.live_tps = if t.phase == ThreadPhase::Generating {
+                    thread_tps_of(&t.raw_key)
+                } else {
+                    0.0
+                };
             }
         }
 
@@ -3459,6 +3519,201 @@ impl AnalyticsEngine {
         Some((total, page_ids))
     }
 
+    /// 统一实时 Token 速度归集（顶栏 `live_tokens_per_sec` 与请求日志 `live_tps` 的唯一共享数据源）：
+    /// - 分子：窗口内各请求归属的输出 tokens。DSH 被 `dsh_stream` 覆盖的步骤按真实 chunk 到达桶精确归属
+    ///   （在途桶按近期字符系数折算，落库后同桶按官方 `outputTokens` 校准，绝不重复计算）；
+    ///   其他已完成行沿用解码段摊分。在途未落库且无实时流数据的请求不盲猜未来产出，落库后自动归入。
+    /// - 分母：窗口内全部这些请求（含在途）的模型活跃墙钟并集 `[started_at, end]`（含首字，不含工具执行段）。
+    fn compute_live_rate_summary(
+        &self,
+        filter: SourceFilter,
+        window_sec: i64,
+        now: i64,
+    ) -> LiveRateSummary {
+        let window_sec = window_sec.clamp(1, 86_400);
+        let window_from = now - window_sec * 1000;
+        let lower = window_from - 600_000;
+
+        let mut summary = LiveRateSummary {
+            by_source_output: [0.0f64; 8],
+            global_spans: Vec::new(),
+            global_busy_ms: 0,
+            by_thread: HashMap::new(),
+        };
+
+        for part in &self.partitions {
+            let src_id = part.part_id.source();
+            if !filter.includes(src_id) {
+                continue;
+            }
+            let src_idx = part.part_id.source_idx();
+            let hi = part.rows.partition_point(|r| r.started_at < now);
+
+            let mut dsh_steps: Vec<(u32, &crate::dsh_live_stream::DshStreamStepSnap)> = Vec::new();
+            let mut dsh_covered: HashSet<(u32, i64)> = HashSet::new();
+            if part.part_id == PartId::Dsh {
+                if let Some(snap) = &self.dsh_stream {
+                    let mut raw_map: HashMap<&str, u32> = HashMap::with_capacity(part.raw_session_ids.len());
+                    for (i, sid) in part.raw_session_ids.iter().enumerate() {
+                        raw_map.insert(sid.as_str(), i as u32);
+                    }
+                    for step in &snap.steps {
+                        let full_id = format!("dsh:{}", step.session_id);
+                        if let Some(&ridx) = raw_map.get(full_id.as_str()) {
+                            dsh_covered.insert((ridx, step.start_ms));
+                            dsh_steps.push((ridx, step));
+                        }
+                    }
+                }
+            }
+
+            // A. 分区中已完成且未被 tracker 接管的行：沿用解码段摊分
+            let lo = part.rows.partition_point(|r| r.started_at < lower);
+            for r in &part.rows[lo..hi] {
+                if r.status != STATUS_COMPLETED || r.call_count != 1 {
+                    continue;
+                }
+                if part.part_id == PartId::Dsh
+                    && dsh_covered.contains(&(r.raw_session_idx, r.started_at))
+                {
+                    continue;
+                }
+                let duration = r.duration().unwrap_or(0);
+                let start = r.started_at;
+                let end = start + duration;
+                if end <= window_from {
+                    continue;
+                }
+                let ttft = r.ttft().unwrap_or(0);
+                let row_out = if ttft > 0 && duration > ttft {
+                    let ov = overlap_ms(start + ttft, end, window_from, now);
+                    if ov <= 0 {
+                        0.0
+                    } else {
+                        r.output_tokens as f64 * (ov as f64 / (duration - ttft) as f64)
+                    }
+                } else if duration > 0 {
+                    let ov = overlap_ms(start, end, window_from, now);
+                    if ov <= 0 {
+                        0.0
+                    } else {
+                        r.output_tokens as f64 * (ov as f64 / duration as f64)
+                    }
+                } else if start >= window_from && start < now {
+                    r.output_tokens as f64
+                } else {
+                    0.0
+                };
+                summary.by_source_output[src_idx] += row_out;
+                let bs = start.max(window_from);
+                let be = end.min(now);
+                if be > bs {
+                    summary.global_spans.push((bs, be));
+                    summary.global_busy_ms += be - bs;
+                    if let Some(raw_sid) = part.raw_session_ids.get(r.raw_session_idx as usize) {
+                        if !raw_sid.is_empty() {
+                            let ta = summary.by_thread.entry(raw_sid.clone()).or_default();
+                            ta.output += row_out;
+                            ta.spans.push((bs, be));
+                        }
+                    }
+                } else if row_out > 0.0 {
+                    if let Some(raw_sid) = part.raw_session_ids.get(r.raw_session_idx as usize) {
+                        if !raw_sid.is_empty() {
+                            summary.by_thread.entry(raw_sid.clone()).or_default().output += row_out;
+                        }
+                    }
+                }
+            }
+
+            // B. DSH tracker 覆盖的步骤：按真实到达桶计算窗口内输出，区间按真实 [start, end] 计活跃
+            if !dsh_steps.is_empty() {
+                for (ridx, step) in &dsh_steps {
+                    let start = step.start_ms;
+                    let end = step
+                        .end_ms
+                        .unwrap_or(now)
+                        .min(now)
+                        .min(start.saturating_add(600_000));
+                    if end <= window_from || start >= now {
+                        continue;
+                    }
+                    let mut tok = 0.0f64;
+                    let b_lo = step
+                        .buckets
+                        .partition_point(|&(b, _)| b + crate::dsh_live_stream::BUCKET_MS <= window_from);
+                    for &(b, t) in &step.buckets[b_lo..] {
+                        if b >= now {
+                            break;
+                        }
+                        let ov = overlap_ms(b, b + crate::dsh_live_stream::BUCKET_MS, window_from, now);
+                        if ov > 0 {
+                            tok += t * (ov as f64 / crate::dsh_live_stream::BUCKET_MS as f64);
+                        }
+                    }
+                    summary.by_source_output[src_idx] += tok;
+                    let bs = start.max(window_from);
+                    let be = end.min(now);
+                    if let Some(raw_sid) = part.raw_session_ids.get(*ridx as usize) {
+                        if !raw_sid.is_empty() {
+                            let ta = summary.by_thread.entry(raw_sid.clone()).or_default();
+                            ta.output += tok;
+                            if be > bs {
+                                ta.spans.push((bs, be));
+                            }
+                        }
+                    }
+                    if be > bs {
+                        summary.global_spans.push((bs, be));
+                        summary.global_busy_ms += be - bs;
+                    }
+                }
+            }
+
+            // C. 在途未落库行：补充未被 tracker 覆盖的活跃区间（不加盲猜分子）
+            if !part.in_flight.is_empty() {
+                for inf in &part.in_flight {
+                    if inf.started_at <= 0
+                        || inf.started_at >= now
+                        || now - inf.started_at > 600_000
+                    {
+                        continue;
+                    }
+                    let lo_after = part.rows[..hi].partition_point(|r| r.started_at <= inf.started_at);
+                    let superseded = part.rows[lo_after..hi]
+                        .iter()
+                        .any(|r| r.raw_session_idx == inf.raw_session_idx);
+                    if superseded {
+                        continue;
+                    }
+                    if part.part_id == PartId::Dsh
+                        && dsh_covered.contains(&(inf.raw_session_idx, inf.started_at))
+                    {
+                        continue;
+                    }
+                    let bs = inf.started_at.max(window_from);
+                    let be = now;
+                    if be > bs {
+                        summary.global_spans.push((bs, be));
+                        summary.global_busy_ms += be - bs;
+                        if let Some(raw_sid) = part.raw_session_ids.get(inf.raw_session_idx as usize) {
+                            if !raw_sid.is_empty() {
+                                summary
+                                    .by_thread
+                                    .entry(raw_sid.clone())
+                                    .or_default()
+                                    .spans
+                                    .push((bs, be));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        summary
+    }
+
     /// 按近 15 分钟已完成请求时长 p90 自动建议采样窗口（量化到 30/60/120/180s 阶梯）。
     /// 在调用 `compute_token_rate` 之前执行，避开「当前 30s 窗口内可见请求 p90」的鸡生蛋与幸存者偏差，
     /// 同时保持 `compute_token_rate` 与 `queries::get_token_rate` 的纯函数对账不变式。
@@ -3740,10 +3995,20 @@ impl AnalyticsEngine {
         let active_secs = active_ms as f64 / 1000.0;
         let decode_secs = decode_ms_total as f64 / 1000.0;
 
+        // 统一实时口径：含在途的窗口分子与含在途忙碌墙钟并集分母（DSH 在途来自真实流式到达桶）
+        let lr = self.compute_live_rate_summary(filter, window_sec, now);
+        let mut lr_spans = lr.global_spans;
+        let live_active_ms = union_span_ms(&mut lr_spans);
+        let live_active_secs = live_active_ms as f64 / 1000.0;
+        let live_output_total: f64 = lr.by_source_output.iter().sum();
+
         // 0..8 已按 zcode → codex → dsh → claude → antigravity → hermes → mimo 固定顺序排列
+        // 凡对统一口径分子有贡献的来源都必须出现在 by_source 中，保证 Σ live_tokens_per_sec == live_tokens_per_sec
         let mut by_source_vec = Vec::new();
         for (sidx, opt) in by_source.into_iter().enumerate() {
-            if let Some(acc) = opt {
+            let has_live = lr.by_source_output[sidx] > 0.0;
+            if opt.is_some() || has_live {
+                let acc = opt.unwrap_or_default();
                 by_source_vec.push(SourceRate {
                     source: source_from_index(sidx).as_str().to_string(),
                     output_tokens: acc.output_in.round() as i64,
@@ -3751,6 +4016,12 @@ impl AnalyticsEngine {
                     cache_read_tokens: acc.cache_read_in.round() as i64,
                     tokens_per_sec: if active_secs > 0.0 {
                         acc.output_in / active_secs
+                    } else {
+                        0.0
+                    },
+                    live_output_tokens: lr.by_source_output[sidx].round() as i64,
+                    live_tokens_per_sec: if live_active_secs > 0.0 {
+                        lr.by_source_output[sidx] / live_active_secs
                     } else {
                         0.0
                     },
@@ -3796,6 +4067,18 @@ impl AnalyticsEngine {
             estimated_active_tokens_per_sec,
             estimated_in_flight_output,
             estimated_concurrency,
+            live_output_tokens: live_output_total.round() as i64,
+            live_active_ms,
+            live_tokens_per_sec: if live_active_secs > 0.0 {
+                live_output_total / live_active_secs
+            } else {
+                0.0
+            },
+            live_concurrency: if live_active_ms > 0 {
+                lr.global_busy_ms as f64 / live_active_ms as f64
+            } else {
+                0.0
+            },
         }
     }
 
@@ -6154,6 +6437,162 @@ mod tests {
         }
     }
 
+
+    #[test]
+    #[ignore = "replays real on-disk DSH worker logs at a past 24-subagent concurrency moment"]
+    fn replay_real_dsh_swarm_moment_with_unified_rate() {
+        let config_dir = dirs::config_dir().unwrap_or_default();
+        // 直接用生产索引库只读路径（tracker 内部以 READ_ONLY 打开，绝不写库）
+        let index_path = crate::sources::dsh_index_path(
+            &config_dir.join("io.github.laomushan.agents-dashboard"),
+        );
+        assert!(index_path.exists(), "index path missing: {:?}", index_path);
+        let mut tracker = crate::dsh_live_stream::DshLiveStreamTracker::new();
+        // 24 子智能体并发高峰采样点：1798312228300 ~ 1798312287078（前序诊断实测时刻）
+        for (label, hist_now) in [
+            ("peak-A (24 running, top showed 1214.9)", 1_798_312_131_112i64),
+            ("peak-B (24 running, top showed 1421.9)", 1_798_312_154_000i64),
+        ] {
+            let snap = tracker.sync(&index_path, hist_now, true);
+            let mut engine = AnalyticsEngine::new();
+            // 加载 DSH 真实分区（已落库部分）到内存做去重与对账
+            let part = crate::analytics::load_partition(
+                &index_path,
+                PartId::Dsh,
+                1,
+                &SessionTable::default(),
+                DataScope::Native,
+            )
+            .expect("load real dsh partition");
+            engine.partitions[PartId::Dsh as usize] = part;
+            // 注意 load_partition 的 SessionTable 参数是 zcode 会话表引用，检查签名后调整
+            engine.set_dsh_stream(Some(std::sync::Arc::clone(&snap)), 30);
+            let rate30 = engine.compute_token_rate(SourceFilter::Dsh, 30, hist_now);
+            let rate60 = engine.compute_token_rate(SourceFilter::Dsh, 60, hist_now);
+            let open_cnt = snap.steps.iter().filter(|s| s.is_open && s.start_ms <= hist_now && hist_now - s.start_ms <= 600_000).count();
+            eprintln!(
+                "REPLAY {label}: snap_steps={} open_at_hist={} calib_k={:.4} | DSH 30s unified={:.1} (out={} act={}ms) legacyMeasured={:.1} | 60s unified={:.1} (legacyMeasured={:.1})",
+                snap.steps.len(), open_cnt, snap.calib_ratio,
+                rate30.live_tokens_per_sec, rate30.live_output_tokens, rate30.live_active_ms,
+                rate30.active_tokens_per_sec, rate60.live_tokens_per_sec, rate60.active_tokens_per_sec
+            );
+            assert!(rate30.live_output_tokens > 10_000);
+            assert!(rate30.live_active_ms > 0);
+            assert!(rate30.live_tokens_per_sec > 500.0 && rate30.live_tokens_per_sec < 2_500.0);
+        }
+    }
+
+    #[test]
+    fn live_rate_unified_dsh_stream_dedup_and_concurrency() {
+        let mut engine = AnalyticsEngine::new();
+        let now = 50_000_000i64;
+        let dsh = &mut engine.partitions[PartId::Dsh as usize];
+        dsh.models.push("deepseek-v4.1-flash".into());
+        dsh.root_session_ids = vec!["dsh:rootR".into()];
+        // raw 0 = 子智能体1(dsh:subA), raw 1 = 子智能体2(dsh:subB)
+        dsh.raw_session_ids = vec!["dsh:subA".into(), "dsh:subB".into()];
+        dsh.root_session_ids = vec!["dsh:subA".into(), "dsh:subB".into()];
+        // 两个根各自独立，先验证单会话；再验证跨子会话叠加
+        dsh.root_session_ids = vec!["dsh:rootR".into(), "dsh:rootR".into()];
+
+        // subA：1 条已落库完成行（start=now-20s, dur=5s, ttft=1s, out=300）——同时存在于 tracker（必须去重不能双算！）
+        let mut ra = make_row(now - 20_000, 5_000, Some(1_000), 300, 0, 0);
+        ra.root_session_idx = 0;
+        dsh.rows.push(ra);
+        // subB：一条更早的已完成行（用于测试非 tracker 覆盖或窗口外）此处不放入窗口
+        dsh.rows.sort_unstable_by_key(|r| r.started_at);
+
+        // subA 当前 open 在途请求 start=now-4s（与 tracker open step 匹配）
+        dsh.in_flight.push(InFlightRow {
+            started_at: now - 4_000,
+            raw_session_idx: 0,
+            root_session_idx: 0,
+            model_idx: 0,
+            provider_idx: 0,
+            is_subagent: true,
+        });
+        // subB 当前 open 在途请求 start=now-6s（tracker 另有该子会话的到达桶）
+        dsh.in_flight.push(InFlightRow {
+            started_at: now - 6_000,
+            raw_session_idx: 1,
+            root_session_idx: 0,
+            model_idx: 0,
+            provider_idx: 0,
+            is_subagent: true,
+        });
+        // subB 已落库一行在窗口外或不在 tracker 中（用于测非 tracker 摊分共存）：
+        // 放在 [now-12s, now-8s]，ttft=2s，解码 2s，输出 120 -> 不在 tracker 覆盖列表里，按解码段摊分全部落在窗口内 = 120
+        // 注意：该行 started_at(now-12s) 早于 subB in_flight(now-6s)，不会触发 superseded！
+        let mut rb = make_row(now - 12_000, 4_000, Some(2_000), 120, 0, 1);
+        rb.root_session_idx = 0;
+        dsh.rows.push(rb);
+        dsh.rows.sort_unstable_by_key(|r| r.started_at);
+
+        use crate::dsh_live_stream::{DshStreamSnapshot, DshStreamStepSnap};
+        let snap = std::sync::Arc::new(DshStreamSnapshot {
+            sampled_at: now,
+            calib_ratio: 0.37,
+            steps: vec![
+                // subA closed step（与 part.rows 那行 start_ms 一致，应去重）
+                DshStreamStepSnap {
+                    session_id: "subA".into(),
+                    start_ms: now - 20_000,
+                    end_ms: Some(now - 15_000),
+                    is_open: false,
+                    buckets: vec![(now - 19_000, 120.0), (now - 18_500, 180.0)],
+                },
+                // subA open step（start 与 in_flight 匹配，不重复加区间）
+                DshStreamStepSnap {
+                    session_id: "subA".into(),
+                    start_ms: now - 4_000,
+                    end_ms: None,
+                    is_open: true,
+                    buckets: vec![(now - 3_500, 90.0)],
+                },
+                // subB open step（start=now-6s，已到达 60 token）
+                DshStreamStepSnap {
+                    session_id: "subB".into(),
+                    start_ms: now - 6_000,
+                    end_ms: None,
+                    is_open: true,
+                    buckets: vec![(now - 5_500, 60.0)],
+                },
+            ],
+        });
+        engine.set_dsh_stream(Some(snap), 30);
+
+        // 预期窗口输出：
+        // subA closed tracker 桶 300 + subA open 桶 90 + subB open 桶 60 + subB 非 tracker 已完成摊分 120 = 570
+        // 若 subA closed 未去重会变成 870，测试直接拦截重复计算。
+        let rate = engine.compute_token_rate(SourceFilter::Dsh, 30, now);
+        assert_eq!(rate.live_output_tokens, 570);
+        // 全局含在途忙碌并集：
+        // subA: [now-20s, now-15s] (5s) 与 [now-4s, now] (4s)
+        // subB: tracker open [now-6s, now] (6s) 覆盖 in_flight [now-6s, now]；另有已完成 [now-12s, now-8s] (4s)
+        // 合并后所有 span: [now-20s, now-15s] ∪ [now-12s, now-8s] ∪ [now-6s, now]
+        // = 5s + 4s + 6s = 15s
+        assert_eq!(rate.live_active_ms, 15_000);
+        assert!((rate.live_tokens_per_sec - 570.0 / 15.0).abs() < 1e-6);
+        assert_eq!(rate.by_source.len(), 1);
+        assert!((rate.by_source[0].live_tokens_per_sec - rate.live_tokens_per_sec).abs() < 1e-9);
+        assert_eq!(rate.by_source[0].live_output_tokens, 570);
+        // 纯落库对账字段不受 tracker 影响
+        assert_eq!(rate.output_tokens, 420);
+
+        let live = engine.query_live_sessions(SourceFilter::Dsh, now);
+        assert_eq!(live.sessions.len(), 1);
+        let root = &live.sessions[0];
+        assert_eq!(root.active_subagents, 2);
+        // subA 线程窗口输出 = 300 + 90 = 390，其活跃区间并集 = [now-20s,now-15s] (5s) ∪ [now-4s,now] (4s) = 9s -> 390/9
+        // subB 线程窗口输出 = 120 + 60 = 180，其活跃区间并集 = [now-12s,now-8s] (4s) ∪ [now-6s,now] (6s) = 10s -> 180/10
+        // 会话 live_tps = 两者并发叠加（主会话不在 generating，贡献 0）
+        let expected_live = 390.0 / 9.0 + 180.0 / 10.0;
+        assert!((root.live_tps - expected_live).abs() < 1e-6, "got {} expected {}", root.live_tps, expected_live);
+        let sub_a_tps = root.subagent_tps.get("dsh:subA").copied().unwrap_or(0.0);
+        assert!((sub_a_tps - 390.0 / 9.0).abs() < 1e-6);
+        assert_eq!(root.generating_subagents, 2);
+    }
+
     /// 验证自动窗口按近 15 分钟已完成请求时长 p90 量化到 [30, 60, 120, 180]s，
     /// 短请求源不无谓扩窗，长请求 swarm 场景自动放宽且不依赖当前 30s 窗口内是否可见。
     #[test]
@@ -6303,8 +6742,8 @@ mod tests {
         let root_a = live.sessions.iter().find(|s| s.root_session_id == "ag:root-a").unwrap();
         assert!(!root_a.is_grace);
         assert_eq!(root_a.active_subagents, 3);
-        // 3 路子智能体并发吞吐必须汇总进主对话：约 3 × 100 = 300 tok/s
-        assert!(root_a.live_tps > 260.0 && root_a.live_tps < 340.0, "got {}", root_a.live_tps);
+        // 新统一口径：3 路在途子智能体在窗口内均无真实产出落盘/到达记录，不再按历史固定速率盲估 ~300 tok/s
+        assert_eq!(root_a.live_tps, 0.0);
         assert_eq!(root_a.subagent_tps.len(), 3);
 
         let root_g = live.sessions.iter().find(|s| s.root_session_id == "ag:root-grace").unwrap();
@@ -6655,8 +7094,9 @@ mod tests {
         assert_eq!(swarm.subagents.len(), 10);
         assert_eq!(swarm.subagents.iter().filter(|s| s.phase == "tool").count(), 3);
         assert_eq!(swarm.subagents.iter().filter(|s| s.phase == "thinking").count(), 3);
-        // 吞吐只汇总真正在吐字的 4 路（约 4 × 100 = 400），不被 6 路非吐字虚拉
-        assert!(swarm.live_tps > 350.0 && swarm.live_tps < 450.0, "got {}", swarm.live_tps);
+        // 新统一口径：非 DSH 在途未落库前不盲猜 token 产出；运行态计数保持 4 路 generating，
+        // 实时吞吐速度只反映真实窗口产出（此处 4 路窗口内均无落库输出，故为 0），不被 6 路非吐字虚拉
+        assert_eq!(swarm.live_tps, 0.0);
 
         let tool_main = live
             .sessions

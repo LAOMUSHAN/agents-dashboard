@@ -670,6 +670,26 @@ impl AntigravityIndexer {
             return Ok(stats);
         }
 
+        // 工具判错口径升级（run_command 非零退出补判）：只清 antigravity_files 指纹触发重扫，
+        // 不 bump SCHEMA_VERSION、不清 model/tool 历史总账；上游已删库的历史工具行原样保留。
+        let tsv: Option<String> = conn
+            .query_row(
+                "SELECT value FROM antigravity_meta WHERE key='tool_status_version'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if tsv.as_deref() != Some("1") {
+            let tx = conn.transaction()?;
+            tx.execute("DELETE FROM antigravity_files", [])?;
+            tx.execute(
+                "INSERT INTO antigravity_meta(key,value) VALUES('tool_status_version','1')
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [],
+            )?;
+            tx.commit()?;
+        }
+
         // 先只查文件元数据指纹；只有摘要库真的变了或有脏会话文件时才打开 17MB 摘要库
         let summaries_stamp = self.compute_summaries_stamp();
         let prev_stamp: Option<String> = conn
@@ -1758,6 +1778,9 @@ fn index_conversation_db(
         Some("main".to_string())
     };
 
+    // run_command 非零退出补判：仅流式解析候选 run_command 的 step_payload 头部包装器，结果即弃不占大内存
+    let run_cmd_nonzero = collect_run_command_nonzero_idxs(&src)?;
+
     let mut min_ts = tmb_created_ms.unwrap_or(0);
     let mut max_ts = min_ts;
     let mut seen_usage_keys: HashSet<String> = HashSet::new();
@@ -1842,6 +1865,13 @@ fn index_conversation_db(
                 None
             });
             if let Some(status_str) = status_opt {
+                let mut final_status = status_str.to_string();
+                if final_status == "completed"
+                    && tname == "run_command"
+                    && run_cmd_nonzero.contains(&s.idx)
+                {
+                    final_status = "error".to_string();
+                }
                 let is_running_tool = status_str == "running";
                 let dur = if is_running_tool {
                     None
@@ -1860,7 +1890,7 @@ fn index_conversation_db(
                     session_id: file.session_id.clone(),
                     tool_call_id: call_id,
                     tool_name: tname,
-                    status: status_str.to_string(),
+                    status: final_status,
                     started_at: start,
                     completed_at: if is_running_tool { None } else { completed_ms },
                     duration_ms: dur,
@@ -2650,6 +2680,105 @@ fn map_step_status(status: i64) -> Option<&'static str> {
         STATUS_CANCELED | STATUS_INTERRUPTED => Some("cancelled"),
         _ => None,
     }
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// 提取 AG run_command step_payload 内嵌 protobuf `140 -> 2 -> 1` 的全部候选结果文本。
+/// PbMsg 为零拷贝切片解析（跳过超大长度字段仅移动指针），不复制结果正文。
+fn ag_run_command_result_texts(payload: &[u8]) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    for b140 in PbMsg::parse(payload).all_bytes(140) {
+        for b2 in PbMsg::parse(b140).all_bytes(2) {
+            if let Some(b1) = PbMsg::parse(b2).first_bytes(1) {
+                out.push(b1);
+            }
+        }
+    }
+    out
+}
+
+/// 只认 `Command output:` 之前的包装器头部里的 `Command exited with code N`；
+/// 没有 `Command output:` 时只看前 600 字节，绝不拿正文里打印的 exit code 文本误判。
+fn ag_wrapper_exit_nonzero(text: &[u8]) -> Option<bool> {
+    let hdr_end = find_subslice(text, b"Command output:")
+        .unwrap_or_else(|| text.len().min(600))
+        .min(16_384);
+    let hdr = &text[..hdr_end];
+    let pos = find_subslice(hdr, b"Command exited with code")?;
+    let rest = &hdr[pos + b"Command exited with code".len()..];
+    let mut i = 0usize;
+    while i < rest.len() && (rest[i] == b' ' || rest[i] == b'\t') {
+        i += 1;
+    }
+    let start = i;
+    if i < rest.len() && rest[i] == b'-' {
+        i += 1;
+    }
+    let digit_start = i;
+    while i < rest.len() && rest[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == digit_start {
+        return None;
+    }
+    std::str::from_utf8(&rest[start..i])
+        .ok()?
+        .parse::<i64>()
+        .ok()
+        .map(|c| c != 0)
+}
+
+/// 流式收集本库 run_command 非零退出的步骤 idx 集合：
+/// 先只读小字段 metadata 过滤出 run_command，再按主键 idx 点查 step_payload（避开 read_file 等数 GB 大载荷），
+/// 每行解析完立即释放 Vec<u8>，峰值额外内存最多单行大小。
+fn collect_run_command_nonzero_idxs(src: &Connection) -> Result<HashSet<i64>, AppError> {
+    let mut candidates: Vec<i64> = Vec::new();
+    {
+        let mut st = src.prepare(
+            "SELECT idx, step_type, metadata FROM steps WHERE step_type IN (21, 112, 132) AND status = ?1 ORDER BY idx",
+        )?;
+        let mut q = st.query(params![STATUS_DONE])?;
+        while let Some(r) = q.next()? {
+            let idx: i64 = r.get(0)?;
+            let stype: i64 = r.get(1)?;
+            let meta_b: Option<Vec<u8>> = r.get(2)?;
+            let from_meta = meta_b
+                .as_deref()
+                .and_then(|m| PbMsg::parse(m).first_bytes(4))
+                .map(|tc| PbMsg::parse(tc).first_str(2))
+                .filter(|n| !n.is_empty());
+            let name = from_meta.or_else(|| legacy_step_tool_name(stype as u64).map(str::to_string));
+            if name.as_deref() == Some("run_command") {
+                candidates.push(idx);
+            }
+        }
+    }
+    let mut out: HashSet<i64> = HashSet::new();
+    for chunk in candidates.chunks(400) {
+        let ph = vec!["?"; chunk.len()].join(",");
+        let sql = format!("SELECT idx, step_payload FROM steps WHERE step_payload IS NOT NULL AND idx IN ({ph})");
+        let mut st = src.prepare(&sql)?;
+        let mut q = st.query(rusqlite::params_from_iter(chunk.iter()))?;
+        while let Some(r) = q.next()? {
+            let idx: i64 = r.get(0)?;
+            let pb: Vec<u8> = r.get(1)?;
+            for text in ag_run_command_result_texts(&pb) {
+                if let Some(nz) = ag_wrapper_exit_nonzero(text) {
+                    if nz {
+                        out.insert(idx);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn legacy_step_tool_name(step_type: u64) -> Option<&'static str> {
@@ -4573,5 +4702,75 @@ mod tests {
             .unwrap();
         assert_eq!(stamp, None, "摘要库读取失败时不得消费 summaries_stamp");
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+#[cfg(test)]
+mod tool_exit_status_tests {
+    use super::*;
+
+    fn pb_varint(mut v: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+        out
+    }
+
+    fn pb_bytes(field: u32, b: &[u8]) -> Vec<u8> {
+        let mut out = pb_varint(((field as u64) << 3) | 2);
+        out.extend(pb_varint(b.len() as u64));
+        out.extend(b);
+        out
+    }
+
+    fn wrap_result_text(text: &[u8]) -> Vec<u8> {
+        let m2 = pb_bytes(1, text);
+        let m140 = pb_bytes(2, &m2);
+        pb_bytes(140, &m140)
+    }
+
+    #[test]
+    fn wrapper_header_only_ignores_body_exit_text() {
+        assert_eq!(
+            ag_wrapper_exit_nonzero(b"Command exited with code 1.\nCommand output:\nProcess exited with code 0"),
+            Some(true)
+        );
+        assert_eq!(
+            ag_wrapper_exit_nonzero(b"Command exited with code 0.\nCommand output:\nCommand exited with code 1"),
+            Some(false)
+        );
+        assert_eq!(
+            ag_wrapper_exit_nonzero(b"Duration: 3.2s\nShowing lines 1-50 (total 500).\nCommand exited with code 127.\nCommand output:\nx"),
+            Some(true)
+        );
+        assert_eq!(
+            ag_wrapper_exit_nonzero(b"The tool's output was truncated due to being too long"),
+            None
+        );
+        assert_eq!(ag_wrapper_exit_nonzero(b"Command exited with code -1"), Some(true));
+        assert_eq!(ag_wrapper_exit_nonzero(b"Command exited with code abc"), None);
+    }
+
+    #[test]
+    fn protobuf_path_140_2_1_handles_empty_and_multiple_entries() {
+        let empty140 = pb_bytes(140, b"");
+        let t1 = wrap_result_text(b"Command exited with code 0.\nCommand output:\nok");
+        let t2 = wrap_result_text(b"Command exited with code 5.\nCommand output:\nfail");
+        let mut payload = empty140;
+        payload.extend(t1);
+        payload.extend(t2);
+
+        let texts = ag_run_command_result_texts(&payload);
+        assert_eq!(texts.len(), 2);
+        let found = texts.iter().filter_map(|t| ag_wrapper_exit_nonzero(t)).next();
+        assert_eq!(found, Some(false));
     }
 }

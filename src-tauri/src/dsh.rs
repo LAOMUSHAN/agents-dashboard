@@ -608,6 +608,21 @@ impl DshIndexer {
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version == SCHEMA_VERSION {
             ensure_tables(conn)?;
+            // 工具判错口径升级（无损迁移）：只清 dsh_files 文件指纹让现存日志重解析，
+            // 绝不删 dsh_model_usage / dsh_tool_usage / dsh_session 历史总账。
+            let tsv: Option<String> = conn
+                .query_row("SELECT value FROM meta WHERE key='tool_status_version'", [], |r| r.get(0))
+                .optional()?;
+            if tsv.as_deref() != Some("1") {
+                let tx = conn.transaction()?;
+                tx.execute("DELETE FROM dsh_files", [])?;
+                tx.execute(
+                    "INSERT INTO meta(key, value) VALUES('tool_status_version', '1')
+                     ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    [],
+                )?;
+                tx.commit()?;
+            }
             self.schema_ready = true;
             return Ok(());
         }
@@ -623,6 +638,11 @@ impl DshIndexer {
         // 仅在新 schema 完整建表后创建依赖新增列的部分索引（ensure_tables 兼容旧表，不建此索引）
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_dsh_sess_open_headless ON dsh_session(is_headless) WHERE has_turn_end = 0",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES('tool_status_version', '1')
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             [],
         )?;
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -1231,6 +1251,46 @@ fn stream_first_token_time(stream: &[Value]) -> Option<i64> {
     fallback
 }
 
+/// 提取 DSH `tool/result` 内层文本：`message.content[0].content` 兼容 `{type:"text", text}` 数组或字符串。
+fn dsh_result_inner_text(data: Option<&Value>) -> String {
+    let inner = data
+        .and_then(|d| d.get("message"))
+        .and_then(|m| m.get("content"))
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|c| c.get("content"));
+    match inner {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(arr)) => {
+            let mut parts: Vec<&str> = Vec::new();
+            for b in arr {
+                if let Some(t) = b.get("text").and_then(Value::as_str) {
+                    parts.push(t);
+                }
+            }
+            parts.join("\n")
+        }
+        _ => String::new(),
+    }
+}
+
+/// 判断文本尾部（最后 64 字节内、以 `]` 收尾的包装器尾标）是否带非零 `[exit code: N]`。
+/// 只认尾部包装器标记，不匹配正文里打印的 JSON `"exit_code":2` 或中段的 `[exit code: ...]`。
+fn dsh_tail_exit_nonzero(text: &str) -> bool {
+    let tb = text.trim_end().as_bytes();
+    if tb.last() != Some(&b']') {
+        return false;
+    }
+    let tail = &tb[tb.len().saturating_sub(64)..];
+    let needle = b"[exit code:";
+    let Some(pos) = tail.windows(needle.len()).rposition(|w| w == needle) else {
+        return false;
+    };
+    let inner = &tail[pos + needle.len()..tail.len() - 1];
+    let trimmed = std::str::from_utf8(inner).unwrap_or("").trim();
+    trimmed.parse::<i64>().map(|c| c != 0).unwrap_or(false)
+}
+
 /// 解析单个会话日志。流式逐帧解压 + 逐行；尾部未写完的帧只丢弃，不报错。
 fn parse_session_file(path: &Path, is_headless: bool) -> Result<ParsedSession, AppError> {
     let file = fs::File::open(path)
@@ -1509,7 +1569,8 @@ fn parse_session_file(path: &Path, is_headless: bool) -> Result<ParsedSession, A
                         .and_then(|arr| arr.first())
                         .and_then(|c| c.get("isError"))
                         .and_then(Value::as_bool)
-                        .unwrap_or(false);
+                        .unwrap_or(false)
+                        || dsh_tail_exit_nonzero(&dsh_result_inner_text(data));
                 }
             }
             "llm/retry" => {
@@ -1707,9 +1768,10 @@ fn parse_session_file(path: &Path, is_headless: bool) -> Result<ParsedSession, A
         } else if any_cancelled {
             "cancelled"
         } else {
-            "error"
+            // 非新鲜在途、无 result、无 step/end 且非整轮取消：轮次中止留下的未返回工具归取消而非报错
+            "cancelled"
         };
-        let duration = end.and_then(|e| if e > t.start { Some(e - t.start) } else { None });
+        let duration = end.and_then(|e| if e >= t.start { Some(e - t.start) } else { None });
         tool_rows.push(ToolRow {
             id: format!("{id}:{}", t.call_id),
             session_id: id.clone(),
@@ -2895,3 +2957,102 @@ mod tests {
 
 }
 
+#[cfg(test)]
+mod tool_status_tests {
+    use super::*;
+
+    #[test]
+    fn tail_exit_marker_only_matches_wrapper_footer() {
+        assert!(dsh_tail_exit_nonzero("TypeError: None\n[exit code: 1]"));
+        assert!(dsh_tail_exit_nonzero("err\n[exit code: -1073741510]\n  "));
+        assert!(!dsh_tail_exit_nonzero("ok\n[exit code: 0]"));
+        assert!(!dsh_tail_exit_nonzero("{\"exit_code\":2} finished"));
+        assert!(!dsh_tail_exit_nonzero("[exit code: 2]\nsome trailing output line"));
+        assert!(!dsh_tail_exit_nonzero("[exit code: abc]"));
+        assert!(!dsh_tail_exit_nonzero(""));
+    }
+
+    #[test]
+    fn parse_session_classifies_pwsh_exit_iserror_and_unclosed_cancelled() {
+        let dir = std::env::temp_dir().join(format!(
+            "dsh-tool-status-test-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let sess_file = dir.join("session.jsonl.zstd");
+        let lines = [
+            r#"{"type":"session","version":4,"id":"session-ts1","createdAt":1000,"cwd":"C:\\proj"}"#.to_string(),
+            r#"{"type":"step/start","time":1100,"data":{"turn":1,"step":1}}"#.to_string(),
+            r#"{"type":"tool/call","time":1200,"data":{"turn":1,"step":1,"callId":"c1","name":"pwsh"}}"#.to_string(),
+            r#"{"type":"tool/call","time":1201,"data":{"turn":1,"step":1,"callId":"c2","name":"pwsh"}}"#.to_string(),
+            r#"{"type":"tool/call","time":1202,"data":{"turn":1,"step":1,"callId":"c3","name":"pwsh"}}"#.to_string(),
+            r#"{"type":"tool/call","time":1203,"data":{"turn":1,"step":1,"callId":"c4","name":"read_image"}}"#.to_string(),
+            r#"{"type":"tool/call","time":1204,"data":{"turn":1,"step":1,"callId":"c5","name":"bash"}}"#.to_string(),
+            r#"{"type":"tool/result","time":1300,"data":{"turn":1,"step":1,"message":{"source":{"callId":"c1"},"content":[{"type":"tool-result","toolCallId":"c1","isError":false,"content":[{"type":"text","text":"Traceback\nTypeError: boom\n[exit code: 1]"}]}]}}}"#.to_string(),
+            r#"{"type":"tool/result","time":1310,"data":{"turn":1,"step":1,"message":{"source":{"callId":"c2"},"content":[{"type":"tool-result","toolCallId":"c2","isError":false,"content":[{"type":"text","text":"done\n[exit code: 0]"}]}]}}}"#.to_string(),
+            r#"{"type":"tool/result","time":1320,"data":{"turn":1,"step":1,"message":{"source":{"callId":"c3"},"content":[{"type":"tool-result","toolCallId":"c3","isError":false,"content":[{"type":"text","text":"{\"exit_code\":2} is business json"}]}]}}}"#.to_string(),
+            r#"{"type":"tool/result","time":1330,"data":{"turn":1,"step":1,"message":{"source":{"callId":"c4"},"content":[{"type":"tool-result","toolCallId":"c4","isError":true}]}}}"#.to_string(),
+        ];
+        let payload = lines.join("\n") + "\n";
+        let bytes = zstd::stream::encode_all(payload.as_bytes(), 3).unwrap();
+        fs::write(&sess_file, bytes).unwrap();
+
+        let parsed = parse_session_file(&sess_file, false).unwrap();
+        let mut statuses: Vec<(&str, &str, Option<i64>)> = parsed
+            .tools
+            .iter()
+            .map(|t| {
+                let cid = t.call_id.as_str();
+                (cid, t.status.as_str(), t.duration_ms)
+            })
+            .collect();
+        statuses.sort_by_key(|x| x.0.to_string());
+        assert_eq!(
+            statuses,
+            vec![
+                ("c1", "error", Some(100)),
+                ("c2", "completed", Some(109)),
+                ("c3", "completed", Some(118)),
+                ("c4", "error", Some(127)),
+                ("c5", "cancelled", None),
+            ]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tool_status_migration_only_clears_fingerprints_and_keeps_ledger() {
+        let dir = std::env::temp_dir().join(format!(
+            "dsh-tool-mig-test-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let db_path = dir.join("index.sqlite");
+        {
+            let mut conn = Connection::open(&db_path).unwrap();
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION).unwrap();
+            ensure_tables(&conn).unwrap();
+            conn.execute(
+                "INSERT INTO dsh_tool_usage(id,session_id,tool_call_id,tool_name,status,started_at)
+                 VALUES('old-tool','gone-sess','c-old','pwsh','error',1)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO dsh_files(dir,path,format,size,mtime,indexed_at) VALUES('d1','/a','v4',10,10,1)",
+                [],
+            )
+            .unwrap();
+
+            let mut idx = DshIndexer::new(dir.join("sessions"), db_path.clone());
+            idx.init_schema(&mut conn).unwrap();
+            let files_left: i64 = conn.query_row("SELECT COUNT(*) FROM dsh_files", [], |r| r.get(0)).unwrap();
+            let ledger_left: i64 = conn.query_row("SELECT COUNT(*) FROM dsh_tool_usage", [], |r| r.get(0)).unwrap();
+            assert_eq!(files_left, 0, "迁移只清文件指纹表");
+            assert_eq!(ledger_left, 1, "已消失会话的历史工具总账必须保留");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

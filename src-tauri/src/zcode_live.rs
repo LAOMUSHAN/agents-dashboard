@@ -396,7 +396,10 @@ fn sync_all(
         None
     };
     let prev_tu_tail = meta_str(idx, "tu_tail_sig")?;
+    // 工具状态判错口径一次性迁移：全量无损 UPSERT（非 force_full，绝不 DELETE 镜像表），并写入完成标记
+    let tool_status_migrated = meta_str(idx, "tool_status_version")?.as_deref() != Some("1");
     let tu_dirty = force_full
+        || tool_status_migrated
         || rescan_all
         || (mir_tu_cnt == 0 && src_tu_cnt > 0)
         || src_tu_cnt != prev_src_tu_cnt
@@ -473,12 +476,13 @@ fn sync_all(
     }
 
     // 4. 同步 tool_usage（同样无损合并，避免上游清理时删库）
-    if tu_dirty {
+        if tu_dirty {
         if force_full {
             tx.execute("DELETE FROM zcode_live_tool_usage", [])?;
             copy_tool_usage_since(src, &tx, 0)?;
         } else {
-            let full_upsert = rescan_all
+            let full_upsert = tool_status_migrated
+                || rescan_all
                 || mir_tu_cnt == 0
                 || src_tu_cnt < prev_src_tu_cnt
                 || src_tu_max_rid < prev_tu_rid;
@@ -519,6 +523,7 @@ fn sync_all(
         ("src_tu_cnt", src_tu_cnt.to_string()),
         ("mu_tail_sig", new_mu_tail),
         ("tu_tail_sig", new_tu_tail),
+        ("tool_status_version", "1".to_string()),
     ] {
         tx.execute(
             "INSERT INTO zcode_live_meta(key, value) VALUES(?1, ?2)
@@ -705,33 +710,59 @@ fn refresh_running_model_usage(
     Ok(())
 }
 
+fn map_zcode_tool_status(raw: &str, exit_code: Option<i64>, cancelled_by_user: i64) -> String {
+    if cancelled_by_user != 0 || raw == "cancelled" {
+        "cancelled".to_string()
+    } else if exit_code.is_some_and(|c| c != 0) {
+        "error".to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
+fn zcode_tool_select_sql(src: &Connection, where_clause: &str) -> String {
+    let sid_expr = if table_has_col(src, "tool_usage", "session_id") {
+        "COALESCE(session_id, '')"
+    } else {
+        "''"
+    };
+    let ec_expr = if table_has_col(src, "tool_usage", "exit_code") {
+        "exit_code"
+    } else {
+        "NULL"
+    };
+    let canc_expr = if table_has_col(src, "tool_usage", "cancelled_by_user") {
+        "COALESCE(cancelled_by_user, 0)"
+    } else {
+        "0"
+    };
+    format!(
+        "SELECT rowid, {sid_expr}, tool_name, status, started_at, duration_ms, {ec_expr}, {canc_expr}
+         FROM tool_usage {where_clause}"
+    )
+}
+
 fn copy_tool_usage_since(
     src: &Connection,
     tx: &rusqlite::Transaction<'_>,
     after_rowid: i64,
 ) -> Result<(), AppError> {
-    let has_sid = table_has_col(src, "tool_usage", "session_id");
-    let sql = if has_sid {
-        "SELECT rowid, COALESCE(session_id, ''), tool_name, status, started_at, duration_ms
-         FROM tool_usage
-         WHERE rowid > ?1"
-    } else {
-        "SELECT rowid, '', tool_name, status, started_at, duration_ms
-         FROM tool_usage
-         WHERE rowid > ?1"
-    };
-    let mut st = src.prepare(sql)?;
+    let sql = zcode_tool_select_sql(src, "WHERE rowid > ?1");
+    let mut st = src.prepare(&sql)?;
     let mut ins = tx.prepare(
         "INSERT OR REPLACE INTO zcode_live_tool_usage(src_rowid, session_id, tool_name, status, started_at, duration_ms)
          VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
     )?;
     let mut q = st.query([after_rowid])?;
     while let Some(r) = q.next()? {
+        let raw_status: String = r.get(3)?;
+        let exit_code: Option<i64> = r.get(6)?;
+        let canc_by_user: i64 = r.get(7)?;
         ins.execute(params![
             r.get::<_, i64>(0)?,
             r.get::<_, String>(1)?,
             r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
+            map_zcode_tool_status(&raw_status, exit_code, canc_by_user),
             r.get::<_, i64>(4)?,
             r.get::<_, Option<i64>>(5)?,
         ])?;
@@ -744,17 +775,8 @@ fn refresh_running_tool_usage(
     tx: &rusqlite::Transaction<'_>,
     rowids: &[i64],
 ) -> Result<(), AppError> {
-    let has_sid = table_has_col(src, "tool_usage", "session_id");
-    let sql = if has_sid {
-        "SELECT rowid, COALESCE(session_id, ''), tool_name, status, started_at, duration_ms
-         FROM tool_usage
-         WHERE rowid = ?1"
-    } else {
-        "SELECT rowid, '', tool_name, status, started_at, duration_ms
-         FROM tool_usage
-         WHERE rowid = ?1"
-    };
-    let mut st = src.prepare(sql)?;
+    let sql = zcode_tool_select_sql(src, "WHERE rowid = ?1");
+    let mut st = src.prepare(&sql)?;
     let mut ins = tx.prepare(
         "INSERT OR REPLACE INTO zcode_live_tool_usage(src_rowid, session_id, tool_name, status, started_at, duration_ms)
          VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
@@ -763,11 +785,14 @@ fn refresh_running_tool_usage(
     for &rid in rowids {
         let mut q = st.query([rid])?;
         if let Some(r) = q.next()? {
+            let raw_status: String = r.get(3)?;
+            let exit_code: Option<i64> = r.get(6)?;
+            let canc_by_user: i64 = r.get(7)?;
             ins.execute(params![
                 r.get::<_, i64>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
+                map_zcode_tool_status(&raw_status, exit_code, canc_by_user),
                 r.get::<_, i64>(4)?,
                 r.get::<_, Option<i64>>(5)?,
             ])?;
@@ -797,17 +822,31 @@ fn mu_tail_signature(src: &Connection, after_rowid: i64) -> Result<String, AppEr
 }
 
 fn tu_tail_signature(src: &Connection, after_rowid: i64) -> Result<String, AppError> {
-    let mut st = src.prepare(
-        "SELECT rowid, status, COALESCE(duration_ms,-1)
-         FROM tool_usage WHERE rowid > ?1 ORDER BY rowid",
-    )?;
+    let ec_expr = if table_has_col(src, "tool_usage", "exit_code") {
+        "exit_code"
+    } else {
+        "NULL"
+    };
+    let canc_expr = if table_has_col(src, "tool_usage", "cancelled_by_user") {
+        "COALESCE(cancelled_by_user, 0)"
+    } else {
+        "0"
+    };
+    let sql = format!(
+        "SELECT rowid, status, COALESCE(duration_ms,-1), {ec_expr}, {canc_expr}
+         FROM tool_usage WHERE rowid > ?1 ORDER BY rowid"
+    );
+    let mut st = src.prepare(&sql)?;
     let mut q = st.query([after_rowid])?;
     let mut out = String::new();
     while let Some(r) = q.next()? {
         let rid: i64 = r.get(0)?;
         let status: String = r.get(1)?;
         let dur: i64 = r.get(2)?;
-        out.push_str(&format!("{rid}:{status}:{dur};"));
+        let ec: Option<i64> = r.get(3)?;
+        let canc: i64 = r.get(4)?;
+        let ec_s = ec.map(|v| v.to_string()).unwrap_or_else(|| "n".to_string());
+        out.push_str(&format!("{rid}:{status}:{dur}:{ec_s}:{canc};"));
     }
     Ok(out)
 }
@@ -1395,6 +1434,109 @@ mod tests {
         assert!(indexer.ensure_fresh(false).unwrap());
         assert_eq!(title("s1"), "第二次改名");
         assert!(indexer.data_version() > v2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+#[cfg(test)]
+mod tool_status_migration_tests {
+    use super::*;
+
+    #[test]
+    fn map_status_prioritizes_cancelled_then_nonzero_exit() {
+        assert_eq!(map_zcode_tool_status("completed", Some(2), 0), "error");
+        assert_eq!(map_zcode_tool_status("completed", Some(0), 0), "completed");
+        assert_eq!(map_zcode_tool_status("completed", None, 0), "completed");
+        assert_eq!(map_zcode_tool_status("completed", Some(2), 1), "cancelled");
+        assert_eq!(map_zcode_tool_status("completed", Some(0), 1), "cancelled");
+        assert_eq!(map_zcode_tool_status("error", Some(2), 1), "cancelled");
+    }
+
+    #[test]
+    fn migration_upserts_without_deleting_retained_mirror_rows() {
+        let dir = std::env::temp_dir().join(format!(
+            "zcode-live-tumig-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let src_path = dir.join("zcode.sqlite");
+        let idx_path = dir.join("index.sqlite");
+
+        {
+            let src = Connection::open(&src_path).unwrap();
+            src.execute_batch(
+                "CREATE TABLE session(id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT, task_type TEXT, time_updated INTEGER);
+                 CREATE TABLE model_usage(
+                    id TEXT PRIMARY KEY, session_id TEXT, model_id TEXT, provider_id TEXT, agent TEXT, status TEXT,
+                    started_at INTEGER, duration_ms INTEGER, time_to_first_token_ms INTEGER,
+                    input_tokens INTEGER, output_tokens INTEGER, reasoning_tokens INTEGER,
+                    cache_read_input_tokens INTEGER, cache_creation_input_tokens INTEGER,
+                    retry_count INTEGER, cancelled_by_user INTEGER, context_exceeded INTEGER,
+                    error_type TEXT, error_code TEXT, error_message TEXT
+                 );
+                 CREATE TABLE tool_usage(session_id TEXT, tool_name TEXT, status TEXT, started_at INTEGER, duration_ms INTEGER, exit_code INTEGER, cancelled_by_user INTEGER);
+                 INSERT INTO session VALUES('s1', NULL, 'C:\\p', 't', 'interactive', 1000);
+                 INSERT INTO tool_usage(session_id, tool_name, status, started_at, duration_ms, exit_code, cancelled_by_user)
+                    VALUES('s1', 'Bash', 'completed', 1000, 100, 2, 0);
+                 INSERT INTO tool_usage(session_id, tool_name, status, started_at, duration_ms, exit_code, cancelled_by_user)
+                    VALUES('s1', 'Bash', 'error', 1100, 50, 1, 1);",
+            )
+            .unwrap();
+        }
+
+        {
+            let mut indexer = ZcodeLiveIndexer::new(src_path.clone(), idx_path.clone());
+            indexer.min_interval = Duration::ZERO;
+            indexer.ensure_fresh(false).unwrap();
+        }
+
+        // 模拟旧版镜像：退出码 2 存成 completed、用户取消存成 error，且有一条上游已清理的留存行；迁移标记置旧
+        {
+            let idx = Connection::open(&idx_path).unwrap();
+            idx.execute_batch(
+                "UPDATE zcode_live_meta SET value='0' WHERE key='tool_status_version';
+                 INSERT INTO zcode_live_tool_usage(src_rowid, session_id, tool_name, status, started_at, duration_ms)
+                    VALUES(9999, 'gone-session', 'Bash', 'error', 10, 5);",
+            )
+            .unwrap();
+        }
+
+        {
+            let mut indexer = ZcodeLiveIndexer::new(src_path.clone(), idx_path.clone());
+            indexer.min_interval = Duration::ZERO;
+            indexer.ensure_fresh(false).unwrap();
+        }
+
+        let idx = Connection::open(&idx_path).unwrap();
+        let statuses: Vec<(String, String)> = {
+            let mut st = idx
+                .prepare("SELECT session_id, status FROM zcode_live_tool_usage ORDER BY src_rowid")
+                .unwrap();
+            let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            rows.map(|r| r.unwrap()).collect()
+        };
+        assert_eq!(
+            statuses,
+            vec![
+                ("s1".to_string(), "error".to_string()),
+                ("s1".to_string(), "cancelled".to_string()),
+                ("gone-session".to_string(), "error".to_string()),
+            ]
+        );
+        let ver: String = idx
+            .query_row("SELECT value FROM zcode_live_meta WHERE key='tool_status_version'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, "1");
+        drop(idx);
+
+        // 兼容无 exit_code / cancelled_by_user 列的旧源表：映射函数回退 NULL/0 不报错
+        let src_no_cols = Connection::open_in_memory().unwrap();
+        src_no_cols
+            .execute_batch("CREATE TABLE tool_usage(session_id TEXT, tool_name TEXT, status TEXT, started_at INTEGER, duration_ms INTEGER);")
+            .unwrap();
+        let sql = zcode_tool_select_sql(&src_no_cols, "WHERE rowid > 0");
+        src_no_cols.prepare(&sql).unwrap();
 
         let _ = fs::remove_dir_all(&dir);
     }

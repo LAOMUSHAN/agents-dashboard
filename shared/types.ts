@@ -454,6 +454,8 @@ export interface RequestGroup {
   workerRuns?: WorkerRunOutcome[];
   /** 主/子智能体对称的报错类型构成（模型按错误类别、工具按工具名；与进程回执失败分开） */
   errorBreakdown?: ErrorAttributionBreakdown | null;
+  /** 行内错误徽标数字（后端统一口径，含工具报错且不重复计 Worker 失败） */
+  rowErrorCount?: number;
 }
 
 export interface ErrorTypeSlice {
@@ -549,6 +551,10 @@ export interface SourceRate {
   cacheReadTokens: number;
   /** 对总速度的贡献（tok/s）；分项之和 = TokenRate.activeTokensPerSec */
   tokensPerSec: number;
+  /** 统一实时口径：该来源窗口内全部请求（含在途）归属的输出 tokens */
+  liveOutputTokens: number;
+  /** 统一实时口径：对 TokenRate.liveTokensPerSec 的贡献，分项之和恒等于主速度 */
+  liveTokensPerSec: number;
   requests: number;
   sessions: number;
 }
@@ -610,6 +616,14 @@ export interface TokenRate {
   estimatedInFlightOutput: number;
   /** 含在途请求的平均并发 */
   estimatedConcurrency: number | null;
+  /** 统一实时口径：窗口内全部主/子请求（含在途）归属的输出 tokens */
+  liveOutputTokens: number;
+  /** 统一实时口径：窗口内全部请求（含在途）的忙碌墙钟并集（毫秒） */
+  liveActiveMs: number;
+  /** 统一实时 Token 速度（tok/s）= liveOutputTokens ÷ (liveActiveMs/1000)，并发叠加 */
+  liveTokensPerSec: number;
+  /** 统一实时口径下的平均并发 */
+  liveConcurrency: number;
 }
 
 /** 单个来源在区间内的总量。不受当前来源筛选影响：侧栏用它横向比较各来源 */

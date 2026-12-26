@@ -483,6 +483,12 @@ pub fn get_token_rate(
             } else {
                 0.0
             },
+            live_output_tokens: acc.output_in.round() as i64,
+            live_tokens_per_sec: if active_secs > 0.0 {
+                acc.output_in / active_secs
+            } else {
+                0.0
+            },
             requests: acc.requests,
             sessions: acc.sessions.len() as i64,
         })
@@ -529,6 +535,18 @@ pub fn get_token_rate(
         estimated_active_tokens_per_sec: None,
         estimated_in_flight_output: 0,
         estimated_concurrency: None,
+        live_output_tokens: output_tokens,
+        live_active_ms: active_ms,
+        live_tokens_per_sec: if active_secs > 0.0 {
+            output_in / active_secs
+        } else {
+            0.0
+        },
+        live_concurrency: if active_ms > 0 {
+            busy_ms_total as f64 / active_ms as f64
+        } else {
+            0.0
+        },
     })
 }
 
@@ -2325,6 +2343,7 @@ pub fn get_request_log_filtered(
                 worker_summary: None,
                 worker_runs: vec![],
                 error_breakdown: None,
+                row_error_count: 0,
             }
         })
         .collect();
@@ -3200,18 +3219,33 @@ fn push_count(map: &mut std::collections::BTreeMap<String, i64>, key: String, n:
     *map.entry(key).or_insert(0) += n;
 }
 
-/// 回填主/子智能体对称的报错类型构成：
-/// - 主模型报错与 `g.requests` 中非子行 `status='error'` 完全同口径（与行内主模型红点数一致）；
-/// - 子模型报错包含 DSH 子 worker（直接查 `dsh_model_usage`，三态视图一致）+ 组内非 DSH 子行；
-/// - 工具报错只统计工具真实返回失败的行（`status='error' AND duration_ms IS NOT NULL`），
-///   排除进程被强杀时未来得及返回结果的未闭合工具（避免与 Worker 进程失败重复计一次）。
+/// 回填主/子智能体对称的报错类型构成，并计算行内红点徽标数字 `row_error_count`：
+/// - 主模型报错与 `g.requests` 中非子行 `status='error'` 同口径（`main_model_errors`）；
+/// - 工具报错统计所有 `status='error'` 工具行（不再要求 `duration_ms IS NOT NULL`：已返回失败但耗时未知的工具同样计入；
+///   用户取消与未返回结果的工具中断在各源索引层已标为 `cancelled`，不会进入工具报错）；
+/// - `error_breakdown` 保留全量子侧外部归属（供悬停卡展示外部协作提示，保持既有结构不变）；
+/// - `row_error_count` 只计当前视图内实际归属到该行的报错，且 Worker 进程失败不与模型/工具错重复相加：
+///   - 主侧 = `main_model_errors + main_tool_errors`；
+///   - 子 DSH：All / Dsh 视图取全部子 DSH worker，其他单源视图仅取 `g.requests` 中实际出现的 `dsh:` 子会话；
+///     若其中 `!w.ok` 失败 worker 数 `dsh_failed > 0` 则取 `dsh_failed`，否则取这些会话的模型错 + 工具错；
+///   - 子非 DSH：当前组内实际出现的非 DSH 子行模型错 + 这些非 DSH 子会话工具错；
+///   - 若合计为 0 但组自身是失败的 DSH worker，兜底置 1（修复自身失败时徽标数字留空）。
 fn enrich_error_breakdown(conn: &Connection, range: &Range, groups: &mut [RequestGroup]) {
     use rusqlite::types::Value as SqlVal;
-    use std::collections::{BTreeMap, HashSet};
+    use rusqlite::OptionalExtension;
+    use std::collections::{BTreeMap, HashMap, HashSet};
 
     if groups.is_empty() {
         return;
     }
+    let scope: String = conn
+        .query_row("SELECT source_filter FROM temp._query_scope LIMIT 1", [], |r| r.get(0))
+        .optional()
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "all".to_string());
+    let count_all_dsh_children = scope == "all" || scope == "dsh";
+
     let has_tool_view: bool = conn
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_temp_master WHERE type='view' AND name='tool_usage_with_session')",
@@ -3256,6 +3290,10 @@ fn enrich_error_breakdown(conn: &Connection, range: &Range, groups: &mut [Reques
         let mut child_model_errors: i64 = 0;
         let mut main_tool_errors: i64 = 0;
         let mut child_tool_errors: i64 = 0;
+        let mut nondsh_model_errors: i64 = 0;
+        let mut nondsh_tool_errors: i64 = 0;
+        let mut dsh_model_by_sid: HashMap<String, i64> = HashMap::new();
+        let mut dsh_tool_by_sid: HashMap<String, i64> = HashMap::new();
 
         let mut non_dsh_child_sids: HashSet<String> = HashSet::new();
         for r in &g.requests {
@@ -3273,6 +3311,7 @@ fn enrich_error_breakdown(conn: &Connection, range: &Range, groups: &mut [Reques
                     );
                     push_count(&mut child_model_map, k.to_string(), n);
                     child_model_errors += n;
+                    nondsh_model_errors += n;
                 }
             } else if r.status == "error" {
                 let n = r.call_count.max(1);
@@ -3300,10 +3339,10 @@ fn enrich_error_breakdown(conn: &Connection, range: &Range, groups: &mut [Reques
             for chunk in child_dsh_sids.chunks(400) {
                 let ph = vec!["?"; chunk.len()].join(",");
                 let sql = format!(
-                    "SELECT COALESCE(error_type,''), COALESCE(error_code,''), COALESCE(context_exceeded,0), COALESCE(error_message,''), COUNT(*)
+                    "SELECT session_id, COALESCE(error_type,''), COALESCE(error_code,''), COALESCE(context_exceeded,0), COALESCE(error_message,''), COUNT(*)
                      FROM dsh_model_usage
                      WHERE status='error' AND session_id IN ({ph})
-                     GROUP BY error_type, error_code, context_exceeded, error_message"
+                     GROUP BY session_id, error_type, error_code, context_exceeded, error_message"
                 );
                 let vals: Vec<SqlVal> = chunk.iter().map(|s| SqlVal::Text(s.clone())).collect();
                 if let Ok(mut st) = conn.prepare(&sql) {
@@ -3311,20 +3350,22 @@ fn enrich_error_breakdown(conn: &Connection, range: &Range, groups: &mut [Reques
                         Ok((
                             r.get::<_, String>(0)?,
                             r.get::<_, String>(1)?,
-                            r.get::<_, i64>(2)?,
-                            r.get::<_, String>(3)?,
-                            r.get::<_, i64>(4)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, i64>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, i64>(5)?,
                         ))
                     }) {
                         for row in rows.flatten() {
                             let k = normalize_model_error_category(
-                                Some(&row.0),
                                 Some(&row.1),
-                                row.2 != 0,
-                                Some(&row.3),
+                                Some(&row.2),
+                                row.3 != 0,
+                                Some(&row.4),
                             );
-                            push_count(&mut child_model_map, k.to_string(), row.4);
-                            child_model_errors += row.4;
+                            push_count(&mut child_model_map, k.to_string(), row.5);
+                            child_model_errors += row.5;
+                            *dsh_model_by_sid.entry(row.0).or_insert(0) += row.5;
                         }
                     }
                 }
@@ -3337,7 +3378,7 @@ fn enrich_error_breakdown(conn: &Connection, range: &Range, groups: &mut [Reques
             let tc = time_cond("", &mut vals);
             let sql = format!(
                 "SELECT tool_name, COUNT(*) FROM tool_usage_with_session
-                 WHERE session_id = ? AND status='error' AND duration_ms IS NOT NULL{tc}
+                 WHERE session_id = ? AND status='error'{tc}
                  GROUP BY tool_name"
             );
             if let Ok(mut st) = conn.prepare(&sql) {
@@ -3359,17 +3400,22 @@ fn enrich_error_breakdown(conn: &Connection, range: &Range, groups: &mut [Reques
                 let mut vals: Vec<SqlVal> = chunk.iter().map(|s| SqlVal::Text(s.clone())).collect();
                 let tc = time_cond("", &mut vals);
                 let sql = format!(
-                    "SELECT tool_name, COUNT(*) FROM dsh_tool_usage
-                     WHERE status='error' AND duration_ms IS NOT NULL AND session_id IN ({ph}){tc}
-                     GROUP BY tool_name"
+                    "SELECT session_id, tool_name, COUNT(*) FROM dsh_tool_usage
+                     WHERE status='error' AND session_id IN ({ph}){tc}
+                     GROUP BY session_id, tool_name"
                 );
                 if let Ok(mut st) = conn.prepare(&sql) {
                     if let Ok(rows) = st.query_map(params_from_iter(vals.iter()), |r| {
-                        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i64>(2)?,
+                        ))
                     }) {
                         for row in rows.flatten() {
-                            push_count(&mut child_tool_map, format!("tool:{}", row.0), row.1);
-                            child_tool_errors += row.1;
+                            push_count(&mut child_tool_map, format!("tool:{}", row.1), row.2);
+                            child_tool_errors += row.2;
+                            *dsh_tool_by_sid.entry(row.0).or_insert(0) += row.2;
                         }
                     }
                 }
@@ -3383,7 +3429,7 @@ fn enrich_error_breakdown(conn: &Connection, range: &Range, groups: &mut [Reques
                 let tc = time_cond("", &mut vals);
                 let sql = format!(
                     "SELECT tool_name, COUNT(*) FROM tool_usage_with_session
-                     WHERE status='error' AND duration_ms IS NOT NULL AND session_id IN ({ph}){tc}
+                     WHERE status='error' AND session_id IN ({ph}){tc}
                      GROUP BY tool_name"
                 );
                 if let Ok(mut st) = conn.prepare(&sql) {
@@ -3393,6 +3439,7 @@ fn enrich_error_breakdown(conn: &Connection, range: &Range, groups: &mut [Reques
                         for row in rows.flatten() {
                             push_count(&mut child_tool_map, format!("tool:{}", row.0), row.1);
                             child_tool_errors += row.1;
+                            nondsh_tool_errors += row.1;
                         }
                     }
                 }
@@ -3417,6 +3464,51 @@ fn enrich_error_breakdown(conn: &Connection, range: &Range, groups: &mut [Reques
                 child_tool_slices: sorted_slices(&child_tool_map),
             });
         }
+
+        // 行内红点徽标数字：只计当前视图内归属到该行的报错，避免单源外部归属提示点亮行内红点
+        let row_dsh_sids: HashSet<String> = if count_all_dsh_children {
+            child_dsh_sids.iter().cloned().collect()
+        } else {
+            g.requests
+                .iter()
+                .filter(|r| {
+                    r.source == "dsh"
+                        && r.session_id != g.session_id
+                        && is_group_child_request(g, r)
+                })
+                .map(|r| r.session_id.trim_start_matches("dsh:").to_string())
+                .collect()
+        };
+        let dsh_failed: i64 = g
+            .worker_runs
+            .iter()
+            .filter(|w| {
+                !w.ok
+                    && w.session_id != g.session_id
+                    && row_dsh_sids.contains(w.session_id.trim_start_matches("dsh:"))
+            })
+            .count() as i64;
+        let dsh_sub_part = if dsh_failed > 0 {
+            dsh_failed
+        } else {
+            row_dsh_sids
+                .iter()
+                .map(|sid| {
+                    dsh_model_by_sid.get(sid).copied().unwrap_or(0)
+                        + dsh_tool_by_sid.get(sid).copied().unwrap_or(0)
+                })
+                .sum::<i64>()
+        };
+        let nondsh_sub_part = nondsh_model_errors + nondsh_tool_errors;
+        let mut row_error_count = main_model_errors + main_tool_errors + dsh_sub_part + nondsh_sub_part;
+        let own_worker_failed = g
+            .worker_runs
+            .iter()
+            .any(|w| w.session_id == g.session_id && !w.ok);
+        if row_error_count == 0 && own_worker_failed {
+            row_error_count = 1;
+        }
+        g.row_error_count = row_error_count;
     }
 }
 

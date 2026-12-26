@@ -310,7 +310,7 @@ function formatLivePhaseLabel(
 
 function subagentPhaseText(s: LiveSubagentStatus): string {
   if (s.phase === "generating") {
-    return s.liveTps > 5 ? `~${Math.round(s.liveTps)} tok/s` : "首字等待";
+    return s.liveTps >= 1 ? `${fmtSpeed(s.liveTps)} tok/s` : "首字等待";
   }
   if (s.phase === "tool") {
     return s.toolName ? `工具 · ${s.toolName}` : "执行工具";
@@ -351,9 +351,9 @@ function SubagentsHintCard({ info }: { info: LiveSessionStatus }) {
       <div className="mt-1.5 flex items-center gap-1.5">
         <span className="text-[20px] font-semibold leading-none tabular-nums">{info.activeSubagents}</span>
         <span className="text-[11px] text-muted-foreground">个运行中</span>
-        {info.liveTps > 5 && (
+        {info.liveTps >= 1 && (
           <span className="ml-auto font-mono text-[11px] font-semibold text-clay tabular-nums">
-            ~{Math.round(info.liveTps)} tok/s
+            {fmtSpeed(info.liveTps)} tok/s
           </span>
         )}
       </div>
@@ -785,6 +785,7 @@ interface SubtaskTimelineItem {
   title: string;
   rows: RequestRow[];
   stats: ReturnType<typeof groupStats>;
+  toolErrors: number;
   sortTime: number;
   liveSub: LiveSubagentStatus | null;
   workerOutcome?: WorkerRunOutcome | null;
@@ -907,8 +908,8 @@ function sessionLiveBanner(info: LiveSessionStatus | null): BreakdownLive | null
         ? formatLivePhaseLabel("tool", info.mainToolName)
         : "实时吞吐";
   const value =
-    info.liveTps > 5
-      ? `~${Math.round(info.liveTps)} tok/s`
+    info.liveTps >= 1
+      ? `${fmtSpeed(info.liveTps)} tok/s`
       : info.isGrace
         ? "等待下一步"
         : info.mainPhase === "tool"
@@ -1006,8 +1007,8 @@ function RequestBreakdown({
       ? {
           label: "流式进行中",
           value:
-            liveTps && liveTps > 5
-              ? `~${Math.round(liveTps)} tok/s`
+            liveTps && liveTps >= 1
+              ? `${fmtSpeed(liveTps)} tok/s`
               : elapsedMs != null
                 ? `已耗时 ${fmtElapsedCompact(elapsedMs)}`
                 : "思考中",
@@ -1108,7 +1109,7 @@ function collapseSlices(rows: AttributionSliceRow[], maxRows = 5): AttributionSl
 /**
  * 报错归属悬停卡：直接复用 BreakdownCard 的原语与排版规范
  * （Legend / Swatch / CompositionBar / StatStrip + border-border/50 发丝线 + 主实色/子斜纹同色透明度梯度，无灰底框）。
- * 主智能体、子智能体各为一个平行单元：标题与大数字 → 本单元构成条 → 本单元类型明细。
+ * 主智能体始终展示；子智能体仅在确有模型/工具报错或 Worker 失败时展示，避免无子任务时出现“子智能体 · 无报错”。
  */
 function ErrorAttributionHintCard({
   mainSource,
@@ -1170,6 +1171,8 @@ function ErrorAttributionHintCard({
     subUnitLabel = "次报错";
   }
 
+  // 子侧完全无报错时不渲染子单元、图例和子侧统计项；无子任务时不再出现“子智能体 · 无报错”
+  const showSubUnit = hasFailedWorkers || subTotal > 0;
   const effSubSource = workerSummary && workerSummary.totalRuns > 0 ? "dsh" : subSource ?? mainSource;
   const mainAllCount = mainRows.reduce((s, r) => s + r.count, 0) || mainTotal || 1;
   const subAllCount = subRows.reduce((s, r) => s + r.count, 0) || subTotal || 1;
@@ -1252,11 +1255,15 @@ function ErrorAttributionHintCard({
     </div>
   );
 
-  const statItems = [
+  const statItems: { label: string; value: string }[] = [
     { label: "主模型报错", value: String(mainModelErr) },
     { label: "主工具报错", value: String(mainToolErr) },
-    { label: "子模型报错", value: String(childModelErr) },
-    { label: "子工具报错", value: String(childToolErr) },
+    ...(showSubUnit
+      ? [
+          { label: "子模型报错", value: String(childModelErr) },
+          { label: "子工具报错", value: String(childToolErr) },
+        ]
+      : []),
   ];
   const okReceipts =
     workerSummary && workerSummary.totalRuns > 0
@@ -1267,16 +1274,18 @@ function ErrorAttributionHintCard({
     <div className="w-full">
       <div className="flex items-center justify-between gap-2">
         <span className="truncate text-[10px] font-medium tracking-[0.04em] text-muted-foreground">报错归属</span>
-        <Legend />
+        {showSubUnit && <Legend />}
       </div>
 
       <div className="mt-1">
         {renderUnit("main", mainSource, "主智能体", mainTotal, "次报错", mainRows, mainAllCount)}
       </div>
 
-      <div className="mt-3 border-t border-border/50 pt-3">
-        {renderUnit("sub", effSubSource, "子智能体", subTotal, subUnitLabel, subRows, subAllCount)}
-      </div>
+      {showSubUnit && (
+        <div className="mt-3 border-t border-border/50 pt-3">
+          {renderUnit("sub", effSubSource, "子智能体", subTotal, subUnitLabel, subRows, subAllCount)}
+        </div>
+      )}
 
       <StatStrip items={statItems} />
 
@@ -1288,7 +1297,7 @@ function ErrorAttributionHintCard({
           </div>
         )}
         {okReceipts != null && `正常回执 ${fmtNumber(okReceipts)} 次 · `}
-        模型 / 工具报错按调用状态计（含全部子任务，重试另计）；Worker 失败按进程退出计，未返回结果的工具中断不计工具报错
+        模型 / 工具报错按调用状态计{showSubUnit ? "（含全部子任务，重试另计）" : "（重试另计）"}；Worker 失败按进程退出计，未返回结果的工具中断不计工具报错
         {hiddenInSingleScope && <div className="mt-0.5">当前单源视图子智能体仅作外部归属提示，未计入行内红点。</div>}
       </div>
     </div>
@@ -1314,6 +1323,9 @@ function buildGroupTimeline(
   const items: GroupTimelineItem[] = [];
   const subOrder: string[] = [];
   const subBuckets = new Map<string, RequestRow[]>();
+
+  const toolErrSum = (list: RequestRow[]) =>
+    list.reduce((sum, r) => sum + (r.tools ?? []).reduce((a, t) => a + t.errors, 0), 0);
 
   g.requests.forEach((r, idx) => {
     if (!isGroupChildRow(g, r)) {
@@ -1363,6 +1375,7 @@ function buildGroupTimeline(
       title,
       rows,
       stats: groupStats(rows),
+      toolErrors: toolErrSum(rows),
       sortTime: first.startedAt,
       liveSub,
       workerOutcome: workerBySid?.get(sid) ?? null,
@@ -1393,6 +1406,7 @@ function buildGroupTimeline(
       title: liveAction,
       rows: [],
       stats: groupStats([]),
+      toolErrors: 0,
       sortTime: Math.max(0, nowMs - sub.elapsedMs),
       liveSub: sub,
       workerOutcome: workerBySid?.get(sub.sessionId) ?? null,
@@ -1727,6 +1741,18 @@ export function RequestLog({
     refetchIntervalInBackground: true,
   });
 
+  // 全视图统一的「并发子智能体」胶囊：单源父视图下补拉全源轻量实时会话快照，
+  // 仅用于 ⑂ 胶囊数量与悬停卡跨源联动显示；行内 Token/速度账本仍读原 liveSummary，不受影响。
+  const isSingleSourceScope = effectiveSource !== "all" && effectiveSource !== "others";
+  const subagentLiveAllQuery = useQuery({
+    queryKey: ["dashboard", "liveSessions", "all", dataScope],
+    queryFn: () => api.liveSessions("all", dataScope),
+    enabled: visible && prefsReady && isSingleSourceScope,
+    refetchInterval:
+      visible && prefsReady && isSingleSourceScope ? Math.min(refreshSec, 5) * 1000 : false,
+    refetchIntervalInBackground: true,
+  });
+
   // 3) Others 5 秒轻量心跳（<0.5ms）：驱动左侧 M2 脉冲胶囊，并在外部调用页签检测到新落账时即刻补拉列表
   const othersSummaryQuery = useQuery({
     queryKey: [
@@ -1953,6 +1979,17 @@ export function RequestLog({
     }
     return map;
   }, [liveSummary]);
+
+  // 「并发子智能体」胶囊专用实时映射：单源视图下优先取全源快照里已跨源归并到父根的状态（含 DSH 子智能体），
+  // 全源首帧未返回前回退当前源实时状态，避免胶囊闪烁。
+  const subagentLiveByRoot = useMemo(() => {
+    if (!isSingleSourceScope) return liveByRoot;
+    const map = new Map(liveByRoot);
+    for (const s of subagentLiveAllQuery.data?.sessions ?? []) {
+      map.set(s.rootSessionId, s);
+    }
+    return map;
+  }, [isSingleSourceScope, liveByRoot, subagentLiveAllQuery.data]);
 
   const groups: RequestGroup[] = useMemo(() => {
     const pages = query.data?.pages ?? [];
@@ -2564,12 +2601,10 @@ export function RequestLog({
               const open = expanded.has(g.sessionId);
               const s = groupStats(g.requests);
               const workerSummary = g.workerSummary ?? null;
-              const failedWorkerRuns = workerSummary?.failedRuns ?? 0;
               const workerBySid = new Map((g.workerRuns ?? []).map((w) => [w.sessionId, w]));
               const ownWorkerOutcome = g.source === "dsh" ? workerBySid.get(g.sessionId) ?? null : null;
-              const hiddenWorkerChildren = (g.delegatedChildren?.length ?? 0) > 0;
+              const hiddenWorkerChildren = isSingleSourceScope && (g.delegatedChildren?.length ?? 0) > 0;
               const ownWorkerFailed = Boolean(ownWorkerOutcome && !ownWorkerOutcome.ok);
-              const errBadgeNum = s.errors > 0 ? s.errors : failedWorkerRuns;
               const first = g.requests[0];
               const srcColor = sourceColorVar(g.source);
               const liveInfo = liveByRoot.get(g.sessionId) ?? null;
@@ -2577,6 +2612,9 @@ export function RequestLog({
               const isLive = Boolean(liveInfo) || hasRunningRow;
               const liveTps = liveInfo?.liveTps ?? 0;
               const activeSubCount = liveInfo?.activeSubagents ?? 0;
+              // 并发子智能体胶囊专用跨源联动状态（含跨源 DSH 在跑子智能体），不改变行内统计口径
+              const subLiveInfo = subagentLiveByRoot.get(g.sessionId) ?? liveInfo;
+              const subActiveCount = subLiveInfo?.activeSubagents ?? 0;
               const gKey = `g:${g.sessionId}`;
               const gTokens = s.input + s.output;
               const gDeltas = flyingDeltas[gKey];
@@ -2998,8 +3036,8 @@ export function RequestLog({
                                     : ""
                                 }${
                                   isLive
-                                    ? liveTps > 5
-                                      ? `\n实时吞吐：~${Math.round(liveTps)} tok/s`
+                                    ? liveTps >= 1
+                                      ? `\n实时吞吐：${fmtSpeed(liveTps)} tok/s`
                                       : `\n状态：${formatLivePhaseLabel(liveInfo?.mainPhase, liveInfo?.mainToolName, activeSubCount)}`
                                     : ""
                                 }`
@@ -3039,60 +3077,29 @@ export function RequestLog({
                             <span>由 {sourceLabel(g.delegatedFrom.source)} 派发</span>
                           </button>
                         )}
-                        {/* 单源父视图（如「仅 Antigravity」）：只读外部协作提示标（0 混入统计），点击对称跳转「全部」 */}
-                        {g.delegatedChildren && g.delegatedChildren.length > 0 && (
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onSwitchToAllCollab?.(g.sessionId);
-                            }}
-                            title={`此对话含 ${g.delegatedChildren
-                              .map((c) => `${c.sessions} 次 ${sourceLabel(c.source)} 协作`)
-                              .join("、")}（未计入本单源统计）\n点击切回「全部」查看完整多 Agent 协作`}
-                            className="inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-px font-mono text-[10px] font-medium tabular-nums transition-opacity hover:opacity-85"
-                            style={{
-                              background:
-                                sourceMeta(g.delegatedChildren[0].source)?.softVar ??
-                                "var(--cds-alpha-2)",
-                              color:
-                                sourceMeta(g.delegatedChildren[0].source)?.textVar ??
-                                "var(--cds-text-secondary)",
-                            }}
-                          >
-                            <span>
-                              ↗{" "}
-                              {g.delegatedChildren
-                                .map((c) => `${c.sessions} ${sourceLabel(c.source)}`)
-                                .join(" · ")}
-                            </span>
-                          </button>
-                        )}
-                        {activeSubCount > 0 && liveInfo && (
+                        {/* 全视图统一使用 ⑂ 在跑子智能体胶囊（含跨源 DSH），不再另显 ↗ N DSH 蓝胶囊 */}
+                        {subActiveCount > 0 && subLiveInfo && (
                           <Hint
                             className="w-[316px]"
                             openDelay={140}
-                            content={<SubagentsHintCard info={liveInfo} />}
+                            content={<SubagentsHintCard info={subLiveInfo} />}
                           >
                             <span
-                              onClick={(e) => e.stopPropagation()}
-                              className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-clay/14 px-1.5 py-px font-mono text-[10px] font-medium text-clay tabular-nums"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                if (isSingleSourceScope) onSwitchToAllCollab?.(g.sessionId);
+                              }}
+                              className={cn(
+                                "inline-flex shrink-0 items-center gap-0.5 rounded-full bg-clay/14 px-1.5 py-px font-mono text-[10px] font-medium text-clay tabular-nums",
+                                isSingleSourceScope && "cursor-pointer",
+                              )}
                             >
                               <GitBranch size={10} />
-                              <span>{activeSubCount}</span>
+                              <span>{subActiveCount}</span>
                             </span>
                           </Hint>
                         )}
-                        <Hint
-                          className={BREAKDOWN_CARD_CLASS}
-                          openDelay={160}
-                          content={<GroupBreakdown g={g} metric="calls" />}
-                        >
-                          <span className="shrink-0 rounded-full bg-accent px-1.5 py-0.5 text-[10px] text-muted-foreground tabular-nums transition-colors hover:text-foreground">
-                            {fmtNumber(s.calls)}
-                          </span>
-                        </Hint>
-                        {(s.errors > 0 || failedWorkerRuns > 0 || ownWorkerFailed) && (
+                        {(g.rowErrorCount ?? 0) > 0 && (
                           <Hint
                             className={cn(BREAKDOWN_CARD_CLASS, "w-[360px]")}
                             openDelay={120}
@@ -3118,10 +3125,19 @@ export function RequestLog({
                               onClick={(e) => e.stopPropagation()}
                             >
                               <StatusDot kind="error" />
-                              {errBadgeNum > 0 ? errBadgeNum : null}
+                              {g.rowErrorCount ?? 0}
                             </span>
                           </Hint>
                         )}
+                        <Hint
+                          className={BREAKDOWN_CARD_CLASS}
+                          openDelay={160}
+                          content={<GroupBreakdown g={g} metric="calls" />}
+                        >
+                          <span className="shrink-0 rounded-full bg-accent px-1.5 py-0.5 text-[10px] text-muted-foreground tabular-nums transition-colors hover:text-foreground">
+                            {fmtNumber(s.calls)}
+                          </span>
+                        </Hint>
                       </div>
                     </td>
                     {showTime && (
@@ -3375,12 +3391,16 @@ export function RequestLog({
                                   />
                                 ) : (
                                   <StatusDot
-                                    kind={subWorkerFailed || item.stats.errors > 0 ? "error" : "completed"}
+                                    kind={
+                                      subWorkerFailed || item.stats.errors > 0 || item.toolErrors > 0
+                                        ? "error"
+                                        : "completed"
+                                    }
                                     title={
                                       subWorkerFailed
                                         ? `Worker 失败：${workerFailureLabel(subOutcome)}`
-                                        : item.stats.errors > 0
-                                          ? "含失败步骤"
+                                        : item.stats.errors > 0 || item.toolErrors > 0
+                                          ? `含失败：模型 ${item.stats.errors} 条、工具 ${item.toolErrors} 次`
                                           : "子智能体已完成"
                                     }
                                   />
@@ -3448,13 +3468,13 @@ export function RequestLog({
                                     {fmtNumber(item.stats.calls)} 步
                                   </span>
                                 )}
-                                {item.stats.errors > 0 && (
+                                {item.stats.errors + item.toolErrors > 0 && (
                                   <span
                                     className="inline-flex shrink-0 items-center gap-1 text-[10px] text-danger tabular-nums"
-                                    title={`该子智能体内部失败模型请求 ${item.stats.errors} 条`}
+                                    title={`该子智能体内部失败模型请求 ${item.stats.errors} 条、失败工具调用 ${item.toolErrors} 次`}
                                   >
                                     <StatusDot kind="error" />
-                                    {item.stats.errors}
+                                    {item.stats.errors + item.toolErrors}
                                   </span>
                                 )}
                               </div>
@@ -3581,8 +3601,8 @@ export function RequestLog({
                                 >
                                   <div className="flex flex-col items-end leading-tight">
                                     <span>
-                                      {subIsLive && subLiveTps > 5
-                                        ? `~${Math.round(subLiveTps)}`
+                                      {subIsLive && subLiveTps >= 1
+                                        ? fmtSpeed(subLiveTps)
                                         : fmtSpeed(item.stats.speed)}
                                     </span>
                                     <span className="text-[10px] text-muted-foreground">

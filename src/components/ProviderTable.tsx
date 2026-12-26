@@ -1,4 +1,5 @@
 import { Fragment, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { useQuery } from "@tanstack/react-query";
 import type {
   ModelStat,
   ProjectStat,
@@ -6,6 +7,8 @@ import type {
   ProviderStat,
   SourceFilter,
 } from "../../shared/types";
+import { api } from "../api";
+import { dashboardKeys } from "../data/dashboard";
 import {
   fmtNumber,
   fmtShare,
@@ -13,6 +16,7 @@ import {
   fmtTokens,
   isCnyCurrency,
   moneyRate,
+  setUsdCnyRate,
 } from "../format";
 import {
   aggregateProjectModels,
@@ -30,6 +34,8 @@ import { StatBadge } from "./ui/stat-badge";
 import { SourceDot, SourceDotStack } from "./SourceBadge";
 import { barScale, HitRatePill, MiniBar, StackBar, TtftPill } from "./ui/data-viz";
 import { Hint } from "./ui/hint";
+import { ModelPricingHintCard } from "./ModelPricingHintCard";
+import { BREAKDOWN_CARD_CLASS } from "./request-log/BreakdownCard";
 import {
   EmptyDash,
   HIT_RATE_HINT,
@@ -67,7 +73,7 @@ const HEAD_LABEL: Record<Dim, string> = {
 
 const MODEL_MODES: { value: BreakdownModelMode; label: string; title: string }[] = [
   { value: "raw", label: "不聚合", title: "按各 Agent 下的原始调用模型名逐行展示" },
-  { value: "grouped", label: "聚合模型", title: "跨 Agent 与不同调用名变体合并同种模型，指上聚合数字或 Tokens 查看明细" },
+  { value: "grouped", label: "聚合模型", title: "跨 Agent 与不同调用名变体合并同种模型，指上模型名称查看定价规则，指上聚合数字或 Tokens 查看聚合明细" },
 ];
 
 const PROVIDER_MODES: { value: BreakdownProviderMode; label: string; title: string }[] = [
@@ -703,6 +709,15 @@ export function ProviderTable({
   const [sortDir, setSortDir] = useState<"asc" | "desc">("desc");
   const hostRef = useRef<HTMLDivElement>(null);
   const [containerW, setContainerW] = useState(960);
+  const { data: pricingCfg } = useQuery({
+    queryKey: dashboardKeys.pricing,
+    queryFn: api.pricing,
+    staleTime: 60_000,
+  });
+
+  useEffect(() => {
+    if (pricingCfg) setUsdCnyRate(pricingCfg.usdCnyRate);
+  }, [pricingCfg]);
 
   const modelMode = controlledModelMode ?? internalModelMode;
   const providerMode = controlledProviderMode ?? internalProviderMode;
@@ -1115,7 +1130,7 @@ export function ProviderTable({
       : isExpandableDim
         ? "点击供应商行展开模型明细 · 指上聚合数字或 Tokens 查看明细"
         : modelMode === "grouped"
-          ? "指上聚合数字或 Tokens 查看聚合前模型明细 · 点击列头排序"
+          ? "指上模型名称查看定价规则 · 指上聚合数字或 Tokens 查看明细 · 点击列头排序"
           : "点击列头排序 · 悬停表头查看指标口径";
 
   return (
@@ -1225,7 +1240,7 @@ export function ProviderTable({
                       "min-w-0 truncate font-medium",
                       dim !== "project" && "font-mono text-[11.5px]",
                     )}
-                    title={hasMergedPreAgg || showRawChildBadge ? undefined : r.title}
+                    title={dim === "model" || hasMergedPreAgg || showRawChildBadge ? undefined : r.title}
                   >
                     {r.label}
                   </span>
@@ -1238,6 +1253,49 @@ export function ProviderTable({
                     <span className="shrink-0 rounded-full bg-accent px-1.5 py-px text-[10px] tabular-nums text-muted-foreground transition-colors group-hover/agg:bg-foreground/15 group-hover/agg:text-foreground">
                       {r.children.length}
                     </span>
+                  )}
+                </span>
+              );
+
+              // 模型行首列：名称与聚合数字拆成两个并列 Hint（不嵌套）——
+              // 指模型名称弹定价规则卡，指旁边的聚合数字徽标弹回原来的聚合明细列表 PreAggListCard。
+              const modelLabelAndBadge = (
+                <span className="group/agg inline-flex min-w-0 items-center gap-1.5">
+                  <Hint
+                    side="bottom"
+                    align="start"
+                    openDelay={150}
+                    className={cn(BREAKDOWN_CARD_CLASS, "w-[400px]")}
+                    content={
+                      <ModelPricingHintCard
+                        label={r.label}
+                        rawModelIds={r.rawModelIds && r.rawModelIds.length > 0 ? r.rawModelIds : [r.label]}
+                        pricing={pricingCfg}
+                        onOpenPricing={onOpenPricing}
+                      />
+                    }
+                  >
+                    <span className="min-w-0 truncate font-medium font-mono text-[11.5px]">{r.label}</span>
+                  </Hint>
+                  {hasMergedPreAgg && r.preAggItems && (
+                    <Hint
+                      side="bottom"
+                      align="start"
+                      openDelay={150}
+                      className="w-max min-w-[380px] max-w-[min(560px,calc(100vw-32px))]"
+                      content={
+                        <PreAggListCard
+                          heading={r.preAggKind ?? "同种模型聚合"}
+                          label={r.label}
+                          total={r.total}
+                          items={r.preAggItems}
+                        />
+                      }
+                    >
+                      <span className="shrink-0 rounded-full bg-accent px-1.5 py-px text-[10px] tabular-nums text-muted-foreground transition-colors hover:bg-foreground/15 hover:text-foreground">
+                        {r.preAggItems.length}
+                      </span>
+                    </Hint>
                   )}
                 </span>
               );
@@ -1289,7 +1347,9 @@ export function ProviderTable({
                           />
                         )}
 
-                        {hasMergedPreAgg && r.preAggItems ? (
+                        {dim === "model" ? (
+                          modelLabelAndBadge
+                        ) : hasMergedPreAgg && r.preAggItems ? (
                           <Hint
                             side="bottom"
                             align="start"
@@ -1444,16 +1504,43 @@ export function ProviderTable({
 
                       const childLabelAndBadge = (
                         <span className="group/cagg inline-flex min-w-0 items-center gap-1.5">
-                          <span
-                            className="min-w-0 truncate font-mono text-[11px] text-muted-foreground"
-                            title={childHasMerged ? undefined : c.title}
+                          <Hint
+                            side="bottom"
+                            align="start"
+                            openDelay={150}
+                            className={cn(BREAKDOWN_CARD_CLASS, "w-[400px]")}
+                            content={
+                              <ModelPricingHintCard
+                                label={c.label}
+                                rawModelIds={c.rawModelIds && c.rawModelIds.length > 0 ? c.rawModelIds : [c.label]}
+                                pricing={pricingCfg}
+                                onOpenPricing={onOpenPricing}
+                              />
+                            }
                           >
-                            {c.label}
-                          </span>
-                          {childHasMerged && c.preAggItems && (
-                            <span className="shrink-0 rounded-full bg-accent px-1 py-px text-[9.5px] tabular-nums text-muted-foreground transition-colors group-hover/cagg:bg-foreground/15 group-hover/cagg:text-foreground">
-                              {c.preAggItems.length}
+                            <span className="min-w-0 truncate font-mono text-[11px] text-muted-foreground">
+                              {c.label}
                             </span>
+                          </Hint>
+                          {childHasMerged && c.preAggItems && (
+                            <Hint
+                              side="bottom"
+                              align="start"
+                              openDelay={150}
+                              className="w-max min-w-[380px] max-w-[min(560px,calc(100vw-32px))]"
+                              content={
+                                <PreAggListCard
+                                  heading={c.preAggKind ?? "同种模型聚合"}
+                                  label={c.label}
+                                  total={c.total}
+                                  items={c.preAggItems}
+                                />
+                              }
+                            >
+                              <span className="shrink-0 rounded-full bg-accent px-1 py-px text-[9.5px] tabular-nums text-muted-foreground transition-colors hover:bg-foreground/15 hover:text-foreground">
+                                {c.preAggItems.length}
+                              </span>
+                            </Hint>
                           )}
                         </span>
                       );
@@ -1493,26 +1580,7 @@ export function ProviderTable({
                                 </span>
                               ) : null}
 
-                              {childHasMerged && c.preAggItems ? (
-                                <Hint
-                                  side="bottom"
-                                  align="start"
-                                  openDelay={150}
-                                  className="w-max min-w-[380px] max-w-[min(560px,calc(100vw-32px))]"
-                                  content={
-                                    <PreAggListCard
-                                      heading={c.preAggKind ?? "同种模型聚合"}
-                                      label={c.label}
-                                      total={c.total}
-                                      items={c.preAggItems}
-                                    />
-                                  }
-                                >
-                                  {childLabelAndBadge}
-                                </Hint>
-                              ) : (
-                                childLabelAndBadge
-                              )}
+                              {childLabelAndBadge}
 
                               {c.priced === false && (
                                 onOpenPricing ? (

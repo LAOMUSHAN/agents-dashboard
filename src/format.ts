@@ -83,6 +83,14 @@ export function fmtCostSplit(usd: number | null | undefined, cny: number | null 
   return `¥${amount(c)} · $${amount(u)}`;
 }
 
+/**
+ * 统一折算成人民币后的合计数字（不带货币符号）：美元部分按当前汇率折算后与人民币部分相加。
+ * 与 fmtCostSplit（人民币/美元各自独立分账、不折算相加）口径不同。
+ */
+export function fmtCnyTotalPlain(usd: number | null | undefined, cny: number | null | undefined): string {
+  return amount((cny ?? 0) + (usd ?? 0) * moneyRate());
+}
+
 /** 金额的整数位数（0.xx 记 1 位） */
 function integerDigits(v: number): number {
   return Math.max(1, Math.trunc(Math.abs(v)).toString().length);

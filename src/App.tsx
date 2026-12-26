@@ -72,7 +72,6 @@ const REFRESH_DROPDOWN_OPTIONS: DropdownOption<number>[] = REFRESH_OPTIONS.map((
 }));
 
 const RATE_WINDOW_KEY = "rateWindowMode";
-const INFLIGHT_EST_KEY = "includeInFlightEst";
 const SHOW_LOG_TIME_KEY = "showRequestLogTime";
 
 function getInitialShowRequestLogTime(): boolean {
@@ -87,10 +86,6 @@ function parseRateWindowMode(v: unknown): RateWindowMode | null {
 
 function getInitialRateWindowMode(): RateWindowMode {
   return parseRateWindowMode(localStorage.getItem(RATE_WINDOW_KEY)) ?? "auto";
-}
-
-function getInitialIncludeInFlightEst(): boolean {
-  return localStorage.getItem(INFLIGHT_EST_KEY) === "1";
 }
 
 function getRefreshSec(): number {
@@ -170,9 +165,6 @@ export default function App() {
   const { range, hydrateRange } = rangeState;
   const [refreshSec, setRefreshSecState] = useState<number>(getRefreshSec);
   const [rateWindowMode, setRateWindowModeState] = useState<RateWindowMode>(getInitialRateWindowMode);
-  const [includeInFlightEst, setIncludeInFlightEstState] = useState<boolean>(
-    getInitialIncludeInFlightEst,
-  );
   const [showRequestLogTime, setShowRequestLogTimeState] = useState<boolean>(
     getInitialShowRequestLogTime,
   );
@@ -362,12 +354,6 @@ export default function App() {
     savePrefs({ rateWindowMode: mode });
   };
 
-  const setIncludeInFlightEst = (next: boolean) => {
-    localStorage.setItem(INFLIGHT_EST_KEY, next ? "1" : "0");
-    setIncludeInFlightEstState(next);
-    savePrefs({ includeInFlightEst: next });
-  };
-
   const setShowRequestLogTime = (next: boolean) => {
     localStorage.setItem(SHOW_LOG_TIME_KEY, next ? "1" : "0");
     setShowRequestLogTimeState(next);
@@ -425,10 +411,6 @@ export default function App() {
         if (rwm !== null) {
           localStorage.setItem(RATE_WINDOW_KEY, String(rwm));
           setRateWindowModeState(rwm);
-        }
-        if (typeof prefs.includeInFlightEst === "boolean") {
-          localStorage.setItem(INFLIGHT_EST_KEY, prefs.includeInFlightEst ? "1" : "0");
-          setIncludeInFlightEstState(prefs.includeInFlightEst);
         }
         if (typeof prefs.showRequestLogTime === "boolean") {
           localStorage.setItem(SHOW_LOG_TIME_KEY, prefs.showRequestLogTime ? "1" : "0");
@@ -660,8 +642,6 @@ export default function App() {
             rateIntervalSec={live.intervalSec}
             rateWindowMode={rateWindowMode}
             onRateWindowModeChange={setRateWindowMode}
-            includeInFlightEst={includeInFlightEst}
-            onIncludeInFlightEstChange={setIncludeInFlightEst}
             scope={committedSource}
             dataScope={committedDataScope}
             sources={sources}

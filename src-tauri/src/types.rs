@@ -695,6 +695,9 @@ pub struct RequestGroup {
     /// 主/子智能体报错类型构成（模型报错按错误类别、工具报错按工具名；不含进程回执失败次数，避免与模型步中断重复计）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_breakdown: Option<ErrorAttributionBreakdown>,
+    /// 行内红点徽标数字（后端统一口径：主模型+主工具+计入行内的子侧报错，Worker 失败不重复计）
+    #[serde(default)]
+    pub row_error_count: i64,
 }
 
 /// 报错类型构成中的一类（模型类 key 为归一化错误类别；工具类 key 为 `tool:<工具名>`）
@@ -880,6 +883,10 @@ pub struct SourceRate {
     pub cache_read_tokens: i64,
     /// 对总速度的贡献（tok/s）；分项之和 = `TokenRate::active_tokens_per_sec`
     pub tokens_per_sec: f64,
+    /// 统一实时口径：该来源窗口内全部请求（含在途）归属的输出 tokens
+    pub live_output_tokens: i64,
+    /// 统一实时口径：该来源对 `TokenRate::live_tokens_per_sec` 的贡献（分项之和恒等于主速度）
+    pub live_tokens_per_sec: f64,
     pub requests: i64,
     pub sessions: i64,
 }
@@ -947,6 +954,15 @@ pub struct TokenRate {
     pub estimated_in_flight_output: i64,
     /// 含在途请求的平均并发；无在途请求时为 None
     pub estimated_concurrency: Option<f64>,
+    /// 统一实时口径主字段：窗口内全部主/子请求（含在途）归属的输出 tokens
+    pub live_output_tokens: i64,
+    /// 统一实时口径：窗口内全部请求（含在途）的忙碌墙钟并集（毫秒）
+    pub live_active_ms: i64,
+    /// 统一实时 Token 速度（tok/s）= live_output_tokens ÷ (live_active_ms/1000)，并发叠加；
+    /// 顶栏主数字、来源分项、请求日志实时吞吐统一消费这一口径
+    pub live_tokens_per_sec: f64,
+    /// 统一实时口径下的平均并发 = Σ窗口内活跃时长 ÷ live_active_ms
+    pub live_concurrency: f64,
 }
 
 /// 单个来源在区间内的总量。**不受当前来源筛选影响**：侧栏用它横向比较各来源，

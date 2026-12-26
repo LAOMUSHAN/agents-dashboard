@@ -92,8 +92,7 @@ export function Delta({
       )}
       title={mode === "pp" ? "与区间上半段相比的百分点变化" : "与区间上半段相比"}
     >
-      {up ? "▲" : "▼"} {Math.abs(value).toFixed(1)}
-      {mode === "pp" ? "pp" : "%"}
+      {up ? "▲" : "▼"} {Math.abs(value).toFixed(1)}%
     </span>
   );
 }

@@ -185,7 +185,21 @@ impl MimoIndexer {
         self.init_schema(&mut conn, full)?;
         self.last_run = Some(Instant::now());
 
-        if !full {
+        // 工具判错口径升级：不 bump SCHEMA_VERSION、不清历史总账，仅跳过 stamp 早退并走原按会话替换路径
+        let tool_status_migrated = if full {
+            true
+        } else {
+            conn.query_row(
+                "SELECT value FROM mimo_meta WHERE key = 'tool_status_version'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .as_deref()
+                != Some("1")
+        };
+
+        if !full && !tool_status_migrated {
             let prev: Option<String> = conn
                 .query_row("SELECT value FROM mimo_meta WHERE key = 'source_stamp'", [], |r| r.get(0))
                 .optional()?;
@@ -289,6 +303,7 @@ impl MimoIndexer {
             ("schema_version", SCHEMA_VERSION.to_string()),
             ("source_stamp", stamp.clone()),
             ("last_indexed_at", now_ms().to_string()),
+            ("tool_status_version", "1".to_string()),
         ] {
             tx.execute(
                 "INSERT INTO mimo_meta(key, value) VALUES(?1, ?2)
@@ -432,6 +447,28 @@ pub fn ensure_tables(conn: &Connection) -> Result<(), AppError> {
         [],
     );
     Ok(())
+}
+
+/// MiMo 工具状态统一映射：state.status 为 completed 但 metadata.exit != 0（兼容 exitCode/exit_code）判为 error；
+/// 用户取消优先判 cancelled（不受非零退出码干扰），进行中保持 running。
+fn mimo_tool_status(v: &Value) -> String {
+    let raw_status = v
+        .pointer("/state/status")
+        .and_then(Value::as_str)
+        .unwrap_or("completed");
+    let meta_exit = v
+        .pointer("/state/metadata/exit")
+        .and_then(Value::as_i64)
+        .or_else(|| v.pointer("/state/metadata/exitCode").and_then(Value::as_i64))
+        .or_else(|| v.pointer("/state/metadata/exit_code").and_then(Value::as_i64));
+    match raw_status {
+        "error" => "error",
+        "cancelled" | "aborted" => "cancelled",
+        "pending" | "running" | "in_progress" => "running",
+        _ if meta_exit.is_some_and(|c| c != 0) => "error",
+        _ => "completed",
+    }
+    .to_string()
 }
 
 fn has_column(conn: &Connection, table: &str, col: &str) -> bool {
@@ -608,17 +645,7 @@ fn read_mimo_source(
                         .and_then(Value::as_str)
                         .unwrap_or("unknown")
                         .to_string();
-                    let raw_status = v
-                        .pointer("/state/status")
-                        .and_then(Value::as_str)
-                        .unwrap_or("completed");
-                    let status = match raw_status {
-                        "error" => "error",
-                        "cancelled" | "aborted" => "cancelled",
-                        "pending" | "running" | "in_progress" => "running",
-                        _ => "completed",
-                    }
-                    .to_string();
+                    let status = mimo_tool_status(&v);
                     let start = v.pointer("/state/time/start").and_then(Value::as_i64);
                     let end = v.pointer("/state/time/end").and_then(Value::as_i64);
                     let started_at = start.unwrap_or(ptc);
@@ -1071,5 +1098,46 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+#[cfg(test)]
+mod tool_status_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn metadata_exit_nonzero_maps_to_error_except_cancelled_and_running() {
+        assert_eq!(
+            mimo_tool_status(&json!({"type":"tool","state":{"status":"completed","metadata":{"exit":1}}})),
+            "error"
+        );
+        assert_eq!(
+            mimo_tool_status(&json!({"type":"tool","state":{"status":"completed","metadata":{"exitCode":2}}})),
+            "error"
+        );
+        assert_eq!(
+            mimo_tool_status(&json!({"type":"tool","state":{"status":"completed","metadata":{"exit_code":-1}}})),
+            "error"
+        );
+        assert_eq!(
+            mimo_tool_status(&json!({"type":"tool","state":{"status":"completed","metadata":{"exit":0}}})),
+            "completed"
+        );
+        assert_eq!(
+            mimo_tool_status(&json!({"type":"tool","state":{"status":"completed","metadata":{"exit":null}}})),
+            "completed"
+        );
+        assert_eq!(
+            mimo_tool_status(&json!({"type":"tool","state":{"status":"cancelled","metadata":{"exit":1}}})),
+            "cancelled"
+        );
+        assert_eq!(
+            mimo_tool_status(&json!({"type":"tool","state":{"status":"running","metadata":{"exit":1}}})),
+            "running"
+        );
+        assert_eq!(
+            mimo_tool_status(&json!({"type":"tool","state":{"status":"error"}})),
+            "error"
+        );
     }
 }

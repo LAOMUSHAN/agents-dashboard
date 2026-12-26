@@ -85,6 +85,7 @@ struct ModelRow {
 
 struct ToolRow {
     id: String,
+    session_id: String,
     tool_name: String,
     status: String,
     started_at: i64,
@@ -155,6 +156,10 @@ impl ZcodeHistoryIndexer {
         let orig_tool_done: bool = self.meta_i64(&conn, "tool_done")? != 0;
 
         let zcode = open_zcode_ro(&self.zcode_path)?;
+        // 一次性无损回填旧历史工具行的 session_id 与 duration_ms（不动水位与历史总账）
+        if backfill_tool_session_ids(&mut conn, &zcode)? {
+            self.data_version += 1;
+        }
         // 实时 model_usage 的起点：只索引早于它的部分，避免与实时行重复。
         let live_start: i64 = zcode
             .query_row("SELECT MIN(started_at) FROM model_usage", [], |r| {
@@ -222,12 +227,12 @@ impl ZcodeHistoryIndexer {
             if !tools.is_empty() {
                 let mut stmt = tx.prepare(
                     "INSERT OR REPLACE INTO zcode_history_tool_usage
-                     (id,tool_name,status,started_at,duration_ms)
-                     VALUES(?1,?2,?3,?4,?5)",
+                     (id,session_id,tool_name,status,started_at,duration_ms)
+                     VALUES(?1,?2,?3,?4,?5,?6)",
                 )?;
                 for t in &tools {
                     stmt.execute(params![
-                        t.id, t.tool_name, t.status, t.started_at, t.duration_ms
+                        t.id, t.session_id, t.tool_name, t.status, t.started_at, t.duration_ms
                     ])?;
                 }
             }
@@ -470,7 +475,8 @@ fn read_tool_batch(
                     COALESCE(json_extract(data,'$.tool'), 'unknown'),
                     json_extract(data,'$.state.status'),
                     json_extract(data,'$.state.time.start'),
-                    json_extract(data,'$.state.time.end')
+                    json_extract(data,'$.state.time.end'),
+                    COALESCE(session_id, '')
              FROM part
              WHERE rowid > ?1 AND rowid <= ?2 AND time_created < ?3
                AND json_extract(data,'$.type') = 'tool'
@@ -490,9 +496,11 @@ fn read_tool_batch(
         .to_string();
         let start: Option<i64> = r.get(5)?;
         let end: Option<i64> = r.get(6)?;
-        let duration = end.zip(start).and_then(|(e, s)| if e > s { Some(e - s) } else { None });
+        let duration = end.zip(start).and_then(|(e, s)| if e >= s { Some(e - s) } else { None });
+        let session_id: String = r.get(7)?;
         rows.push(ToolRow {
             id: format!("zh:tool:{part_id}"),
+            session_id,
             tool_name: r.get::<_, Option<String>>(3)?.unwrap_or_else(|| "unknown".to_string()),
             status,
             started_at: time_created,
@@ -560,6 +568,7 @@ pub fn ensure_tables(conn: &Connection) -> Result<(), AppError> {
          CREATE INDEX IF NOT EXISTS idx_zh_mu_model ON zcode_history_model_usage(model_id);
          CREATE TABLE IF NOT EXISTS zcode_history_tool_usage (
             id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL DEFAULT '',
             tool_name TEXT NOT NULL,
             status TEXT NOT NULL,
             started_at INTEGER NOT NULL,
@@ -567,7 +576,141 @@ pub fn ensure_tables(conn: &Connection) -> Result<(), AppError> {
          );
          CREATE INDEX IF NOT EXISTS idx_zh_tool_started ON zcode_history_tool_usage(started_at);",
     )?;
+    // 兼容已存在的旧表：先补列再建索引（不 bump SCHEMA_VERSION、不清历史总账）
+    for attempt in 0..5 {
+        if table_has_col(conn, "zcode_history_tool_usage", "session_id") {
+            break;
+        }
+        if let Err(e) = conn.execute(
+            "ALTER TABLE zcode_history_tool_usage ADD COLUMN session_id TEXT NOT NULL DEFAULT ''",
+            [],
+        ) {
+            if table_has_col(conn, "zcode_history_tool_usage", "session_id") {
+                break;
+            }
+            if attempt == 4 {
+                return Err(e.into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+    }
+    for attempt in 0..5 {
+        match conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_zh_tool_session ON zcode_history_tool_usage(session_id, started_at)",
+            [],
+        ) {
+            Ok(_) => break,
+            Err(_) if attempt < 4 => {
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
     Ok(())
+}
+
+fn table_has_col(conn: &Connection, table: &str, col: &str) -> bool {
+    if let Ok(mut st) = conn.prepare(&format!("PRAGMA table_info(\"{table}\")")) {
+        if let Ok(rows) = st.query_map([], |r| r.get::<_, String>(1)) {
+            for c in rows.flatten() {
+                if c == col {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// 一次性无损回填既有历史工具行的 session_id 与 duration_ms（按索引 rowid 游标分批，可跨进程续跑）。
+/// 上游已删除的 part 查不到时直接跳过并推进游标，不会反复重扫；全部扫描完写入 tool_session_version='1'。
+fn backfill_tool_session_ids(conn: &mut Connection, zcode: &Connection) -> Result<bool, AppError> {
+    let done: Option<String> = conn
+        .query_row(
+            "SELECT value FROM zcode_history_meta WHERE key='tool_session_version'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if done.as_deref() == Some("1") {
+        return Ok(false);
+    }
+    let mut cursor: i64 = conn
+        .query_row(
+            "SELECT CAST(value AS INTEGER) FROM zcode_history_meta WHERE key='tool_backfill_rowid'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(0);
+    let mut changed_any = false;
+    loop {
+        let batch: Vec<(i64, String)> = {
+            let mut st = conn.prepare(
+                "SELECT rowid, id FROM zcode_history_tool_usage WHERE rowid > ?1 ORDER BY rowid LIMIT 5000",
+            )?;
+            let rows = st.query_map(params![cursor], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        if batch.is_empty() {
+            let tx = conn.transaction()?;
+            tx.execute(
+                "INSERT INTO zcode_history_meta(key,value) VALUES('tool_session_version','1')
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [],
+            )?;
+            tx.execute("DELETE FROM zcode_history_meta WHERE key='tool_backfill_rowid'", [])?;
+            tx.commit()?;
+            break;
+        }
+        let mut part_ids: Vec<&str> = Vec::with_capacity(batch.len());
+        for (_, id) in &batch {
+            part_ids.push(id.strip_prefix("zh:tool:").unwrap_or(id.as_str()));
+        }
+        let mut found: std::collections::HashMap<String, (String, Option<i64>, Option<i64>)> =
+            std::collections::HashMap::new();
+        for chunk in part_ids.chunks(500) {
+            let ph = vec!["?"; chunk.len()].join(",");
+            let sql = format!(
+                "SELECT id, COALESCE(session_id, ''),
+                        json_extract(data,'$.state.time.start'),
+                        json_extract(data,'$.state.time.end')
+                 FROM part WHERE id IN ({ph})"
+            );
+            let mut st = zcode.prepare(&sql)?;
+            let mut q = st.query(rusqlite::params_from_iter(chunk.iter()))?;
+            while let Some(r) = q.next()? {
+                let pid: String = r.get(0)?;
+                let sid: String = r.get(1)?;
+                let s: Option<i64> = r.get(2)?;
+                let e: Option<i64> = r.get(3)?;
+                found.insert(pid, (sid, s, e));
+            }
+        }
+        let last_rowid = batch.last().map(|x| x.0).unwrap_or(cursor);
+        let tx = conn.transaction()?;
+        {
+            let mut upd = tx.prepare(
+                "UPDATE zcode_history_tool_usage SET session_id=?1, duration_ms=?2 WHERE rowid=?3",
+            )?;
+            for (rowid, id) in &batch {
+                let pid = id.strip_prefix("zh:tool:").unwrap_or(id.as_str());
+                if let Some((sid, s, e)) = found.get(pid) {
+                    let dur = (*s).zip(*e).and_then(|(sv, ev)| if ev >= sv { Some(ev - sv) } else { None });
+                    upd.execute(params![sid, dur, rowid])?;
+                }
+            }
+        }
+        tx.execute(
+            "INSERT INTO zcode_history_meta(key,value) VALUES('tool_backfill_rowid', ?1)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![last_rowid.to_string()],
+        )?;
+        tx.commit()?;
+        cursor = last_rowid;
+        changed_any = true;
+    }
+    Ok(changed_any)
 }
 
 fn path_for_uri(path: &Path) -> String {
@@ -844,5 +987,52 @@ mod tests {
         assert!(months.iter().any(|m| m.0 == "2026-09" && m.1 > 80_000), "9 月应有历史: {months:?}");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+#[cfg(test)]
+mod tool_session_backfill_tests {
+    use super::*;
+
+    #[test]
+    fn read_batch_and_backfill_fill_session_and_zero_duration_without_rescan_tombstones() {
+        let zcode = Connection::open_in_memory().unwrap();
+        zcode
+            .execute_batch(
+                "CREATE TABLE part(id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
+                 INSERT INTO part(id, session_id, time_created, data) VALUES
+                   ('p1', 'zc-sess-1', 100, '{\"type\":\"tool\",\"tool\":\"Bash\",\"state\":{\"status\":\"error\",\"time\":{\"start\":100,\"end\":100}}}'),
+                   ('p2', 'zc-sess-2', 200, '{\"type\":\"tool\",\"tool\":\"Bash\",\"state\":{\"status\":\"completed\",\"time\":{\"start\":200,\"end\":250}}}');",
+            )
+            .unwrap();
+
+        let (rows, _wm, _done) = read_tool_batch(&zcode, 0, i64::MAX, 100_000, 10).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].session_id, "zc-sess-1");
+        assert_eq!(rows[0].status, "error");
+        assert_eq!(rows[0].duration_ms, Some(0), "end == start 的零耗时必须记为 Some(0)");
+        assert_eq!(rows[1].session_id, "zc-sess-2");
+        assert_eq!(rows[1].duration_ms, Some(50));
+
+        // 模拟旧版索引库：只有部分留存行，含上游已删除的 p-gone（墓碑行）
+        let mut idx = Connection::open_in_memory().unwrap();
+        ensure_tables(&idx).unwrap();
+        idx.execute_batch(
+            "INSERT INTO zcode_history_tool_usage(id, session_id, tool_name, status, started_at, duration_ms) VALUES
+               ('zh:tool:p1', '', 'Bash', 'error', 100, NULL),
+               ('zh:tool:p-gone', '', 'Bash', 'error', 90, NULL);",
+        )
+        .unwrap();
+
+        assert!(backfill_tool_session_ids(&mut idx, &zcode).unwrap());
+        assert!(!backfill_tool_session_ids(&mut idx, &zcode).unwrap(), "完成后幂等跳过");
+
+        let p1: (String, Option<i64>) = idx
+            .query_row("SELECT session_id, duration_ms FROM zcode_history_tool_usage WHERE id='zh:tool:p1'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(p1, ("zc-sess-1".to_string(), Some(0)));
+        let gone: (String, Option<i64>) = idx
+            .query_row("SELECT session_id, duration_ms FROM zcode_history_tool_usage WHERE id='zh:tool:p-gone'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(gone, ("".to_string(), None), "上游已删除行原样保留、不报错也不卡死游标");
     }
 }

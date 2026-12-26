@@ -294,6 +294,12 @@ impl CodexIndexer {
         let full_rebuild = full || current_ver.as_deref() != Some(SCHEMA_VERSION);
         if full_rebuild {
             clear_tables(&conn)?;
+            conn.execute(
+                "INSERT INTO codex_meta(key, value) VALUES('tool_status_version', '1')
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [],
+            )
+            .map_err(db_err)?;
             self.last_state_stamp = None;
         } else if self.last_state_stamp.is_none() {
             // 从持久化 meta 恢复上次 state_5.sqlite 指纹，冷启动无需无故重扫 state 库
@@ -333,6 +339,37 @@ impl CodexIndexer {
                 .map_err(db_err)?;
                 tx.commit()
                     .map_err(|e| AppError::Unavailable(format!("提交 Codex provider 迁移失败: {e}")))?;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        // 工具判错口径升级：只清 codex_files 文件指纹触发全量重扫，不 bump SCHEMA_VERSION、
+        // 不清 codex_model_usage / codex_tool_usage / codex_session 历史总账。
+        let tool_status_migrated = if !full_rebuild {
+            let tv: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM codex_meta WHERE key = 'tool_status_version'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| AppError::Unavailable(format!("读取 Codex 工具判错迁移版本失败: {e}")))?;
+            if tv.as_deref() != Some("1") {
+                let tx = conn
+                    .transaction()
+                    .map_err(|e| AppError::Unavailable(format!("开启 Codex 工具迁移事务失败: {e}")))?;
+                tx.execute("DELETE FROM codex_files", []).map_err(db_err)?;
+                tx.execute(
+                    "INSERT INTO codex_meta(key, value) VALUES('tool_status_version', '1')
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    [],
+                )
+                .map_err(db_err)?;
+                tx.commit().map_err(|e| AppError::Unavailable(format!("提交 Codex 工具迁移失败: {e}")))?;
                 true
             } else {
                 false
@@ -426,7 +463,12 @@ impl CodexIndexer {
         let any_file_bookkeeping = !relocations.is_empty()
             || !migrated_old_paths.is_empty()
             || !expired_old_paths.is_empty();
-        if dirty.is_empty() && !any_file_bookkeeping && !full_rebuild && !state_changed {
+        if dirty.is_empty()
+            && !any_file_bookkeeping
+            && !full_rebuild
+            && !state_changed
+            && !tool_status_migrated
+        {
             self.last_check = Some(Instant::now());
             if let Some(cached) = &self.last_stats {
                 return Ok(cached.clone());
@@ -756,6 +798,7 @@ impl CodexIndexer {
         }
         let data_mutated = full_rebuild
             || provider_scope_migrated
+            || tool_status_migrated
             || !parsed.is_empty()
             || !migrated_old_paths.is_empty()
             || state_applied;
@@ -1838,11 +1881,7 @@ fn parse_reader<R: BufRead>(
                             if let Some(sid) = session_id.as_ref() {
                                 let dur = (t - start_ms)
                                     .clamp(0, MAX_TOOL_DURATION_MS);
-                                let status = if detect_tool_output_error(&buf) {
-                                    "error"
-                                } else {
-                                    "completed"
-                                };
+                                let status = classify_tool_output_status(&buf);
                                 tools.push(ToolRow {
                                     file_path: file.canonical.clone(),
                                     session_id: sid.clone(),
@@ -2160,24 +2199,136 @@ fn extract_call_id(line: &[u8]) -> Option<&str> {
     None
 }
 
-/// 轻量检测工具输出是否失败（只在首 1 KB 中扫描退出码，避免扫整条 base64）。
-fn detect_tool_output_error(line: &[u8]) -> bool {
-    let probe = &line[..line.len().min(1024)];
-    if let Some(pos) = find_bytes(probe, b"Process exited with code ") {
-        let rest = &probe[pos + b"Process exited with code ".len()..];
-        let digits_len = rest
-            .iter()
-            .take_while(|b| b.is_ascii_digit() || **b == b'-')
-            .count();
-        if digits_len > 0 {
-            if let Ok(s) = std::str::from_utf8(&rest[..digits_len]) {
-                if let Ok(code) = s.parse::<i64>() {
-                    return code != 0;
+/// 判定 Codex 工具输出状态：返回 `"error"` / `"cancelled"` / `"completed"`。
+/// 只走高置信契约规则，不做泛化正文报错文本猜测（避免把 rg/console.log 打印的错误日志误判为失败）：
+/// - 非零 `Process exited with code N`（包装器头部）→ error；若包装器明确 exit 0 则直接 completed，忽略正文里的 is_error 文本；
+/// - `output` 文本以 `exec_command failed:` 或 `collab spawn failed` 开头 → error；
+/// - `output` 文本尾部为 `aborted by user`（如 `Wall time: ...\naborted by user`）→ cancelled；
+/// - 解析后的 `output` JSON 对象/数组（含 input_text 块 text 与已反转义的 JSON 字符串）带 `isError:true` / `is_error:true` → error。
+fn classify_tool_output_status(line: &[u8]) -> &'static str {
+    // 超大行多为 view_image base64 结果：不整行反序列化，走字节级兜底
+    if line.len() > 2 * 1024 * 1024 {
+        return classify_codex_raw_line_fallback(line);
+    }
+    let Ok(v) = serde_json::from_slice::<Value>(line) else {
+        return classify_codex_raw_line_fallback(line);
+    };
+    match v.get("payload").and_then(|p| p.get("output")) {
+        Some(out) => classify_codex_output_value(out),
+        None => "completed",
+    }
+}
+
+fn classify_codex_output_value(out: &Value) -> &'static str {
+    match out {
+        Value::String(s) => classify_codex_text_status(s),
+        Value::Object(_) => {
+            if codex_json_error_flag(out) {
+                "error"
+            } else if let Some(t) = out.get("text").and_then(Value::as_str) {
+                classify_codex_text_status(t)
+            } else {
+                "completed"
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                if codex_json_error_flag(item) {
+                    return "error";
                 }
+            }
+            for item in arr {
+                let t = if let Some(st) = item.as_str() {
+                    Some(st)
+                } else {
+                    item.get("text").and_then(Value::as_str)
+                };
+                if let Some(txt) = t {
+                    let st = classify_codex_text_status(txt);
+                    if st != "completed" {
+                        return st;
+                    }
+                }
+            }
+            "completed"
+        }
+        _ => "completed",
+    }
+}
+
+fn codex_json_error_flag(v: &Value) -> bool {
+    v.get("isError").and_then(Value::as_bool) == Some(true)
+        || v.get("is_error").and_then(Value::as_bool) == Some(true)
+}
+
+fn classify_codex_text_status(text: &str) -> &'static str {
+    let t_start = text.trim_start();
+    if t_start.starts_with("exec_command failed:") || t_start.starts_with("collab spawn failed") {
+        return "error";
+    }
+    if text.trim_end().ends_with("aborted by user") {
+        return "cancelled";
+    }
+
+    // exec_command 包装器头部退出码：优先且排他（exit 0 说明 shell 成功，正文打印的报错/JSON 不算工具失败）
+    let tb = text.as_bytes();
+    let hdr_end = find_bytes(tb, b"\nOutput:").unwrap_or(tb.len()).min(1024);
+    if let Some(code) = parse_process_exit_code(&tb[..hdr_end]) {
+        return if code != 0 { "error" } else { "completed" };
+    }
+
+    // 非 shell 工具（MCP 等）的 JSON 结果标记（限制解析尺寸跳过超大内容）
+    let trimmed = text.trim();
+    if trimmed.len() <= 262_144 && (trimmed.starts_with('{') || trimmed.starts_with('[')) {
+        if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+            let has_flag = match &v {
+                Value::Array(items) => items.iter().any(codex_json_error_flag),
+                _ => codex_json_error_flag(&v),
+            };
+            if has_flag {
+                return "error";
             }
         }
     }
-    contains_bytes(probe, b"\"is_error\":true")
+    "completed"
+}
+
+fn parse_process_exit_code(hdr: &[u8]) -> Option<i64> {
+    let pos = find_bytes(hdr, b"Process exited with code ")?;
+    let mut i = pos + b"Process exited with code ".len();
+    while i < hdr.len() && (hdr[i] == b' ' || hdr[i] == b'\t') {
+        i += 1;
+    }
+    let start = i;
+    if i < hdr.len() && hdr[i] == b'-' {
+        i += 1;
+    }
+    let digits = i;
+    while i < hdr.len() && hdr[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == digits {
+        return None;
+    }
+    std::str::from_utf8(&hdr[start..i]).ok()?.parse::<i64>().ok()
+}
+
+/// 超大 JSON 行 / 非标准行兜底：只扫描前 1 KB 的包装器字段与 `output` 开头前缀。
+fn classify_codex_raw_line_fallback(line: &[u8]) -> &'static str {
+    let probe = &line[..line.len().min(1024)];
+    if contains_bytes(probe, b"\"output\":\"exec_command failed:")
+        || contains_bytes(probe, b"\"output\":\"collab spawn failed")
+    {
+        return "error";
+    }
+    if let Some(code) = parse_process_exit_code(probe) {
+        return if code != 0 { "error" } else { "completed" };
+    }
+    let tail_start = line.len().saturating_sub(128);
+    if find_bytes(&line[tail_start..], b"aborted by user").is_some() {
+        return "cancelled";
+    }
+    "completed"
 }
 
 /// 从字节片里提取简单 JSON 字符串值（不含转义引号的短字段：timestamp / name / call_id）。
@@ -3150,5 +3301,71 @@ mod tests {
         assert_eq!(read_title(&index_db), "最终改名");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+#[cfg(test)]
+mod tool_output_status_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn line_with_output(out: Value) -> Vec<u8> {
+        json!({
+            "timestamp": "2026-12-26T18:00:00Z",
+            "type": "response_item",
+            "payload": {
+                "type": "function_call_output",
+                "call_id": "call_1",
+                "output": out
+            }
+        })
+        .to_string()
+        .into_bytes()
+    }
+
+    #[test]
+    fn classifies_exit_code_prefix_cancel_and_json_flags_conservatively() {
+        assert_eq!(
+            classify_tool_output_status(&line_with_output(json!("Chunk ID: a\nWall time: 0.1s\nProcess exited with code 2\nOutput:\nfail"))),
+            "error"
+        );
+        assert_eq!(
+            classify_tool_output_status(&line_with_output(json!("Chunk ID: a\nWall time: 0.1s\nProcess exited with code 0\nOutput:\nrg found Process exited with code 1 and \"isError\":true"))),
+            "completed"
+        );
+        assert_eq!(
+            classify_tool_output_status(&line_with_output(json!("exec_command failed: CreateProcess { message: \"Rejected(...)\" }"))),
+            "error"
+        );
+        assert_eq!(
+            classify_tool_output_status(&line_with_output(json!("collab spawn failed: agent thread limit reached"))),
+            "error"
+        );
+        assert_eq!(
+            classify_tool_output_status(&line_with_output(json!("Wall time: 2.1 seconds\naborted by user"))),
+            "cancelled"
+        );
+        assert_eq!(
+            classify_tool_output_status(&line_with_output(json!("{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":\"boom\"}]}"))),
+            "error"
+        );
+        assert_eq!(
+            classify_tool_output_status(&line_with_output(json!([
+                {"type":"input_image","image_url":"data:image/png;base64,AAAA"},
+                {"type":"input_text","text":"{\"is_error\":true,\"msg\":\"x\"}"}
+            ]))),
+            "error"
+        );
+        assert_eq!(
+            classify_tool_output_status(&line_with_output(json!("普通正文里提到 is_error=true 或 Illegal return statement"))),
+            "completed"
+        );
+    }
+
+    #[test]
+    fn huge_base64_line_uses_fast_header_fallback_without_full_parse() {
+        let mut s = String::from("{\"type\":\"response_item\",\"payload\":{\"output\":\"Process exited with code 3\\nOutput: ");
+        s.push_str(&"A".repeat(3 * 1024 * 1024));
+        s.push_str("\"}}");
+        assert_eq!(classify_tool_output_status(s.as_bytes()), "error");
     }
 }

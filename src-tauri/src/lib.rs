@@ -6,6 +6,7 @@ mod codex;
 mod db;
 mod delegations;
 mod dsh;
+mod dsh_live_stream;
 mod error;
 mod hermes;
 mod mimo;
@@ -39,6 +40,8 @@ pub struct Inner {
     index_path: PathBuf,
     /// DSH 索引器；Mutex 保证同一时刻只有一个刷新在跑
     dsh: Mutex<dsh::DshIndexer>,
+    /// DSH 实时流式吞吐追踪器（增量读完整 zstd 帧尾部，纯内存、无后台线程）
+    dsh_stream: Mutex<dsh_live_stream::DshLiveStreamTracker>,
     /// Claude Code 索引器；和 DSH 共用同一个可重建的索引库
     claude: Mutex<claude::ClaudeIndexer>,
     /// Antigravity 索引器；和 DSH 共用同一个可重建的索引库
@@ -98,6 +101,22 @@ impl AppState {
 }
 
 impl Inner {
+    /// 读取（并按 1s 节流增量更新）DSH 实时流式吞吐快照；隐藏托盘或非原生范围时返回 None。
+    /// 必须在获取 analytics 锁之前调用，避免跨锁顺序依赖。
+    fn dsh_stream_snapshot(
+        &self,
+        data_scope: types::DataScope,
+    ) -> Option<Arc<dsh_live_stream::DshStreamSnapshot>> {
+        if !self.visible.load(Ordering::Relaxed) || !data_scope.includes_native() {
+            return None;
+        }
+        let mut tracker = self
+            .dsh_stream
+            .lock()
+            .expect("dsh stream mutex poisoned");
+        Some(tracker.sync(&self.index_path, queries::now_ms(), false))
+    }
+
     /// 运行期唯一入口：查询前补一次 DSH 增量。没有后台线程；App 退出后不再被调用。
     fn ensure_dsh(&self, full: bool) -> dsh::IndexStats {
         let mut indexer = self.dsh.lock().expect("dsh index mutex poisoned");
@@ -801,6 +820,7 @@ impl Inner {
             caps
         };
 
+        let dsh_stream = self.dsh_stream_snapshot(data_scope);
         let mut engine = self
             .analytics
             .lock()
@@ -817,6 +837,7 @@ impl Inner {
             }
             other => other,
         };
+        engine.set_dsh_stream(dsh_stream, effective_rate_window.unwrap_or(30));
         Ok(engine.query_dashboard(
             versions,
             range,
@@ -843,6 +864,7 @@ impl Inner {
         let (versions, ag_live, hm_live, zc_live, bench_live) =
             self.sync_live_sources(filter, false, data_scope);
         let delegations = self.ensure_delegations();
+        let dsh_stream = self.dsh_stream_snapshot(data_scope);
         let mut engine = self
             .analytics
             .lock()
@@ -861,6 +883,7 @@ impl Inner {
             }
             other => other,
         };
+        engine.set_dsh_stream(dsh_stream, effective_rate_window.unwrap_or(30));
         let token_rate = effective_rate_window.map(|w| engine.compute_token_rate(filter, w, now));
         let live_summary = engine.query_live_sessions(filter, now);
         Ok(types::LiveStatePayload {
@@ -1172,6 +1195,7 @@ async fn get_requests(
         };
         let now = queries::now_ms();
         let (live_summary, precomputed_page) = {
+            let dsh_stream = inner.dsh_stream_snapshot(data_scope);
             let mut engine = inner
                 .analytics
                 .lock()
@@ -1182,6 +1206,7 @@ async fn get_requests(
             engine.set_hm_live(hm_live);
             engine.set_zc_live(zc_live);
             engine.set_bench_live(bench_live);
+            engine.set_dsh_stream_snapshot_only(dsh_stream);
             let live = engine.query_live_sessions(filter, now);
             let page_ids = engine.query_request_log_page_ids(
                 &range,
@@ -1228,6 +1253,7 @@ async fn get_live_sessions(
         let (versions, ag_live, hm_live, zc_live, bench_live) =
             inner.sync_live_sources(filter, true, data_scope);
         let delegations = inner.ensure_delegations();
+        let dsh_stream = inner.dsh_stream_snapshot(data_scope);
         let mut engine = inner
             .analytics
             .lock()
@@ -1238,6 +1264,7 @@ async fn get_live_sessions(
         engine.set_hm_live(hm_live);
         engine.set_zc_live(zc_live);
         engine.set_bench_live(bench_live);
+        engine.set_dsh_stream_snapshot_only(dsh_stream);
         Ok(engine.query_live_sessions(filter, queries::now_ms()))
     })
     .await
@@ -1777,6 +1804,7 @@ pub fn run() {
                     zcode_path,
                     index_path,
                     dsh: Mutex::new(dsh),
+                    dsh_stream: Mutex::new(dsh_live_stream::DshLiveStreamTracker::new()),
                     claude: Mutex::new(claude),
                     antigravity: Mutex::new(antigravity),
                     codex: Mutex::new(codex),

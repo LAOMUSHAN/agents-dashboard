@@ -9,6 +9,8 @@ export type DashboardSnapshot = Committed<DashboardRequest, DashboardPayload>;
 
 export const dashboardKeys = {
   all: ["dashboard"] as const,
+  /** 模型价格表：挂在 "dashboard" 根下，改价保存触发 dashboardKeys.all 失效时同步刷新 */
+  pricing: ["dashboard", "pricing"] as const,
   /**
    * 查询身份 = 请求描述。范围、自定义日期、数据源、数据范围、实时速度窗口任何一项变化
    * 都会得到新 key；同一 key 的定时刷新不会触发视图重挂载。
