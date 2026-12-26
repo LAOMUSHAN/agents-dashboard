@@ -657,7 +657,7 @@ export default function App() {
         >
           <TokenRateBadge
             rate={tokenRate}
-            refreshSec={refreshSec}
+            rateIntervalSec={live.intervalSec}
             rateWindowMode={rateWindowMode}
             onRateWindowModeChange={setRateWindowMode}
             includeInFlightEst={includeInFlightEst}
@@ -665,9 +665,7 @@ export default function App() {
             scope={committedSource}
             dataScope={committedDataScope}
             sources={sources}
-            dataUpdatedAt={dashboard.dataUpdatedAt}
-            isFetching={dashboard.isFetching}
-            pending={dashboard.isPending}
+            pending={live.isPending}
           />
           <Dropdown
             value={refreshSec}

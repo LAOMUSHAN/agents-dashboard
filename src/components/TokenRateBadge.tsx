@@ -1,13 +1,10 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useMemo, useState } from "react";
 import type { DataScope, RateWindowMode, SourceFilter, SourceStatus, TokenRate } from "../../shared/types";
 import { fmtTimestamp, fmtTokens } from "../format";
 import { SOURCE_ORDER, SOURCE_REGISTRY } from "@/lib/sourceRegistry";
 import { Hint } from "./ui/hint";
 import { Segmented } from "./ui/segmented";
 import { cn } from "@/lib/utils";
-
-const PATH_SCALE = 1000;
-const CLOSE_DURATION_MS = 120; // 数据到达后补满最后一小段至 100% 的闭环时长
 
 const WINDOW_MODE_OPTIONS: { value: RateWindowMode; label: string }[] = [
   { value: "auto", label: "自动" },
@@ -18,7 +15,7 @@ const WINDOW_MODE_OPTIONS: { value: RateWindowMode; label: string }[] = [
 ];
 
 /**
- * 顶栏实时 Token 速度（总速度口径）+ 描边倒计时进度环。
+ * 顶栏实时 Token 速度（总速度口径），数据直接跟随运行态心跳（活跃 2 秒 / 空闲 5 秒）更新。
  *
  * 主数字 = 窗口内**输出**摊分到解码段后 ÷ 「窗口内有调用在跑的墙钟并集」。
  * 与总览「总速度」（输出 ÷ LLM 耗时）同口径：单请求约 100 tok/s，N 个对话真正
@@ -27,31 +24,10 @@ const WINDOW_MODE_OPTIONS: { value: RateWindowMode; label: string }[] = [
  * 分子刻意不含输入：DSH 一次调用输入 60k–180k（94%–99% 是缓存读），算进去会把
  * 读数拉到万级。分母刻意不用整个刷新窗口：5 个对话各跑 10 秒、窗口 120 秒，
  * 5000 输出 ÷ 120 会把 500 摊成 41（虚低）。
- *
- * ## 进度环：闭环状态机，不预测周期
- *
- * 早先七版都在用单一标量 `periodMs` 去线性映射一个带抖动的异步事件
- * （`p = min(1, elapsed / periodMs)`）。这条路数学上不可能收敛：
- * 本轮真实周期 < periodMs 时，进度走到 91% 就被新一轮清零（顶部中点留缺口）；
- * 本轮真实周期 > periodMs 时，`elapsed` 撞上钳制，描边在满圈硬停 0.6–1.5 秒。
- *
- * 现在改成三段式，由请求状态驱动，不再预测任何时长：
- *   1. **推进期**：从上一轮完成起，`intervalMs` 内匀速走到 92%；
- *   2. **等待期**（超过 interval 或请求在途）：从 92% 指数渐近 99.2%，
- *      永远在顺时针微动，既不停死也绝不提前撞到 100% 空等；
- *   3. **闭环期**（`dataUpdatedAt` 更新的瞬间）：用 120ms 把剩余段平滑推满到 100%，
- *      在抵达 1.000 的下一帧同步换上新的速度数字并归零。**每轮必定满圈闭合**。
- *
- * 路径用起点就在顶部中点的 `<path pathLength={1000}>`，不再算周长、不再用
- * `strokeDashoffset` 偏移起点；数字区锁 `min-w-[5ch]`，胶囊宽度不再随位数抖动，
- * `d` 属性在运行期恒定。
- *
- * 驱动是 `setInterval(33)` + 直接写 SVG 属性，全程零 React 重渲染
- * （只有闭环结束那一帧 setDisplayRate 一次）。
  */
 export function TokenRateBadge({
   rate,
-  refreshSec,
+  rateIntervalSec,
   rateWindowMode = "auto",
   onRateWindowModeChange,
   includeInFlightEst = false,
@@ -59,13 +35,11 @@ export function TokenRateBadge({
   scope = "all",
   dataScope = "all",
   sources = [],
-  dataUpdatedAt,
-  isFetching,
-  pending,
+  pending = false,
 }: {
   rate: TokenRate | null;
-  /** 轮询刷新周期（秒）：仅驱动描边进度环与倒计时，与采样窗口彻底解耦 */
-  refreshSec: number;
+  /** 运行态心跳当前刷新周期（秒）：活跃/迟滞期 2 秒，空闲期 5 秒；与面板定时刷新无关 */
+  rateIntervalSec: number;
   /** 采样窗口模式（自动或固定秒数） */
   rateWindowMode?: RateWindowMode;
   onRateWindowModeChange?: (mode: RateWindowMode) => void;
@@ -78,24 +52,11 @@ export function TokenRateBadge({
   dataScope?: DataScope;
   /** 各来源可用性；未接入的来源显示「未接入」而不是 0 */
   sources?: SourceStatus[];
-  /** 最近一次数据成功刷新的时间戳（epoch ms） */
-  dataUpdatedAt?: number;
-  /** 当前是否有请求正在执行 */
-  isFetching?: boolean;
-  /** 首次取数中；此时还没有任何快照 */
+  /** 首次取数中；此时还没有任何速度快照 */
   pending?: boolean;
 }) {
-  // 显示快照与环归零严格同步：在 120ms 闭环动画走满 100% 的那一刻才切换显示的数字
-  const [displayRate, setDisplayRate] = useState<TokenRate | null>(rate);
+  const displayRate = rate;
   const [showAllSources, setShowAllSources] = useState(false);
-  const latestRateRef = useRef<TokenRate | null>(rate);
-  latestRateRef.current = rate;
-
-  useEffect(() => {
-    if (!displayRate && rate) {
-      setDisplayRate(rate);
-    }
-  }, [rate, displayRate]);
 
   const measuredSpeed = displayRate?.activeTokensPerSec ?? 0;
   const inFlightRequests = displayRate?.inFlightRequests ?? 0;
@@ -115,22 +76,18 @@ export function TokenRateBadge({
       ? "…"
       : "—";
   const effectiveWindowSec =
-    displayRate?.windowSec ??
-    (rateWindowMode === "auto" ? Math.max(30, refreshSec) : rateWindowMode);
+    displayRate?.windowSec ?? (rateWindowMode === "auto" ? 30 : rateWindowMode);
   const activeSecs =
     ((showEstimated ? displayRate?.estimatedActiveMs : displayRate?.activeMs) ?? 0) / 1000;
-  const intervalMs = Math.max(1, refreshSec) * 1000;
   const stateLabel = pending
     ? "等待数据"
-    : isFetching
-      ? "采样中"
-      : showEstimated
-        ? "活跃 · 含估算"
-        : speed > 0
-          ? "活跃"
-          : inFlightRequests > 0
-            ? "生成中"
-            : "空闲";
+    : showEstimated
+      ? "活跃 · 含估算"
+      : speed > 0
+        ? "活跃"
+        : inFlightRequests > 0
+          ? "生成中"
+          : "空闲";
 
   // 弹窗按当前数据源范围列出所有来源：没有调用的来源补 0，未接入的显示「未接入」，Hermes 标「小时桶」。
   const sourceRows = useMemo(() => {
@@ -251,170 +208,6 @@ export function TokenRateBadge({
   // 只选一个来源时没有横向比较的必要，来源卡改成一行，避免右侧大片留白
   const singleSource = sourceRows.length === 1;
 
-  const trackRef = useRef<HTMLDivElement>(null);
-  const countdownRef = useRef<HTMLSpanElement>(null);
-  const ringRef = useRef<SVGPathElement>(null);
-  const [size, setSize] = useState({ w: 0, h: 0 });
-
-  // 动画状态机（全部存于 ref，不触发 React 重渲染）
-  const stateRef = useRef<{
-    phase: "running" | "closing";
-    cycleStartMs: number;
-    closeStartMs: number;
-    closeFromP: number;
-    currentP: number;
-    lastUpdatedAt: number;
-  }>({
-    phase: "running",
-    cycleStartMs: Date.now(),
-    closeStartMs: 0,
-    closeFromP: 0,
-    currentP: 0,
-    lastUpdatedAt: dataUpdatedAt ?? 0,
-  });
-
-  const isFetchingRef = useRef(Boolean(isFetching));
-  isFetchingRef.current = Boolean(isFetching);
-
-  // 切换刷新间隔时立即重置周期
-  useEffect(() => {
-    const st = stateRef.current;
-    st.phase = "running";
-    st.cycleStartMs = Date.now();
-    st.currentP = 0;
-  }, [intervalMs]);
-
-  // 监听数据到达：触发 closing 阶段，确保必定先走满 100% 再归零并同步更新数字
-  useEffect(() => {
-    if (!dataUpdatedAt) return;
-    const st = stateRef.current;
-    if (st.lastUpdatedAt === 0) {
-      st.lastUpdatedAt = dataUpdatedAt;
-      st.cycleStartMs = Date.now();
-      setDisplayRate(latestRateRef.current);
-      return;
-    }
-    if (dataUpdatedAt !== st.lastUpdatedAt) {
-      st.lastUpdatedAt = dataUpdatedAt;
-      st.phase = "closing";
-      st.closeStartMs = Date.now();
-      st.closeFromP = st.currentP;
-    }
-  }, [dataUpdatedAt]);
-
-  // 运行态速度（2 秒心跳）到达时直接更新显示数字；进度环仍只跟随定时刷新的 dataUpdatedAt 闭环
-  useEffect(() => {
-    if (!rate || !displayRate) return;
-    if (rate.sampledAt === displayRate.sampledAt) return;
-    if (stateRef.current.phase === "closing") return;
-    setDisplayRate(rate);
-  }, [rate, displayRate]);
-
-  // 测量胶囊尺寸
-  useLayoutEffect(() => {
-    const el = trackRef.current;
-    if (!el) return;
-    const measure = () => {
-      const rect = el.getBoundingClientRect();
-      const w = Math.round(rect.width);
-      const h = Math.round(rect.height);
-      setSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
-    };
-    measure();
-    const ro = new ResizeObserver(measure);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
-
-  // 主驱动循环（33ms ≈ 30fps，纯 DOM 直写，零 React 重渲染）
-  useEffect(() => {
-    if (!dataUpdatedAt) {
-      if (countdownRef.current) countdownRef.current.textContent = "—";
-      return;
-    }
-
-    const applyVisual = (p: number, cdText: string) => {
-      const clamped = Math.max(0, Math.min(1, p));
-      const ring = ringRef.current;
-      if (ring) {
-        ring.setAttribute(
-          "stroke-dasharray",
-          `${(clamped * PATH_SCALE).toFixed(2)} ${PATH_SCALE}`,
-        );
-        ring.setAttribute("data-p", clamped.toFixed(4));
-      }
-      if (countdownRef.current && countdownRef.current.textContent !== cdText) {
-        countdownRef.current.textContent = cdText;
-      }
-      if (trackRef.current) {
-        trackRef.current.setAttribute("data-p", clamped.toFixed(4));
-        trackRef.current.setAttribute("data-phase", stateRef.current.phase);
-      }
-    };
-
-    const tick = () => {
-      const now = Date.now();
-      const st = stateRef.current;
-
-      if (st.phase === "closing") {
-        const dt = now - st.closeStartMs;
-        if (dt < CLOSE_DURATION_MS) {
-          // 线性补满最后一段至 1.000
-          const t = Math.max(0, Math.min(1, dt / CLOSE_DURATION_MS));
-          const p = st.closeFromP + (1 - st.closeFromP) * t;
-          st.currentP = p;
-          applyVisual(p, "0.0s");
-          return;
-        }
-        // 已确保渲染出 100% 满圈（至少 1 帧），同步更新文字并立即归零进入下一轮
-        if (st.currentP < 1) {
-          st.currentP = 1;
-          applyVisual(1, "0.0s");
-          return;
-        }
-        setDisplayRate(latestRateRef.current);
-        st.phase = "running";
-        st.cycleStartMs = now;
-        st.currentP = 0;
-        applyVisual(0, `${(intervalMs / 1000).toFixed(1)}s`);
-        return;
-      }
-
-      // running 阶段：
-      // 0 -> intervalMs 内匀速推到 0.92；之后（请求在途等待期）指数渐近趋向 0.992，永不停顿
-      const elapsed = Math.max(0, now - st.cycleStartMs);
-      const kneeP = 0.92;
-      let p: number;
-      if (elapsed <= intervalMs) {
-        p = (elapsed / intervalMs) * kneeP;
-      } else {
-        const overtime = elapsed - intervalMs;
-        const tau = Math.max(600, intervalMs * 0.15);
-        p = kneeP + (0.992 - kneeP) * (1 - Math.exp(-overtime / tau));
-      }
-      st.currentP = p;
-
-      const remainingMs = Math.max(0, intervalMs - elapsed);
-      const cdText =
-        remainingMs > 0 && !isFetchingRef.current
-          ? `${(remainingMs / 1000).toFixed(1)}s`
-          : "0.1s";
-
-      applyVisual(p, cdText);
-    };
-
-    tick();
-    const id = window.setInterval(tick, 33);
-    window.addEventListener("focus", tick);
-    document.addEventListener("visibilitychange", tick);
-    return () => {
-      window.clearInterval(id);
-      window.removeEventListener("focus", tick);
-      document.removeEventListener("visibilitychange", tick);
-    };
-  }, [dataUpdatedAt, intervalMs, size.w, size.h]);
-
-  const d = buildTopMidPillPath(size.w, size.h, 1);
   // 活跃优先后弹窗不再按旧版 8 列卡片留 496px 宽：单活跃源 360px，多活跃源 380px
   const popupWidth = activeRows.length >= 2 ? "w-[380px]" : "w-[360px]";
 
@@ -470,7 +263,7 @@ export function TokenRateBadge({
                 className={cn(
                   "size-[5px] rounded-full",
                   active ? "bg-[var(--cds-clay)]" : "bg-muted-foreground/40",
-                  (isFetching || generatingOnly) && "animate-pulse",
+                  generatingOnly && "animate-pulse",
                 )}
               />
               {stateLabel}
@@ -630,16 +423,14 @@ export function TokenRateBadge({
                 </div>
               )}
 
-              {/* 采样信息与倒计时（进度由顶栏描边环表达，弹窗内不再重复一条满宽进度条） */}
+              {/* 采样信息与心跳节奏（与面板定时刷新解耦） */}
               <div className="mt-2.5 flex items-baseline justify-between gap-2 border-t border-border/50 pt-2 text-[10px] text-muted-foreground/80">
                 <span className="truncate">
-                  采样 {fmtTimestamp(displayRate.sampledAt)} · 每 {refreshSec} 秒刷新
+                  采样 {fmtTimestamp(displayRate.sampledAt)} · 每 {rateIntervalSec} 秒刷新
+                  {rateIntervalSec !== 2 ? "（空闲）" : ""}
                 </span>
-                <span className="shrink-0 whitespace-nowrap">
-                  下次刷新{" "}
-                  <span ref={countdownRef} className="tabular-nums text-popover-foreground">
-                    {refreshSec}.0s
-                  </span>
+                <span className="shrink-0 whitespace-nowrap tabular-nums">
+                  窗口 {effectiveWindowSec}s
                 </span>
               </div>
 
@@ -664,7 +455,6 @@ export function TokenRateBadge({
       }
     >
       <div
-        ref={trackRef}
         role="status"
         aria-label={
           generatingOnly
@@ -676,32 +466,6 @@ export function TokenRateBadge({
           "bg-[var(--cds-segmented-track)] transition-colors",
         )}
       >
-        {d && (dataUpdatedAt ?? 0) > 0 && (
-          <svg
-            aria-hidden
-            className="pointer-events-none absolute inset-0"
-            width={size.w}
-            height={size.h}
-          >
-            <path
-              d={d}
-              fill="none"
-              stroke="var(--cds-border)"
-              strokeOpacity={0.45}
-              strokeWidth={1}
-            />
-            <path
-              ref={ringRef}
-              d={d}
-              pathLength={PATH_SCALE}
-              fill="none"
-              stroke="var(--cds-clay)"
-              strokeOpacity={0.65}
-              strokeWidth={1}
-              strokeDasharray={`0 ${PATH_SCALE}`}
-            />
-          </svg>
-        )}
         {generatingOnly ? (
           <span className="inline-flex items-center gap-1.5 px-0.5 text-[11px] leading-none font-medium text-foreground">
             <span className="size-[5px] animate-pulse rounded-full bg-[var(--cds-clay)]" />
@@ -726,30 +490,6 @@ export function TokenRateBadge({
       </div>
     </Hint>
   );
-}
-
-/**
- * 构造以「顶部中点」为原生起点、顺时针闭合的胶囊路径。
- * 配合 pathLength=1000，无需计算周长与 strokeDashoffset，p=1 时在顶部中点 100% 严密闭合。
- */
-function buildTopMidPillPath(w: number, h: number, stroke: number): string {
-  if (w <= 0 || h <= 0) return "";
-  const half = stroke / 2;
-  const r = Math.max(0, (h - stroke) / 2);
-  const left = half + r;
-  const right = Math.max(left, w - half - r);
-  const top = half;
-  const bottom = h - half;
-  const midX = w / 2;
-
-  return [
-    `M ${midX} ${top}`,
-    `H ${right}`,
-    `A ${r} ${r} 0 0 1 ${right} ${bottom}`,
-    `H ${left}`,
-    `A ${r} ${r} 0 0 1 ${left} ${top}`,
-    `Z`,
-  ].join(" ");
 }
 
 /** 速率：纯数字 + 1 位小数（4 位整数 + 小数点 + 1 位，正好 5 个数字位；不带千分位逗号） */
