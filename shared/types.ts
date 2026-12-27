@@ -456,6 +456,8 @@ export interface RequestGroup {
   errorBreakdown?: ErrorAttributionBreakdown | null;
   /** 行内错误徽标数字（后端统一口径，含工具报错且不重复计 Worker 失败） */
   rowErrorCount: number;
+  /** 行内“非零退出”中性标记数字（预期非零退出，不计入红点） */
+  rowExpectedNonzeroCount: number;
 }
 
 export interface ErrorTypeSlice {
@@ -469,10 +471,14 @@ export interface ErrorAttributionBreakdown {
   mainToolErrors: number;
   mainModelSlices: ErrorTypeSlice[];
   mainToolSlices: ErrorTypeSlice[];
+  mainExpectedNonzero: number;
+  mainExpectedNonzeroSlices: ErrorTypeSlice[];
   childModelErrors: number;
   childToolErrors: number;
   childModelSlices: ErrorTypeSlice[];
   childToolSlices: ErrorTypeSlice[];
+  childExpectedNonzero: number;
+  childExpectedNonzeroSlices: ErrorTypeSlice[];
 }
 
 /** 单次 DSH worker 委派的退出结果（来自 metrics.jsonl 回执或无回执死透推断） */

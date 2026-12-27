@@ -997,6 +997,93 @@ mod tests {
     }
 
 
+    #[test]
+    fn expected_nonzero_tools_are_separate_from_error_counts() {
+        let dir = temp_dir("expected-nonzero-tools");
+        let index = dir.join("dsh-index.sqlite");
+        let pricing = dir.join("pricing.json");
+        let now = crate::queries::now_ms();
+        {
+            let conn = Connection::open(&index).unwrap();
+            crate::codex::ensure_tables(&conn).unwrap();
+            conn.execute_batch(&format!(
+                "INSERT INTO codex_session(id,parent_id,directory,title,task_type)
+                    VALUES('root', NULL, 'C:\\proj', 'Codex 主会话', 'interactive'),
+                          ('child', 'root', 'C:\\proj', 'Codex 子会话', 'subagent_child'),
+                          ('root2', NULL, 'C:\\proj', '只有非零退出的会话', 'interactive');
+                 INSERT INTO codex_model_usage(
+                    id,file_path,session_id,model_id,provider_id,agent,status,started_at,duration_ms,
+                    time_to_first_token_ms,input_tokens,output_tokens,reasoning_tokens,
+                    cache_read_input_tokens,cache_creation_input_tokens,retry_count,
+                    cancelled_by_user,context_exceeded,error_type,error_code,error_message)
+                    VALUES('m-root','f','root','gpt-5.2-codex','openai','main','completed',{now}-10000,1000,100,100,20,0,0,0,0,0,0,NULL,NULL,NULL),
+                          ('m-child','f','child','gpt-5.2-codex','openai','subagent','completed',{now}-4000,1000,100,100,20,0,0,0,0,0,0,NULL,NULL,NULL),
+                          ('m-root2','f','root2','gpt-5.2-codex','openai','main','completed',{now}-5000,1000,100,100,20,0,0,0,0,0,0,NULL,NULL,NULL);
+                 INSERT INTO codex_tool_usage(file_path,session_id,tool_name,status,started_at,duration_ms)
+                    VALUES('f','root','exec_command','expected_nonzero',{now}-9000,10),
+                          ('f','root','exec_command','expected_nonzero',{now}-8000,10),
+                          ('f','root','exec_command','error',{now}-7000,10),
+                          ('f','child','exec_command','expected_nonzero',{now}-3500,10),
+                          ('f','root2','exec_command','expected_nonzero',{now}-4500,10);"
+            )).unwrap();
+        }
+
+        let conn = open_index_query(&index, SourceFilter::Codex).unwrap();
+        let range = crate::types::Range::default();
+        let filters = crate::types::RequestLogFilters::default();
+        let res = crate::queries::get_request_log_filtered(
+            &conn,
+            &range,
+            1,
+            15,
+            &pricing,
+            crate::types::DataScope::All,
+            &filters,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let g = res
+            .groups
+            .iter()
+            .find(|g| g.session_id == "cx:root")
+            .expect("应有 Codex 主会话");
+        assert_eq!(g.row_error_count, 1, "真实工具错误仍进入红点");
+        assert_eq!(g.row_expected_nonzero_count, 3, "主侧 2 + 子侧 1 预期非零退出");
+        let eb = g.error_breakdown.as_ref().expect("有真实错误与非零退出应有构成");
+        assert_eq!(eb.main_tool_errors, 1);
+        assert_eq!(eb.main_expected_nonzero, 2);
+        assert_eq!(eb.main_expected_nonzero_slices[0].key, "tool:exec_command");
+        assert_eq!(eb.main_expected_nonzero_slices[0].count, 2);
+        assert_eq!(eb.child_tool_errors, 0);
+        assert_eq!(eb.child_expected_nonzero, 1);
+        assert_eq!(eb.child_expected_nonzero_slices[0].key, "tool:exec_command");
+        assert_eq!(eb.child_expected_nonzero_slices[0].count, 1);
+
+        let g2 = res
+            .groups
+            .iter()
+            .find(|g| g.session_id == "cx:root2")
+            .expect("应有只有预期非零退出的会话");
+        assert_eq!(g2.row_error_count, 0, "预期非零退出不能点亮红点");
+        assert_eq!(g2.row_expected_nonzero_count, 1);
+        let eb2 = g2.error_breakdown.as_ref().expect("只有预期非零退出也应保留构成");
+        assert_eq!(eb2.main_tool_errors, 0);
+        assert_eq!(eb2.main_expected_nonzero, 1);
+
+        let stats_conn = open_query(&index, &dir.join("zcode.sqlite"), SourceFilter::Codex).unwrap();
+        let stats = crate::queries::get_tool_stats(&stats_conn, &range).unwrap();
+        let cx = stats
+            .iter()
+            .find(|s| s.source == "codex" && s.tool_name == "exec_command")
+            .expect("应有 Codex exec_command 工具统计");
+        assert_eq!(cx.calls, 5);
+        assert_eq!(cx.errors, 1, "工具错误率只计 status='error'，不把 expected_nonzero 算错");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// 真实数据冒烟：VACUUM INTO 只读快照生产库 → 跑真实 ~/.dsh 与真实 metrics.jsonl → 核对 8bc66c88 对话。
     /// 运行：cargo test --lib real_worker_failure_reconcile_smoke -- --ignored --nocapture
     #[test]

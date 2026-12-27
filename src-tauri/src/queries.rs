@@ -2344,6 +2344,7 @@ pub fn get_request_log_filtered(
                 worker_runs: vec![],
                 error_breakdown: None,
                 row_error_count: 0,
+                row_expected_nonzero_count: 0,
             }
         })
         .collect();
@@ -3220,17 +3221,22 @@ fn push_count(map: &mut std::collections::BTreeMap<String, i64>, key: String, n:
     *map.entry(key).or_insert(0) += n;
 }
 
-/// 回填主/子智能体对称的报错类型构成，并计算行内红点徽标数字 `row_error_count`：
+/// 回填主/子智能体对称的报错类型构成，并计算行内红点 `row_error_count` 与预期非零标记
+/// `row_expected_nonzero_count`：
 /// - 主模型报错与 `g.requests` 中非子行 `status='error'` 同口径（`main_model_errors`）；
-/// - 工具报错统计所有 `status='error'` 工具行（不再要求 `duration_ms IS NOT NULL`：已返回失败但耗时未知的工具同样计入；
+/// - 工具报错只统计 `status='error'` 工具行（不再要求 `duration_ms IS NOT NULL`：已返回失败但耗时未知的工具同样计入；
 ///   用户取消与未返回结果的工具中断在各源索引层已标为 `cancelled`，不会进入工具报错）；
+/// - `status='expected_nonzero'` 单列到 `main_expected_nonzero*` / `child_expected_nonzero*`，
+///   不进入任何 `*_errors` 字段，也不计入 `row_error_count`；
 /// - `error_breakdown` 保留全量子侧外部归属（供悬停卡展示外部协作提示，保持既有结构不变）；
+///   只要存在真实报错或预期非零退出就保留，供弹窗展示单列数字；
 /// - `row_error_count` 只计当前视图内实际归属到该行的报错，且 Worker 进程失败不与模型/工具错重复相加：
 ///   - 主侧 = `main_model_errors + main_tool_errors`；
 ///   - 子 DSH：All / Dsh 视图取全部子 DSH worker，其他单源视图仅取 `g.requests` 中实际出现的 `dsh:` 子会话；
 ///     若其中 `!w.ok` 失败 worker 数 `dsh_failed > 0` 则取 `dsh_failed`，否则取这些会话的模型错 + 工具错；
 ///   - 子非 DSH：当前组内实际出现的非 DSH 子行模型错 + 这些非 DSH 子会话工具错；
 ///   - 若合计为 0 但组自身是失败的 DSH worker，兜底置 1（修复自身失败时徽标数字留空）。
+/// - `row_expected_nonzero_count` 只计当前视图内实际归属的预期非零退出（主侧 + 可见子侧），不重复计 Worker 失败。
 fn enrich_error_breakdown(conn: &Connection, range: &Range, groups: &mut [RequestGroup]) {
     use rusqlite::types::Value as SqlVal;
     use rusqlite::OptionalExtension;
@@ -3287,14 +3293,20 @@ fn enrich_error_breakdown(conn: &Connection, range: &Range, groups: &mut [Reques
         let mut child_model_map: BTreeMap<String, i64> = BTreeMap::new();
         let mut main_tool_map: BTreeMap<String, i64> = BTreeMap::new();
         let mut child_tool_map: BTreeMap<String, i64> = BTreeMap::new();
+        let mut main_expected_nonzero_map: BTreeMap<String, i64> = BTreeMap::new();
+        let mut child_expected_nonzero_map: BTreeMap<String, i64> = BTreeMap::new();
         let mut main_model_errors: i64 = 0;
         let mut child_model_errors: i64 = 0;
         let mut main_tool_errors: i64 = 0;
         let mut child_tool_errors: i64 = 0;
+        let mut main_expected_nonzero: i64 = 0;
+        let mut child_expected_nonzero: i64 = 0;
         let mut nondsh_model_errors: i64 = 0;
         let mut nondsh_tool_errors: i64 = 0;
+        let mut nondsh_expected_nonzero: i64 = 0;
         let mut dsh_model_by_sid: HashMap<String, i64> = HashMap::new();
         let mut dsh_tool_by_sid: HashMap<String, i64> = HashMap::new();
+        let mut dsh_expected_by_sid: HashMap<String, i64> = HashMap::new();
 
         let mut non_dsh_child_sids: HashSet<String> = HashSet::new();
         for r in &g.requests {
@@ -3373,36 +3385,49 @@ fn enrich_error_breakdown(conn: &Connection, range: &Range, groups: &mut [Reques
             }
         }
 
-        // 主工具报错（tool_usage_with_session 按带前缀 session_id 精确匹配主会话，天然排除子会话）
+        // 主工具报错与预期非零退出（tool_usage_with_session 按带前缀 session_id 精确匹配主会话，天然排除子会话）
         if has_tool_view {
             let mut vals: Vec<SqlVal> = vec![SqlVal::Text(g.session_id.clone())];
             let tc = time_cond("", &mut vals);
             let sql = format!(
-                "SELECT tool_name, COUNT(*) FROM tool_usage_with_session
-                 WHERE session_id = ? AND status='error'{tc}
+                "SELECT tool_name,
+                        SUM(CASE WHEN status='error' THEN 1 ELSE 0 END),
+                        SUM(CASE WHEN status='expected_nonzero' THEN 1 ELSE 0 END)
+                 FROM tool_usage_with_session
+                 WHERE session_id = ? AND status IN ('error','expected_nonzero'){tc}
                  GROUP BY tool_name"
             );
             if let Ok(mut st) = conn.prepare(&sql) {
                 if let Ok(rows) = st.query_map(params_from_iter(vals.iter()), |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<i64>>(1)?.unwrap_or(0),
+                        r.get::<_, Option<i64>>(2)?.unwrap_or(0),
+                    ))
                 }) {
                     for row in rows.flatten() {
-                        push_count(&mut main_tool_map, format!("tool:{}", row.0), row.1);
+                        let key = format!("tool:{}", row.0);
+                        push_count(&mut main_tool_map, key.clone(), row.1);
                         main_tool_errors += row.1;
+                        push_count(&mut main_expected_nonzero_map, key, row.2);
+                        main_expected_nonzero += row.2;
                     }
                 }
             }
         }
 
-        // 子工具报错：DSH 子 worker 查物理表（三态一致），非 DSH 子会话查 tool_usage_with_session
+        // 子工具报错与预期非零退出：DSH 子 worker 查物理表（三态一致），非 DSH 子会话查 tool_usage_with_session
         if has_dsh_tool && !child_dsh_sids.is_empty() {
             for chunk in child_dsh_sids.chunks(400) {
                 let ph = vec!["?"; chunk.len()].join(",");
                 let mut vals: Vec<SqlVal> = chunk.iter().map(|s| SqlVal::Text(s.clone())).collect();
                 let tc = time_cond("", &mut vals);
                 let sql = format!(
-                    "SELECT session_id, tool_name, COUNT(*) FROM dsh_tool_usage
-                     WHERE status='error' AND session_id IN ({ph}){tc}
+                    "SELECT session_id, tool_name,
+                            SUM(CASE WHEN status='error' THEN 1 ELSE 0 END),
+                            SUM(CASE WHEN status='expected_nonzero' THEN 1 ELSE 0 END)
+                     FROM dsh_tool_usage
+                     WHERE status IN ('error','expected_nonzero') AND session_id IN ({ph}){tc}
                      GROUP BY session_id, tool_name"
                 );
                 if let Ok(mut st) = conn.prepare(&sql) {
@@ -3410,13 +3435,18 @@ fn enrich_error_breakdown(conn: &Connection, range: &Range, groups: &mut [Reques
                         Ok((
                             r.get::<_, String>(0)?,
                             r.get::<_, String>(1)?,
-                            r.get::<_, i64>(2)?,
+                            r.get::<_, Option<i64>>(2)?.unwrap_or(0),
+                            r.get::<_, Option<i64>>(3)?.unwrap_or(0),
                         ))
                     }) {
                         for row in rows.flatten() {
-                            push_count(&mut child_tool_map, format!("tool:{}", row.1), row.2);
+                            let key = format!("tool:{}", row.1);
+                            push_count(&mut child_tool_map, key.clone(), row.2);
                             child_tool_errors += row.2;
-                            *dsh_tool_by_sid.entry(row.0).or_insert(0) += row.2;
+                            *dsh_tool_by_sid.entry(row.0.clone()).or_insert(0) += row.2;
+                            push_count(&mut child_expected_nonzero_map, key, row.3);
+                            child_expected_nonzero += row.3;
+                            *dsh_expected_by_sid.entry(row.0).or_insert(0) += row.3;
                         }
                     }
                 }
@@ -3429,18 +3459,29 @@ fn enrich_error_breakdown(conn: &Connection, range: &Range, groups: &mut [Reques
                 let mut vals: Vec<SqlVal> = chunk.iter().map(|s| SqlVal::Text(s.clone())).collect();
                 let tc = time_cond("", &mut vals);
                 let sql = format!(
-                    "SELECT tool_name, COUNT(*) FROM tool_usage_with_session
-                     WHERE status='error' AND session_id IN ({ph}){tc}
+                    "SELECT tool_name,
+                            SUM(CASE WHEN status='error' THEN 1 ELSE 0 END),
+                            SUM(CASE WHEN status='expected_nonzero' THEN 1 ELSE 0 END)
+                     FROM tool_usage_with_session
+                     WHERE status IN ('error','expected_nonzero') AND session_id IN ({ph}){tc}
                      GROUP BY tool_name"
                 );
                 if let Ok(mut st) = conn.prepare(&sql) {
                     if let Ok(rows) = st.query_map(params_from_iter(vals.iter()), |r| {
-                        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, Option<i64>>(1)?.unwrap_or(0),
+                            r.get::<_, Option<i64>>(2)?.unwrap_or(0),
+                        ))
                     }) {
                         for row in rows.flatten() {
-                            push_count(&mut child_tool_map, format!("tool:{}", row.0), row.1);
+                            let key = format!("tool:{}", row.0);
+                            push_count(&mut child_tool_map, key.clone(), row.1);
                             child_tool_errors += row.1;
                             nondsh_tool_errors += row.1;
+                            push_count(&mut child_expected_nonzero_map, key, row.2);
+                            child_expected_nonzero += row.2;
+                            nondsh_expected_nonzero += row.2;
                         }
                     }
                 }
@@ -3449,8 +3490,10 @@ fn enrich_error_breakdown(conn: &Connection, range: &Range, groups: &mut [Reques
 
         if main_model_errors == 0
             && main_tool_errors == 0
+            && main_expected_nonzero == 0
             && child_model_errors == 0
             && child_tool_errors == 0
+            && child_expected_nonzero == 0
         {
             g.error_breakdown = None;
         } else {
@@ -3459,10 +3502,14 @@ fn enrich_error_breakdown(conn: &Connection, range: &Range, groups: &mut [Reques
                 main_tool_errors,
                 main_model_slices: sorted_slices(&main_model_map),
                 main_tool_slices: sorted_slices(&main_tool_map),
+                main_expected_nonzero,
+                main_expected_nonzero_slices: sorted_slices(&main_expected_nonzero_map),
                 child_model_errors,
                 child_tool_errors,
                 child_model_slices: sorted_slices(&child_model_map),
                 child_tool_slices: sorted_slices(&child_tool_map),
+                child_expected_nonzero,
+                child_expected_nonzero_slices: sorted_slices(&child_expected_nonzero_map),
             });
         }
 
@@ -3510,6 +3557,12 @@ fn enrich_error_breakdown(conn: &Connection, range: &Range, groups: &mut [Reques
             row_error_count = 1;
         }
         g.row_error_count = row_error_count;
+        let dsh_expected_visible: i64 = row_dsh_sids
+            .iter()
+            .map(|sid| dsh_expected_by_sid.get(sid).copied().unwrap_or(0))
+            .sum();
+        g.row_expected_nonzero_count =
+            main_expected_nonzero + dsh_expected_visible + nondsh_expected_nonzero;
     }
 }
 

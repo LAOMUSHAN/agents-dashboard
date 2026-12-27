@@ -694,12 +694,15 @@ pub struct RequestGroup {
     /// 本组相关（含跨源子会话及自身）的 DSH worker 单次调用结果明细，key = 带前缀 sessionId
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub worker_runs: Vec<WorkerRunOutcome>,
-    /// 主/子智能体报错类型构成（模型报错按错误类别、工具报错按工具名；不含进程回执失败次数，避免与模型步中断重复计）
+    /// 主/子智能体报错类型构成（模型报错按错误类别、工具报错按工具名；预期非零退出单列；不含进程回执失败次数，避免与模型步中断重复计）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_breakdown: Option<ErrorAttributionBreakdown>,
     /// 行内红点徽标数字（后端统一口径：主模型+主工具+计入行内的子侧报错，Worker 失败不重复计）
     #[serde(default)]
     pub row_error_count: i64,
+    /// 行内“非零退出”中性标记数字（仅统计当前视图内预期非零退出，不计入红点）
+    #[serde(default)]
+    pub row_expected_nonzero_count: i64,
 }
 
 /// 报错类型构成中的一类（模型类 key 为归一化错误类别；工具类 key 为 `tool:<工具名>`）
@@ -710,7 +713,8 @@ pub struct ErrorTypeSlice {
     pub count: i64,
 }
 
-/// 主智能体与子智能体对称的报错类型构成（模型报错与工具报错分开，两边同口径对齐）
+/// 主智能体与子智能体对称的报错类型构成（模型报错与工具报错分开，两边同口径对齐；
+/// `*_expected_nonzero*` 单列预期非零退出，不进入任何 `*_errors` 字段）
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ErrorAttributionBreakdown {
@@ -718,10 +722,14 @@ pub struct ErrorAttributionBreakdown {
     pub main_tool_errors: i64,
     pub main_model_slices: Vec<ErrorTypeSlice>,
     pub main_tool_slices: Vec<ErrorTypeSlice>,
+    pub main_expected_nonzero: i64,
+    pub main_expected_nonzero_slices: Vec<ErrorTypeSlice>,
     pub child_model_errors: i64,
     pub child_tool_errors: i64,
     pub child_model_slices: Vec<ErrorTypeSlice>,
     pub child_tool_slices: Vec<ErrorTypeSlice>,
+    pub child_expected_nonzero: i64,
+    pub child_expected_nonzero_slices: Vec<ErrorTypeSlice>,
 }
 
 /// 单次 DSH worker 委派的退出结果（来自 delegate_dsh.py `metrics.jsonl` 回执或无回执死透推断）

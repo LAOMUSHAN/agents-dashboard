@@ -50,8 +50,9 @@ const PROVIDER_SCOPE_VERSION: &str = "all";
 const SESSION_META_VERSION: &str = "1";
 /// 工具判错口径迁移版本：升级后清空 codex_files 指纹触发全量重解析（不 bump SCHEMA_VERSION、
 /// 不清历史账本）。v2：识别 `<tool> failed:`、`<tool> received invalid arguments` 与
-/// `view_image` 的 `unable to locate image at ...`。
-const TOOL_STATUS_VERSION: &str = "2";
+/// `view_image` 的 `unable to locate image at ...`；v3：`exec_command` 的高置信预期非零退出
+/// （diff 有差异、grep/rg 无匹配等）单列为 `expected_nonzero`，不进入工具报错。
+const TOOL_STATUS_VERSION: &str = "3";
 /// 首 token 口径迁移版本：升级后清空 codex_files 指纹触发全量重解析（不 bump SCHEMA_VERSION、
 /// 不清历史账本）。v1：首 token 改为优先取 event_msg/item_completed 的 started_at_ms（本步
 /// 首个 Reasoning / AgentMessage 项的开始时间，真实首 token、含思考段），旧日志回退方案 A2。
@@ -210,6 +211,12 @@ struct ToolRow {
     status: String,
     started_at: i64,
     duration_ms: Option<i64>,
+}
+
+struct PendingTool {
+    tool_name: String,
+    started_at: i64,
+    command: Option<String>,
 }
 
 struct ParsedFile {
@@ -1476,8 +1483,8 @@ fn parse_reader<R: BufRead>(
     // 正在进行中的 LLM 调用起点（task_started / tool_output 收齐后置位，usage / task_complete / tool_call 清零）
     let mut active_call_start_ms: Option<i64> = None;
 
-    // 待配对工具调用：call_id -> (tool_name, started_at_ms)
-    let mut pending_tools: HashMap<String, (String, i64)> = HashMap::new();
+    // 待配对工具调用：call_id -> 工具名、开始时间与 exec_command 命令文本
+    let mut pending_tools: HashMap<String, PendingTool> = HashMap::new();
 
     let mut models: Vec<ModelRow> = Vec::new();
     let mut tools: Vec<ToolRow> = Vec::new();
@@ -2003,20 +2010,24 @@ fn parse_reader<R: BufRead>(
                 );
                 if !replay {
                     if let Some(call_id) = extract_call_id(&buf) {
-                        if let Some((tool_name, start_ms)) = pending_tools.remove(call_id) {
+                        if let Some(pending) = pending_tools.remove(call_id) {
                             if pending_tools.is_empty() {
                                 active_call_start_ms = Some(t);
                             }
                             if let Some(sid) = session_id.as_ref() {
-                                let dur = (t - start_ms)
+                                let dur = (t - pending.started_at)
                                     .clamp(0, MAX_TOOL_DURATION_MS);
-                                let status = classify_tool_output_status(&buf, &tool_name);
+                                let status = classify_tool_output_status(
+                                    &buf,
+                                    &pending.tool_name,
+                                    pending.command.as_deref(),
+                                );
                                 tools.push(ToolRow {
                                     file_path: file.canonical.clone(),
                                     session_id: sid.clone(),
-                                    tool_name,
+                                    tool_name: pending.tool_name,
                                     status: status.to_string(),
-                                    started_at: start_ms,
+                                    started_at: pending.started_at,
                                     duration_ms: Some(dur),
                                 });
                             }
@@ -2043,7 +2054,15 @@ fn parse_reader<R: BufRead>(
                     if let (Some(name), Some(call_id)) =
                         (extract_json_str(head, b"\"name\":\""), extract_call_id(&buf))
                     {
-                        pending_tools.insert(call_id.to_string(), (name.to_string(), t));
+                        let command = extract_exec_command(&buf, name);
+                        pending_tools.insert(
+                            call_id.to_string(),
+                            PendingTool {
+                                tool_name: name.to_string(),
+                                started_at: t,
+                                command,
+                            },
+                        );
                     }
                 }
                 continue;
@@ -2131,14 +2150,17 @@ fn parse_reader<R: BufRead>(
             }
         }
     } else {
-        for (tool_name, start_ms) in pending_tools.into_values() {
-            if start_ms > 0 && parse_now >= start_ms && parse_now - start_ms <= 900_000 {
+        for pending in pending_tools.into_values() {
+            if pending.started_at > 0
+                && parse_now >= pending.started_at
+                && parse_now - pending.started_at <= 900_000
+            {
                 tools.push(ToolRow {
                     file_path: file.canonical.clone(),
                     session_id: sid.clone(),
-                    tool_name,
+                    tool_name: pending.tool_name,
                     status: "running".to_string(),
-                    started_at: start_ms,
+                    started_at: pending.started_at,
                     duration_ms: None,
                 });
             }
@@ -2356,37 +2378,69 @@ fn extract_call_id(line: &[u8]) -> Option<&str> {
     None
 }
 
-/// 判定 Codex 工具输出状态：返回 `"error"` / `"cancelled"` / `"completed"`。
+/// 从 `function_call` 行提取 `exec_command` 的 `cmd` 参数；其余工具或异常行返回 None。
+/// function_call 行通常很小；限制体积避免误把含大 base64 的非命令行整行反序列化。
+fn extract_exec_command(line: &[u8], tool_name: &str) -> Option<String> {
+    if tool_name != "exec_command" || line.len() > 512 * 1024 {
+        return None;
+    }
+    let v: Value = serde_json::from_slice(line).ok()?;
+    let payload = v.get("payload")?;
+    let args = payload.get("arguments")?;
+    let args_v: Value = match args {
+        Value::String(s) => serde_json::from_str(s).ok()?,
+        Value::Object(_) => args.clone(),
+        _ => return None,
+    };
+    let cmd = args_v.get("cmd").and_then(Value::as_str)?.trim();
+    if cmd.is_empty() {
+        None
+    } else {
+        Some(cmd.to_string())
+    }
+}
+
+/// 判定 Codex 工具输出状态：返回 `"error"` / `"cancelled"` / `"expected_nonzero"` / `"completed"`。
 /// 只走高置信契约规则，不做泛化正文报错文本猜测（避免把 rg/console.log 打印的错误日志误判为失败）：
 /// - 非零 `Process exited with code N`（包装器头部）→ error；若包装器明确 exit 0 则直接 completed，忽略正文里的 is_error 文本；
+/// - `exec_command` 的 exit 1 仅在终端命令为 diff/cmp、grep/rg（含 git grep）无匹配、git diff 差异模式等
+///   高置信语义且输出没有 shell/解释器错误标记时 → expected_nonzero；
 /// - `output` 文本以 `exec_command failed:` 或 `collab spawn failed` 开头 → error；
 /// - `output` 文本以当前工具名开头且紧跟 `failed:` / `received invalid arguments` → error
 ///   （如 `write_stdin failed: Unknown process id ...`、`list_threads received invalid arguments...`）；
 /// - `view_image` 的 `unable to locate image at ...`（含本地化系统错误 / os error 2）→ error；
 /// - `output` 文本尾部为 `aborted by user`（如 `Wall time: ...\naborted by user`）→ cancelled；
 /// - 解析后的 `output` JSON 对象/数组（含 input_text 块 text 与已反转义的 JSON 字符串）带 `isError:true` / `is_error:true` → error。
-fn classify_tool_output_status(line: &[u8], tool_name: &str) -> &'static str {
+fn classify_tool_output_status(
+    line: &[u8],
+    tool_name: &str,
+    command: Option<&str>,
+) -> &'static str {
     // 超大行多为 view_image base64 结果：不整行反序列化，走字节级兜底
     if line.len() > 2 * 1024 * 1024 {
-        return classify_codex_raw_line_fallback(line);
+        return classify_codex_raw_line_fallback(line, tool_name, command);
     }
     let Ok(v) = serde_json::from_slice::<Value>(line) else {
-        return classify_codex_raw_line_fallback(line);
+        return classify_codex_raw_line_fallback(line, tool_name, command);
     };
     match v.get("payload").and_then(|p| p.get("output")) {
-        Some(out) => classify_codex_output_value(out, tool_name),
+        Some(out) => classify_codex_output_value(out, tool_name, command),
         None => "completed",
     }
 }
 
-fn classify_codex_output_value(out: &Value, tool_name: &str) -> &'static str {
+fn classify_codex_output_value(
+    out: &Value,
+    tool_name: &str,
+    command: Option<&str>,
+) -> &'static str {
     match out {
-        Value::String(s) => classify_codex_text_status(s, tool_name),
+        Value::String(s) => classify_codex_text_status(s, tool_name, command),
         Value::Object(_) => {
             if codex_json_error_flag(out) {
                 "error"
             } else if let Some(t) = out.get("text").and_then(Value::as_str) {
-                classify_codex_text_status(t, tool_name)
+                classify_codex_text_status(t, tool_name, command)
             } else {
                 "completed"
             }
@@ -2397,6 +2451,10 @@ fn classify_codex_output_value(out: &Value, tool_name: &str) -> &'static str {
                     return "error";
                 }
             }
+            // 小数组按原顺序拼成文本后整体判定，避免退出码头与正文分块时丢失错误标记/计数。
+            let mut text_parts: Vec<&str> = Vec::new();
+            let mut total_len = 0usize;
+            let mut oversized = false;
             for item in arr {
                 let t = if let Some(st) = item.as_str() {
                     Some(st)
@@ -2404,13 +2462,46 @@ fn classify_codex_output_value(out: &Value, tool_name: &str) -> &'static str {
                     item.get("text").and_then(Value::as_str)
                 };
                 if let Some(txt) = t {
-                    let st = classify_codex_text_status(txt, tool_name);
-                    if st != "completed" {
-                        return st;
+                    if total_len.saturating_add(txt.len()) > 2 * 1024 * 1024 {
+                        oversized = true;
+                        break;
+                    }
+                    total_len += txt.len();
+                    text_parts.push(txt);
+                }
+            }
+            if !oversized && !text_parts.is_empty() {
+                // 先逐块检查工具级失败/取消前缀（如 list_threads received invalid arguments），
+                // 再拼接整体检查退出码、错误标记与 grep -c 计数。
+                for txt in &text_parts {
+                    match classify_codex_text_status(txt, tool_name, command) {
+                        "error" => return "error",
+                        "cancelled" => return "cancelled",
+                        _ => {}
+                    }
+                }
+                return classify_codex_text_status(&text_parts.join("\n"), tool_name, command);
+            }
+            // 超大数组不拼接；只保留明确的 error/cancelled，避免无完整正文时猜测预期非零。
+            let mut cancelled = false;
+            for item in arr {
+                let t = if let Some(st) = item.as_str() {
+                    Some(st)
+                } else {
+                    item.get("text").and_then(Value::as_str)
+                };
+                if let Some(txt) = t {
+                    if has_explicit_shell_error_marker(txt) {
+                        return "error";
+                    }
+                    match classify_codex_text_status(txt, tool_name, command) {
+                        "error" => return "error",
+                        "cancelled" => cancelled = true,
+                        _ => {}
                     }
                 }
             }
-            "completed"
+            if cancelled { "cancelled" } else { "completed" }
         }
         _ => "completed",
     }
@@ -2421,7 +2512,18 @@ fn codex_json_error_flag(v: &Value) -> bool {
         || v.get("is_error").and_then(Value::as_bool) == Some(true)
 }
 
-fn classify_codex_text_status(text: &str, tool_name: &str) -> &'static str {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExpectedNonzeroKind {
+    Diff,
+    NoMatch,
+    GrepCount,
+}
+
+fn classify_codex_text_status(
+    text: &str,
+    tool_name: &str,
+    command: Option<&str>,
+) -> &'static str {
     let t_start = text.trim_start();
     if t_start.starts_with("exec_command failed:") || t_start.starts_with("collab spawn failed") {
         return "error";
@@ -2444,7 +2546,7 @@ fn classify_codex_text_status(text: &str, tool_name: &str) -> &'static str {
     let tb = text.as_bytes();
     let hdr_end = find_bytes(tb, b"\nOutput:").unwrap_or(tb.len()).min(1024);
     if let Some(code) = parse_process_exit_code(&tb[..hdr_end]) {
-        return if code != 0 { "error" } else { "completed" };
+        return classify_process_exit_status(code, tool_name, command, text, true);
     }
 
     // 非 shell 工具（MCP 等）的 JSON 结果标记（限制解析尺寸跳过超大内容）
@@ -2461,6 +2563,339 @@ fn classify_codex_text_status(text: &str, tool_name: &str) -> &'static str {
         }
     }
     "completed"
+}
+
+fn classify_process_exit_status(
+    code: i64,
+    tool_name: &str,
+    command: Option<&str>,
+    output_text: &str,
+    allow_no_match: bool,
+) -> &'static str {
+    if code == 0 {
+        return "completed";
+    }
+    if code == 1 {
+        if let Some(kind) = expected_nonzero_kind(tool_name, command) {
+            if !has_explicit_shell_error_marker(output_text) {
+                let ok = match kind {
+                    ExpectedNonzeroKind::Diff => true,
+                    ExpectedNonzeroKind::GrepCount => grep_count_output_is_zero(output_text),
+                    ExpectedNonzeroKind::NoMatch => {
+                        allow_no_match && output_body_is_empty(output_text)
+                    }
+                };
+                if ok {
+                    return "expected_nonzero";
+                }
+            }
+        }
+    }
+    "error"
+}
+
+/// 仅识别高置信的“exit 1 是正常结果”命令；其他非零退出一律保留为 error。
+fn expected_nonzero_kind(tool_name: &str, command: Option<&str>) -> Option<ExpectedNonzeroKind> {
+    if tool_name != "exec_command" {
+        return None;
+    }
+    let command = command?.trim();
+    if command.is_empty() {
+        return None;
+    }
+    let tokens = terminal_command_tokens(command, 0)?;
+    let program = command_program_name(tokens.first()?);
+    let args = &tokens[1..];
+    match program.as_str() {
+        "diff" | "cmp" => Some(ExpectedNonzeroKind::Diff),
+        "grep" | "egrep" | "fgrep" => {
+            if has_grep_count_flag(args) {
+                Some(ExpectedNonzeroKind::GrepCount)
+            } else {
+                Some(ExpectedNonzeroKind::NoMatch)
+            }
+        }
+        "rg" => Some(ExpectedNonzeroKind::NoMatch),
+        "git" => {
+            let sub = args.first()?.as_str();
+            match sub {
+                "grep" => {
+                    if has_grep_count_flag(&args[1..]) {
+                        Some(ExpectedNonzeroKind::GrepCount)
+                    } else {
+                        Some(ExpectedNonzeroKind::NoMatch)
+                    }
+                }
+                "diff"
+                    if args.iter().skip(1).any(|a| {
+                        matches!(
+                            a.as_str(),
+                            "--exit-code" | "--quiet" | "-q" | "--no-index"
+                        )
+                    }) =>
+                {
+                    Some(ExpectedNonzeroKind::Diff)
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// 输出里出现明确的 shell / 解释器错误标记时，即使终端命令名像 grep/diff，也不能算预期非零。
+fn has_explicit_shell_error_marker(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    const MARKERS: &[&str] = &[
+        "parsererror:",
+        "traceback (most recent call last):",
+        "unexpected eof",
+        "syntax error",
+        "syntaxerror:",
+        "indentationerror:",
+        "unicodeencodeerror:",
+        "modulenotfounderror:",
+        "commandnotfoundexception",
+        "is not recognized as the name of a cmdlet",
+        "is not recognized as an internal or external command",
+        "missing argument in parameter list",
+        "missing opening '(' after keyword",
+        "variable reference is not valid",
+        "fullyqualifiederrorid",
+        "cannot find path",
+        "/bin/bash:",
+        "bash: -c:",
+        "sh: 1:",
+        "zsh:",
+        "rg: regex parse error:",
+        "grep: unrecognized option",
+        "grep: invalid option",
+        "no such file or directory",
+        "permission denied",
+        "系统找不到指定的文件",
+        "文件名、目录名或卷标语法不正确",
+        "拒绝访问",
+    ];
+    if MARKERS.iter().any(|m| lower.contains(m)) {
+        return true;
+    }
+    // 工具自身的错误行（含 Windows 本地化错误）通常以 `rg:` / `grep:` / `diff:` / `cmp:` 开头；
+    // 只认行首，避免把 diff 正文里的上下文行误判为错误。
+    text.lines().any(|line| {
+        let l = line.trim_start().to_ascii_lowercase();
+        l.starts_with("rg:")
+            || l.starts_with("grep:")
+            || l.starts_with("diff:")
+            || l.starts_with("cmp:")
+    })
+}
+
+fn output_body_is_empty(text: &str) -> bool {
+    let Some((_, body)) = text.split_once("\nOutput:") else {
+        return false;
+    };
+    body.trim().is_empty()
+}
+
+fn grep_count_output_is_zero(text: &str) -> bool {
+    let body = text
+        .split_once("\nOutput:")
+        .map(|(_, b)| b)
+        .unwrap_or(text);
+    let Some(last) = body.lines().rev().find(|l| !l.trim().is_empty()) else {
+        return true;
+    };
+    let last = last.trim();
+    last == "0" || last.ends_with(":0")
+}
+
+fn has_grep_count_flag(args: &[String]) -> bool {
+    for a in args {
+        if a == "--" {
+            break;
+        }
+        if a == "--count" {
+            return true;
+        }
+        if a.starts_with('-') && !a.starts_with("--") && a[1..].contains('c') {
+            return true;
+        }
+    }
+    false
+}
+
+fn terminal_command_tokens(command: &str, depth: usize) -> Option<Vec<String>> {
+    if depth > 2 {
+        return None;
+    }
+    let mut segments = shell_lex_segments(command);
+    let mut tokens = segments.pop()?;
+    while tokens.first().map_or(false, |t| is_env_assignment(t)) {
+        tokens.remove(0);
+    }
+    if tokens.is_empty() {
+        return None;
+    }
+    let program = command_program_name(&tokens[0]);
+    if program == "ssh" {
+        let remote = tokens.last()?.clone();
+        if remote == tokens[0] {
+            return None;
+        }
+        if remote
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, ';' | '|' | '&'))
+        {
+            return terminal_command_tokens(&remote, depth + 1);
+        }
+        return None;
+    }
+    if matches!(program.as_str(), "bash" | "sh" | "zsh") {
+        for i in 1..tokens.len() {
+            let a = &tokens[i];
+            if a == "-c"
+                || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains('c'))
+            {
+                if let Some(script) = tokens.get(i + 1) {
+                    return terminal_command_tokens(script, depth + 1);
+                }
+            }
+        }
+        return None;
+    }
+    Some(tokens)
+}
+
+fn is_env_assignment(token: &str) -> bool {
+    let Some((name, _)) = token.split_once('=') else {
+        return false;
+    };
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn command_program_name(token: &str) -> String {
+    let trimmed = token.trim_matches(|c| c == '"' || c == '\'');
+    let base = trimmed
+        .rsplit(|c| c == '/' || c == '\\')
+        .next()
+        .unwrap_or(trimmed);
+    let lower = base.to_ascii_lowercase();
+    lower.strip_suffix(".exe").unwrap_or(&lower).to_string()
+}
+
+/// 按 shell 顶层分隔符（; && || | 换行）切段，同时保留引号内的分隔符；
+/// 双引号内的 `\"` 视为转义引号，便于识别 ssh 远端命令中的终端命令。
+fn shell_lex_segments(command: &str) -> Vec<Vec<String>> {
+    let mut segments: Vec<Vec<String>> = Vec::new();
+    let mut tokens: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut token_started = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut chars = command.chars().peekable();
+
+    fn flush_token(tokens: &mut Vec<String>, current: &mut String, token_started: &mut bool) {
+        if *token_started {
+            tokens.push(std::mem::take(current));
+            *token_started = false;
+        }
+    }
+    fn flush_segment(
+        segments: &mut Vec<Vec<String>>,
+        tokens: &mut Vec<String>,
+        current: &mut String,
+        token_started: &mut bool,
+    ) {
+        flush_token(tokens, current, token_started);
+        if !tokens.is_empty() {
+            segments.push(std::mem::take(tokens));
+        }
+    }
+
+    while let Some(c) = chars.next() {
+        if escaped {
+            current.push(c);
+            token_started = true;
+            escaped = false;
+            continue;
+        }
+        if c == '\\' && !in_single {
+            let escape_next = match chars.peek().copied() {
+                Some('"') | Some('\\') => true,
+                Some(n) if !in_double => {
+                    n.is_whitespace() || matches!(n, '\'' | ';' | '|' | '&')
+                }
+                _ => false,
+            };
+            if escape_next {
+                escaped = true;
+                token_started = true;
+                continue;
+            }
+            current.push(c);
+            token_started = true;
+            continue;
+        }
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            } else {
+                current.push(c);
+            }
+            token_started = true;
+            continue;
+        }
+        if in_double {
+            if c == '"' {
+                in_double = false;
+            } else {
+                current.push(c);
+            }
+            token_started = true;
+            continue;
+        }
+        match c {
+            '\'' => {
+                in_single = true;
+                token_started = true;
+            }
+            '"' => {
+                in_double = true;
+                token_started = true;
+            }
+            ';' | '\n' | '\r' => {
+                flush_segment(&mut segments, &mut tokens, &mut current, &mut token_started);
+            }
+            '|' => {
+                if chars.peek() == Some(&'|') {
+                    chars.next();
+                }
+                flush_segment(&mut segments, &mut tokens, &mut current, &mut token_started);
+            }
+            '&' => {
+                if chars.peek() == Some(&'&') {
+                    chars.next();
+                    flush_segment(&mut segments, &mut tokens, &mut current, &mut token_started);
+                } else {
+                    current.push(c);
+                    token_started = true;
+                }
+            }
+            c if c.is_whitespace() => {
+                flush_token(&mut tokens, &mut current, &mut token_started);
+            }
+            _ => {
+                current.push(c);
+                token_started = true;
+            }
+        }
+    }
+    flush_segment(&mut segments, &mut tokens, &mut current, &mut token_started);
+    segments
 }
 
 /// 当前工具自身的失败前缀（高置信、与工具名绑定，不做泛化正文猜测）：
@@ -2501,7 +2936,11 @@ fn parse_process_exit_code(hdr: &[u8]) -> Option<i64> {
 }
 
 /// 超大 JSON 行 / 非标准行兜底：只扫描前 1 KB 的包装器字段与 `output` 开头前缀。
-fn classify_codex_raw_line_fallback(line: &[u8]) -> &'static str {
+fn classify_codex_raw_line_fallback(
+    line: &[u8],
+    tool_name: &str,
+    command: Option<&str>,
+) -> &'static str {
     let probe = &line[..line.len().min(1024)];
     if contains_bytes(probe, b"\"output\":\"exec_command failed:")
         || contains_bytes(probe, b"\"output\":\"collab spawn failed")
@@ -2509,7 +2948,8 @@ fn classify_codex_raw_line_fallback(line: &[u8]) -> &'static str {
         return "error";
     }
     if let Some(code) = parse_process_exit_code(probe) {
-        return if code != 0 { "error" } else { "completed" };
+        let probe_text = String::from_utf8_lossy(probe);
+        return classify_process_exit_status(code, tool_name, command, &probe_text, false);
     }
     let tail_start = line.len().saturating_sub(128);
     if find_bytes(&line[tail_start..], b"aborted by user").is_some() {
@@ -3806,41 +4246,83 @@ mod tool_output_status_tests {
         .into_bytes()
     }
 
+    fn classify_cmd(cmd: &str, out: Value) -> &'static str {
+        classify_tool_output_status(&line_with_output(out), "exec_command", Some(cmd))
+    }
+
+    fn exit_output(code: i64, body: &str) -> Value {
+        json!(format!(
+            "Chunk ID: a\nWall time: 0.1s\nProcess exited with code {code}\nOutput:\n{body}"
+        ))
+    }
+
     #[test]
     fn classifies_exit_code_prefix_cancel_and_json_flags_conservatively() {
         assert_eq!(
-            classify_tool_output_status(&line_with_output(json!("Chunk ID: a\nWall time: 0.1s\nProcess exited with code 2\nOutput:\nfail")), "exec_command"),
+            classify_tool_output_status(
+                &line_with_output(json!("Chunk ID: a\nWall time: 0.1s\nProcess exited with code 2\nOutput:\nfail")),
+                "exec_command",
+                None
+            ),
             "error"
         );
         assert_eq!(
-            classify_tool_output_status(&line_with_output(json!("Chunk ID: a\nWall time: 0.1s\nProcess exited with code 0\nOutput:\nrg found Process exited with code 1 and \"isError\":true")), "exec_command"),
+            classify_tool_output_status(
+                &line_with_output(json!("Chunk ID: a\nWall time: 0.1s\nProcess exited with code 0\nOutput:\nrg found Process exited with code 1 and \"isError\":true")),
+                "exec_command",
+                None
+            ),
             "completed"
         );
         assert_eq!(
-            classify_tool_output_status(&line_with_output(json!("exec_command failed: CreateProcess { message: \"Rejected(...)\" }")), "exec_command"),
+            classify_tool_output_status(
+                &line_with_output(json!("exec_command failed: CreateProcess { message: \"Rejected(...)\" }")),
+                "exec_command",
+                None
+            ),
             "error"
         );
         assert_eq!(
-            classify_tool_output_status(&line_with_output(json!("collab spawn failed: agent thread limit reached")), "spawn_agent"),
+            classify_tool_output_status(
+                &line_with_output(json!("collab spawn failed: agent thread limit reached")),
+                "spawn_agent",
+                None
+            ),
             "error"
         );
         assert_eq!(
-            classify_tool_output_status(&line_with_output(json!("Wall time: 2.1 seconds\naborted by user")), "exec_command"),
+            classify_tool_output_status(
+                &line_with_output(json!("Wall time: 2.1 seconds\naborted by user")),
+                "exec_command",
+                None
+            ),
             "cancelled"
         );
         assert_eq!(
-            classify_tool_output_status(&line_with_output(json!("{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":\"boom\"}]}")), "mcp_tool"),
+            classify_tool_output_status(
+                &line_with_output(json!("{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":\"boom\"}]}")),
+                "mcp_tool",
+                None
+            ),
             "error"
         );
         assert_eq!(
-            classify_tool_output_status(&line_with_output(json!([
-                {"type":"input_image","image_url":"data:image/png;base64,AAAA"},
-                {"type":"input_text","text":"{\"is_error\":true,\"msg\":\"x\"}"}
-            ])), "mcp_tool"),
+            classify_tool_output_status(
+                &line_with_output(json!([
+                    {"type":"input_image","image_url":"data:image/png;base64,AAAA"},
+                    {"type":"input_text","text":"{\"is_error\":true,\"msg\":\"x\"}"}
+                ])),
+                "mcp_tool",
+                None
+            ),
             "error"
         );
         assert_eq!(
-            classify_tool_output_status(&line_with_output(json!("普通正文里提到 is_error=true 或 Illegal return statement")), "exec_command"),
+            classify_tool_output_status(
+                &line_with_output(json!("普通正文里提到 is_error=true 或 Illegal return statement")),
+                "exec_command",
+                None
+            ),
             "completed"
         );
     }
@@ -3850,12 +4332,17 @@ mod tool_output_status_tests {
         assert_eq!(
             classify_tool_output_status(
                 &line_with_output(json!("unable to locate image at `C:\\missing.jpg`: 系统找不到指定的文件。 (os error 2)")),
-                "view_image"
+                "view_image",
+                None
             ),
             "error"
         );
         assert_eq!(
-            classify_tool_output_status(&line_with_output(json!("write_stdin failed: Unknown process id 80316")), "write_stdin"),
+            classify_tool_output_status(
+                &line_with_output(json!("write_stdin failed: Unknown process id 80316")),
+                "write_stdin",
+                None
+            ),
             "error"
         );
         assert_eq!(
@@ -3864,31 +4351,291 @@ mod tool_output_status_tests {
                     {"type":"input_text","text":"Wall time: 0.0063 seconds\nOutput:"},
                     {"type":"input_text","text":"list_threads received invalid arguments: arguments: Unrecognized key: \"projectId\"."}
                 ])),
-                "list_threads"
+                "list_threads",
+                None
             ),
             "error"
         );
         assert_eq!(
-            classify_tool_output_status(&line_with_output(json!("create_thread received invalid arguments.")), "create_thread"),
+            classify_tool_output_status(
+                &line_with_output(json!("create_thread received invalid arguments.")),
+                "create_thread",
+                None
+            ),
             "error"
         );
         // exec_command 正文里出现同名失败文本，不能误判为工具失败
         assert_eq!(
             classify_tool_output_status(
                 &line_with_output(json!("Chunk ID: a\nWall time: 0.1s\nProcess exited with code 0\nOutput:\nwrite_stdin failed: test")),
-                "exec_command"
+                "exec_command",
+                None
             ),
             "completed"
         );
         // 其他工具的失败前缀不跨工具误判；js 输出文本不做泛化报错猜测
         assert_eq!(
-            classify_tool_output_status(&line_with_output(json!("write_stdin failed: Unknown process id")), "exec_command"),
+            classify_tool_output_status(
+                &line_with_output(json!("write_stdin failed: Unknown process id")),
+                "exec_command",
+                None
+            ),
             "completed"
         );
         assert_eq!(
-            classify_tool_output_status(&line_with_output(json!("ERR ReferenceError: WebSocket is not defined")), "js"),
+            classify_tool_output_status(
+                &line_with_output(json!("ERR ReferenceError: WebSocket is not defined")),
+                "js",
+                None
+            ),
             "completed"
         );
+    }
+
+    #[test]
+    fn classifies_high_confidence_expected_nonzero_commands() {
+        assert_eq!(
+            classify_cmd("diff a b", exit_output(1, "1c1\n< a\n---\n> b")),
+            "expected_nonzero"
+        );
+        assert_eq!(
+            classify_cmd(
+                r#"ssh -o ConnectTimeout=8 nas "cd /tmp && diff a b""#,
+                exit_output(1, "1c1\n< a\n---\n> b")
+            ),
+            "expected_nonzero"
+        );
+        assert_eq!(
+            classify_cmd("grep -c 'request error' log", exit_output(1, "0")),
+            "expected_nonzero"
+        );
+        assert_eq!(
+            classify_cmd(
+                r#"ssh -o ConnectTimeout=8 nas "docker logs x | grep -c 'chat done'; docker logs x | grep -c 'request error'""#,
+                exit_output(1, "---\n17\n0")
+            ),
+            "expected_nonzero"
+        );
+        assert_eq!(classify_cmd("rg foo src", exit_output(1, "")), "expected_nonzero");
+        assert_eq!(
+            classify_cmd("git grep -n foo HEAD -- src/a.rs", exit_output(1, "")),
+            "expected_nonzero"
+        );
+        assert_eq!(
+            classify_cmd("git diff --exit-code a b", exit_output(1, "@@ -1 +1 @@")),
+            "expected_nonzero"
+        );
+        assert_eq!(classify_cmd("cmp a b", exit_output(1, "")), "expected_nonzero");
+        // 包装器明确 exit 0 时，仍以 0 为准
+        assert_eq!(classify_cmd("diff a b", exit_output(0, "same")), "completed");
+    }
+
+    #[test]
+    fn keeps_nonzero_failures_and_ambiguous_cases_as_errors() {
+        assert_eq!(classify_cmd("diff a b", exit_output(2, "diff: trouble")), "error");
+        assert_eq!(classify_cmd("grep foo log", exit_output(2, "")), "error");
+        assert_eq!(
+            classify_cmd(
+                "grep foo log",
+                exit_output(1, "ParserError: \nLine |\n   2 | foo")
+            ),
+            "error"
+        );
+        assert_eq!(
+            classify_cmd(
+                r#"git grep -n foo HEAD -- src/{a.rs,b.rs}"#,
+                exit_output(1, "ParserError: \nLine |\nMissing argument in parameter list.")
+            ),
+            "error"
+        );
+        assert_eq!(
+            classify_cmd(
+                r#"ssh nas "python3 -c 'print(1)' && grep -n foo file""#,
+                exit_output(1, r#"/bin/bash: -c: line 1: unexpected EOF while looking for matching quote"#)
+            ),
+            "error"
+        );
+        assert_eq!(
+            classify_cmd(
+                r#"rg -l foo src 2>$null | Select-Object -First 20"#,
+                exit_output(1, "C:\\a\nC:\\b")
+            ),
+            "error"
+        );
+        assert_eq!(
+            classify_cmd("grep -c 'chat done' log", exit_output(1, "17")),
+            "error"
+        );
+        assert_eq!(
+            classify_cmd(
+                "python -c 'raise RuntimeError()'",
+                exit_output(1, "Traceback (most recent call last):\nRuntimeError")
+            ),
+            "error"
+        );
+        assert_eq!(classify_cmd("some-unknown-command", exit_output(1, "")), "error");
+        assert_eq!(
+            classify_cmd(
+                "diff a b",
+                exit_output(1, "Traceback (most recent call last):\nboom")
+            ),
+            "error"
+        );
+        // rg 同时有匹配输出与 Windows 本地化错误行时，不能因为终端命令是 rg 就吞成预期非零
+        assert_eq!(
+            classify_cmd(
+                r#"rg -n -- "foo" src --glob '*.css'"#,
+                exit_output(
+                    1,
+                    "rg: --glob: 系统找不到指定的文件。 (os error 2)\nsrc\\a.css:1:foo"
+                )
+            ),
+            "error"
+        );
+        // 普通 no-match 要求输出为空；带匹配行的 exit 1 属于异常情况
+        assert_eq!(
+            classify_cmd("rg foo src", exit_output(1, "src\\a.ts:1:foo")),
+            "error"
+        );
+    }
+
+    #[test]
+    fn reported_thread_nonzero_exit_cases_are_split_conservatively() {
+        assert_eq!(
+            classify_cmd(
+                r#"ssh -o ConnectTimeout=8 nas "cd /volume2/docker/opencode2api && cat docker-compose.yml; echo ---; diff docker-compose.yml.bak-20261206 docker-compose.yml""#,
+                exit_output(1, "7,8c7,8\n< a\n---\n> b")
+            ),
+            "expected_nonzero"
+        );
+        assert_eq!(
+            classify_cmd(
+                r#"ssh -o ConnectTimeout=8 nas "docker logs x | grep -c 'chat done'; docker logs x | grep -c 'request error'""#,
+                exit_output(1, "---\n17\n0")
+            ),
+            "expected_nonzero"
+        );
+        assert_eq!(
+            classify_cmd(
+                r#"ssh -o ConnectTimeout=8 nas "docker exec x sh -c 'cat a' | python3 -c \"print(1)\"""#,
+                exit_output(1, "ParserError: \nLine |\n   2 | Missing argument in parameter list.")
+            ),
+            "error"
+        );
+        assert_eq!(
+            classify_cmd(
+                "@'\nprint('x')\n'@ | python -",
+                exit_output(1, "Traceback (most recent call last):\nUnicodeEncodeError: 'gbk' codec can't encode character")
+            ),
+            "error"
+        );
+        assert_eq!(
+            classify_cmd(
+                r#"rg -l "foo" "$env:USERPROFILE\.zcode" 2>$null | Select-Object -First 20"#,
+                exit_output(1, "C:\\Users\\a\nC:\\Users\\b")
+            ),
+            "error"
+        );
+    }
+
+    #[test]
+    fn extracts_exec_command_arguments_for_parser_wiring() {
+        let args = json!({"cmd": "grep -c x log"}).to_string();
+        let line = json!({
+            "timestamp": "2026-12-26T18:00:00Z",
+            "type": "response_item",
+            "payload": {
+                "type": "function_call",
+                "name": "exec_command",
+                "arguments": args,
+                "call_id": "call_1"
+            }
+        })
+        .to_string();
+        assert_eq!(
+            extract_exec_command(line.as_bytes(), "exec_command").as_deref(),
+            Some("grep -c x log")
+        );
+        assert_eq!(extract_exec_command(line.as_bytes(), "write_stdin"), None);
+    }
+
+    #[test]
+    fn parser_wires_command_into_expected_nonzero_classification() {
+        let dir = std::env::temp_dir().join(format!(
+            "codex-expected-nonzero-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sid = "019b0000-0000-7000-8000-000000000001";
+        let path = dir.join(format!("rollout-2026-12-28T00-00-00-{sid}.jsonl"));
+        let diff_args = json!({"cmd": "diff a b"}).to_string();
+        let py_args = json!({"cmd": "python -c 'raise RuntimeError()'"}).to_string();
+        let lines = vec![
+            json!({
+                "timestamp": "2026-12-28T09:00:00.000Z",
+                "type": "session_meta",
+                "payload": {"id": sid, "cwd": "C:\\proj", "model_provider": "openai"}
+            })
+            .to_string(),
+            json!({
+                "timestamp": "2026-12-28T09:00:01.000Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call",
+                    "name": "exec_command",
+                    "arguments": diff_args,
+                    "call_id": "call_diff"
+                }
+            })
+            .to_string(),
+            json!({
+                "timestamp": "2026-12-28T09:00:02.000Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call_output",
+                    "call_id": "call_diff",
+                    "output": "Chunk ID: a\nWall time: 0.1s\nProcess exited with code 1\nOutput:\n1c1\n< a\n---\n> b"
+                }
+            })
+            .to_string(),
+            json!({
+                "timestamp": "2026-12-28T09:00:03.000Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call",
+                    "name": "exec_command",
+                    "arguments": py_args,
+                    "call_id": "call_py"
+                }
+            })
+            .to_string(),
+            json!({
+                "timestamp": "2026-12-28T09:00:04.000Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call_output",
+                    "call_id": "call_py",
+                    "output": "Chunk ID: a\nWall time: 0.1s\nProcess exited with code 1\nOutput:\nTraceback (most recent call last):\nRuntimeError"
+                }
+            })
+            .to_string(),
+        ];
+        fs::write(&path, lines.join("\n") + "\n").unwrap();
+        let meta = fs::metadata(&path).unwrap();
+        let file = RolloutFile {
+            path: path.clone(),
+            canonical: path.to_string_lossy().to_string(),
+            size: meta.len(),
+            mtime: 0,
+            is_zst: false,
+        };
+        let parsed = parse_rollout_file(&file, &StateMeta::default());
+        assert_eq!(parsed.tools.len(), 2);
+        assert_eq!(parsed.tools[0].status, "expected_nonzero");
+        assert_eq!(parsed.tools[1].status, "error");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3896,6 +4643,9 @@ mod tool_output_status_tests {
         let mut s = String::from("{\"type\":\"response_item\",\"payload\":{\"output\":\"Process exited with code 3\\nOutput: ");
         s.push_str(&"A".repeat(3 * 1024 * 1024));
         s.push_str("\"}}");
-        assert_eq!(classify_tool_output_status(s.as_bytes(), "exec_command"), "error");
+        assert_eq!(
+            classify_tool_output_status(s.as_bytes(), "exec_command", None),
+            "error"
+        );
     }
 }

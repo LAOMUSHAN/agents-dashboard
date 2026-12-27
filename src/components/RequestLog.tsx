@@ -929,27 +929,37 @@ function GroupBreakdown({
   g,
   metric,
   live,
+  expectedNonzeroCount = 0,
 }: {
   g: RequestGroup;
   metric: BreakdownMetric;
   live?: BreakdownLive | null;
+  /** 仅在调用统计卡底部补一行说明；不占对话行标题空间 */
+  expectedNonzeroCount?: number;
 }) {
   const subRows = g.requests.filter((r) => isGroupChildRow(g, r));
   // 仅 Antigravity 对话 + 主模型为 Gemini 放宽到 15s/30s；子智能体行（含 DSH worker）在卡内仍走默认 5s/10s
   const ttftThresholds = resolveTtftThresholds(g.source, groupPrimaryModel(g)?.modelId);
   return (
-    <BreakdownCard
-      metric={metric}
-      total={groupStats(g.requests)}
-      buckets={agentBuckets(g, true)}
-      subTotal={subRows.length > 0 ? groupStats(subRows) : null}
-      primaryCurrency={groupPrimaryCurrency(g)}
-      scope="session"
-      live={live}
-      sparkline={metric === "flow" ? flowSparkline(g.requests) : undefined}
-      ttftNote={g.source === "antigravity" ? "含思考段" : undefined}
-      ttftThresholds={ttftThresholds}
-    />
+    <>
+      <BreakdownCard
+        metric={metric}
+        total={groupStats(g.requests)}
+        buckets={agentBuckets(g, true)}
+        subTotal={subRows.length > 0 ? groupStats(subRows) : null}
+        primaryCurrency={groupPrimaryCurrency(g)}
+        scope="session"
+        live={live}
+        sparkline={metric === "flow" ? flowSparkline(g.requests) : undefined}
+        ttftNote={g.source === "antigravity" ? "含思考段" : undefined}
+        ttftThresholds={ttftThresholds}
+      />
+      {expectedNonzeroCount > 0 && (
+        <div className="mt-2 border-t border-border/50 pt-1.5 text-[9.5px] leading-snug text-muted-foreground/75">
+          另有 {fmtNumber(expectedNonzeroCount)} 次非零退出，未计入报错与红点。
+        </div>
+      )}
+    </>
   );
 }
 
@@ -1129,6 +1139,8 @@ function ErrorAttributionHintCard({
   const mainToolErr = breakdown?.mainToolErrors ?? 0;
   const childModelErr = breakdown?.childModelErrors ?? 0;
   const childToolErr = breakdown?.childToolErrors ?? 0;
+  const mainExpectedNonzero = breakdown?.mainExpectedNonzero ?? 0;
+  const childExpectedNonzero = breakdown?.childExpectedNonzero ?? 0;
 
   const buildCallErrorRows = (
     modelSlices: { key: string; count: number }[] | undefined,
@@ -1147,8 +1159,35 @@ function ErrorAttributionHintCard({
       }),
     ]);
 
+  const buildExpectedRows = (
+    slices: { key: string; count: number }[] | undefined,
+  ): AttributionSliceRow[] =>
+    collapseSlices(
+      (slices ?? []).map((s) => {
+        const toolName = s.key.startsWith("tool:") ? s.key.slice(5) : s.key;
+        return { key: s.key, label: toolName, kindTag: "工具", mono: true, count: s.count };
+      }),
+    );
+
   const mainRows = buildCallErrorRows(breakdown?.mainModelSlices, breakdown?.mainToolSlices);
   const mainTotal = mainRows.reduce((s, r) => s + r.count, 0) || mainModelErr + mainToolErr;
+  const mainExpectedRows = buildExpectedRows(breakdown?.mainExpectedNonzeroSlices);
+  const childExpectedRows = buildExpectedRows(breakdown?.childExpectedNonzeroSlices);
+  const expectedTotal = mainExpectedNonzero + childExpectedNonzero;
+  const expectedChips = [
+    ...mainExpectedRows.map((r) => ({
+      key: `main:${r.key}`,
+      label: r.label,
+      count: r.count,
+      scope: "主",
+    })),
+    ...childExpectedRows.map((r) => ({
+      key: `sub:${r.key}`,
+      label: r.label,
+      count: r.count,
+      scope: "子",
+    })),
+  ];
 
   const hasFailedWorkers = Boolean(workerSummary && workerSummary.failedRuns > 0);
   let subRows: AttributionSliceRow[];
@@ -1172,6 +1211,7 @@ function ErrorAttributionHintCard({
 
   // 子侧完全无报错时不渲染子单元、图例和子侧统计项；无子任务时不再出现“子智能体 · 无报错”
   const showSubUnit = hasFailedWorkers || subTotal > 0;
+  const hasExpectedNonzero = expectedTotal > 0;
   const effSubSource = workerSummary && workerSummary.totalRuns > 0 ? "dsh" : subSource ?? mainSource;
   const mainAllCount = mainRows.reduce((s, r) => s + r.count, 0) || mainTotal || 1;
   const subAllCount = subRows.reduce((s, r) => s + r.count, 0) || subTotal || 1;
@@ -1286,6 +1326,56 @@ function ErrorAttributionHintCard({
         </div>
       )}
 
+      {hasExpectedNonzero && (
+        <div className="mt-3 border-t border-border/50 pt-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-1.5">
+              <span className="size-1.5 shrink-0 rounded-full bg-muted-foreground/45" aria-hidden />
+              <span className="truncate text-[11px] font-medium" style={{ color: "var(--cds-text-primary)" }}>
+                非零退出（不计入报错）
+              </span>
+            </div>
+            <div className="flex shrink-0 items-baseline gap-1 tabular-nums">
+              <span className="text-[20px] font-semibold leading-none">{fmtNumber(expectedTotal)}</span>
+              <span className="text-[11px] text-muted-foreground">次</span>
+            </div>
+          </div>
+          <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-muted-foreground">
+            {mainExpectedNonzero > 0 && (
+              <span className="inline-flex items-center gap-1">
+                <Swatch tier="main" source={mainSource} />
+                主智能体{" "}
+                <span className="font-medium text-foreground tabular-nums">{fmtNumber(mainExpectedNonzero)}</span>
+              </span>
+            )}
+            {childExpectedNonzero > 0 && (
+              <span className="inline-flex items-center gap-1">
+                <Swatch tier="sub" source={effSubSource} />
+                子智能体{" "}
+                <span className="font-medium text-foreground tabular-nums">{fmtNumber(childExpectedNonzero)}</span>
+              </span>
+            )}
+          </div>
+          {expectedChips.length > 0 && (
+            <div className="mt-1.5 flex flex-wrap gap-1.5">
+              {expectedChips.map((c) => (
+                <span
+                  key={c.key}
+                  className="inline-flex items-center gap-1 rounded-full bg-accent/70 px-1.5 py-px font-mono text-[9.5px] text-foreground/80"
+                >
+                  <span className="font-sans text-muted-foreground">{c.scope}</span>
+                  {c.label}
+                  <span className="font-sans text-muted-foreground">×{fmtNumber(c.count)}</span>
+                </span>
+              ))}
+            </div>
+          )}
+          <div className="mt-1.5 text-[9.5px] leading-snug text-muted-foreground/75">
+            仅将高置信语义的正常非零退出单列（如 diff 有差异、grep / rg 无匹配）；调用记录保留，不计入报错数与红点。
+          </div>
+        </div>
+      )}
+
       <StatStrip items={statItems} />
 
       <div className="mt-2 text-[9.5px] leading-snug text-muted-foreground/75">
@@ -1296,8 +1386,10 @@ function ErrorAttributionHintCard({
           </div>
         )}
         {okReceipts != null && `正常回执 ${fmtNumber(okReceipts)} 次 · `}
-        模型 / 工具报错按调用状态计{showSubUnit ? "（含全部子任务，重试另计）" : "（重试另计）"}；Worker 失败按进程退出计，未返回结果的工具中断不计工具报错
-        {hiddenInSingleScope && <div className="mt-0.5">当前单源视图子智能体仅作外部归属提示，未计入行内红点。</div>}
+        模型 / 工具报错按调用状态计{showSubUnit ? "（含全部子任务，重试另计）" : "（重试另计）"}；预期非零退出单列，不计入报错数与红点；Worker 失败按进程退出计，未返回结果的工具中断不计工具报错
+        {hiddenInSingleScope && (
+          <div className="mt-0.5">当前单源视图子智能体仅作外部归属提示，未计入行内红点与调用卡的非零退出说明。</div>
+        )}
       </div>
     </div>
   );
@@ -3010,6 +3102,8 @@ export function RequestLog({
               const runningSids = new Set(
                 g.requests.filter((r) => r.status === "running").map((r) => r.sessionId),
               );
+              const rowErrorCount = g.rowErrorCount ?? 0;
+              const rowExpectedNonzeroCount = g.rowExpectedNonzeroCount ?? 0;
 
               return (
                 <Fragment key={g.sessionId}>
@@ -3048,8 +3142,16 @@ export function RequestLog({
                                       ? `\n实时吞吐：${fmtSpeed(liveTps)} tok/s`
                                       : `\n状态：${formatLivePhaseLabel(liveInfo?.mainPhase, liveInfo?.mainToolName, activeSubCount)}`
                                     : ""
+                                }${
+                                  rowExpectedNonzeroCount > 0
+                                    ? `\n非零退出（不计入报错）：${fmtNumber(rowExpectedNonzeroCount)} 次`
+                                    : ""
                                 }`
-                              : g.sessionId
+                              : `${g.sessionId}${
+                                  rowExpectedNonzeroCount > 0
+                                    ? `\n非零退出（不计入报错）：${fmtNumber(rowExpectedNonzeroCount)} 次`
+                                    : ""
+                                }`
                           }
                         >
                           {g.title ?? "(无标题会话)"}
@@ -3107,7 +3209,7 @@ export function RequestLog({
                             </span>
                           </Hint>
                         )}
-                        {(g.rowErrorCount ?? 0) > 0 && (
+                        {rowErrorCount > 0 && (
                           <Hint
                             className={cn(BREAKDOWN_CARD_CLASS, "w-[360px]")}
                             openDelay={120}
@@ -3133,16 +3235,29 @@ export function RequestLog({
                               onClick={(e) => e.stopPropagation()}
                             >
                               <StatusDot kind="error" />
-                              {g.rowErrorCount ?? 0}
+                              {rowErrorCount}
                             </span>
                           </Hint>
                         )}
                         <Hint
                           className={BREAKDOWN_CARD_CLASS}
                           openDelay={160}
-                          content={<GroupBreakdown g={g} metric="calls" />}
+                          content={
+                            <GroupBreakdown
+                              g={g}
+                              metric="calls"
+                              expectedNonzeroCount={rowExpectedNonzeroCount}
+                            />
+                          }
                         >
-                          <span className="shrink-0 rounded-full bg-accent px-1.5 py-0.5 text-[10px] text-muted-foreground tabular-nums transition-colors hover:text-foreground">
+                          <span
+                            aria-label={
+                              rowExpectedNonzeroCount > 0
+                                ? `${fmtNumber(s.calls)} 次调用，另有 ${fmtNumber(rowExpectedNonzeroCount)} 次非零退出（不计入报错）`
+                                : undefined
+                            }
+                            className="shrink-0 rounded-full bg-accent px-1.5 py-0.5 text-[10px] text-muted-foreground tabular-nums transition-colors hover:text-foreground"
+                          >
                             {fmtNumber(s.calls)}
                           </span>
                         </Hint>
