@@ -1,5 +1,9 @@
 import { fmtSeconds } from "@/format";
+import { TTFT_THRESHOLDS_DEFAULT, ttftTone, type TtftThresholds } from "@/lib/ttftScale";
 import { cn } from "@/lib/utils";
+
+export { TTFT_THRESHOLDS_ANTIGRAVITY, TTFT_THRESHOLDS_DEFAULT, ttftTone } from "@/lib/ttftScale";
+export type { TtftThresholds } from "@/lib/ttftScale";
 
 /* ==========================================================================
    数据可视化原子：KPI 火花线、比例条、堆叠条、耗时瀑布、命中率药丸。
@@ -228,18 +232,22 @@ export function HitRatePill({
 }
 
 /**
- * 首字延迟药丸：≤5s 绿、5–10s 黄、>10s 红，样式与命中率药丸一致。
+ * 首字延迟药丸：默认 ≤5s 绿、5–10s 黄、>10s 红，样式与命中率药丸一致。
+ * 传入 thresholds 可切换阈值（Antigravity 对话 + Gemini 模型用 15s / 30s）。
  * 传入 label 可保留调用方原有格式（如延迟面板的 ms 级 fmtDuration）。
  */
 export function TtftPill({
   ms,
   label,
   size = "md",
+  thresholds = TTFT_THRESHOLDS_DEFAULT,
 }: {
   ms: number | null | undefined;
   label?: string;
   /** sm = 卡片明细行；md = 表格单元；lg = 卡片主数字 */
   size?: PillSize;
+  /** 首字色阶阈值：默认 5s/10s；Antigravity 对话（Gemini 模型）传 15s/30s */
+  thresholds?: TtftThresholds;
 }) {
   if (ms == null || !Number.isFinite(ms)) {
     return <span className="text-[11px] text-muted-foreground">—</span>;
@@ -250,7 +258,7 @@ export function TtftPill({
         "inline-flex items-center rounded-full font-medium tabular-nums",
         PILL_SIZE[size],
         size === "md" && "px-2",
-        TONE_CLASS[ttftTone(ms)],
+        TONE_CLASS[ttftTone(ms, thresholds)],
       )}
     >
       {label ?? fmtSeconds(ms)}
@@ -289,10 +297,4 @@ export function fmtHitPct(rate: number): string {
 export function hitTone(rate: number): StatusTone {
   const shown = Number(fmtHitPct(rate));
   return shown >= 90 ? "success" : shown >= 80 ? "warn" : "danger";
-}
-
-/** 首字色阶：≤5s 绿 / 5–10s 黄 / >10s 红，按展示的 0.1s 精度判定 */
-export function ttftTone(ms: number): StatusTone {
-  const shownSec = Math.round((ms / 1000) * 10) / 10;
-  return shownSec <= 5 ? "success" : shownSec <= 10 ? "warn" : "danger";
 }

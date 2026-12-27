@@ -41,6 +41,7 @@ import {
 } from "../format";
 import { SOURCE_ORDER, sourceColorVar, sourceLabel, sourceMeta } from "@/lib/sourceRegistry";
 import { normalizeModelKey, pickCanonicalModelLabel } from "../lib/modelNormalize";
+import { resolveTtftThresholds } from "../lib/ttftScale";
 import type { DrillTimeRange } from "@/lib/trendGranularity";
 import { CalendarClock, ChevronDown, ChevronRight, GitBranch, ScrollText, X } from "lucide-react";
 import { Panel } from "./ui/panel";
@@ -934,6 +935,8 @@ function GroupBreakdown({
   live?: BreakdownLive | null;
 }) {
   const subRows = g.requests.filter((r) => isGroupChildRow(g, r));
+  // 仅 Antigravity 对话 + 主模型为 Gemini 放宽到 15s/30s；子智能体行（含 DSH worker）在卡内仍走默认 5s/10s
+  const ttftThresholds = resolveTtftThresholds(g.source, groupPrimaryModel(g)?.modelId);
   return (
     <BreakdownCard
       metric={metric}
@@ -945,6 +948,7 @@ function GroupBreakdown({
       live={live}
       sparkline={metric === "flow" ? flowSparkline(g.requests) : undefined}
       ttftNote={g.source === "antigravity" ? "含思考段" : undefined}
+      ttftThresholds={ttftThresholds}
     />
   );
 }
@@ -2628,6 +2632,8 @@ export function RequestLog({
               const rowBuckets = hasVisibleMultiSource ? agentBuckets(g) : null;
               // 模型列主芯片 = 主智能体用量最多的模型（与费用列主币种同源）
               const primaryModel = groupPrimaryModel(g);
+              // 对话行首字阈值：Antigravity 对话且主模型为 Antigravity 自有 Gemini 模型时放宽到 15s/30s，其余默认 5s/10s
+              const convTtftThresholds = resolveTtftThresholds(g.source, primaryModel?.modelId);
               const dotSources =
                 g.collabSources && g.collabSources.length > 1
                   ? g.collabSources
@@ -3188,7 +3194,7 @@ export function RequestLog({
                         openDelay={180}
                       >
                         <span className="flex w-full justify-center">
-                          <TtftPill ms={s.ttft} />
+                          <TtftPill ms={s.ttft} thresholds={convTtftThresholds} />
                         </span>
                       </Hint>
                     </td>

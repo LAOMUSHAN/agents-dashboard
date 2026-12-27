@@ -2,7 +2,17 @@ import { Fragment, useId, type CSSProperties, type ReactNode } from "react";
 import { fmtAmount, fmtConcurrency, fmtDuration, fmtNumber, fmtSeconds, fmtSpeed, fmtTokens, hasConcurrency, moneyRate } from "@/format";
 import { sourceColorVar, sourceLabel, sourceMeta } from "@/lib/sourceRegistry";
 import { cn } from "@/lib/utils";
-import { HitRatePill, TtftPill, Waterfall, fmtHitPct, hitTone, ttftTone, type StatusTone } from "../ui/data-viz";
+import {
+  HitRatePill,
+  TTFT_THRESHOLDS_DEFAULT,
+  TtftPill,
+  Waterfall,
+  fmtHitPct,
+  hitTone,
+  ttftTone,
+  type StatusTone,
+  type TtftThresholds,
+} from "../ui/data-viz";
 
 /* ==========================================================================
    请求日志悬停卡（F1 · 焦点列矩阵）：七列共用同一张卡
@@ -302,21 +312,26 @@ function Matrix({
   total,
   primary,
   unitHeader = "执行单元",
+  ttftThresholds,
 }: {
   focus: ColKey;
   sections: MatrixSection[];
   total: BreakdownStats;
   primary: CostCurrency;
   unitHeader?: string;
+  /** 对话级首字阈值（Antigravity 对话 + Gemini 模型传 15s/30s）：只作用于主智能体行与合计行，子智能体行恒走默认 5s/10s */
+  ttftThresholds?: TtftThresholds;
 }) {
-  const value = (key: ColKey, s: BreakdownStats): ReactNode => {
+  const value = (key: ColKey, s: BreakdownStats, ttftScale?: TtftThresholds): ReactNode => {
     switch (key) {
       case "calls":
         return fmtNumber(s.calls);
       case "tokens":
         return fmtTokens(s.input + s.output);
       case "ttft":
-        return s.ttft == null ? "—" : <span className={TONE_TEXT[ttftTone(s.ttft)]}>{fmtSeconds(s.ttft)}</span>;
+        return s.ttft == null ? "—" : (
+          <span className={TONE_TEXT[ttftTone(s.ttft, ttftScale)]}>{fmtSeconds(s.ttft)}</span>
+        );
       case "hit": {
         const r = hitRate(s);
         return r == null ? "—" : <span className={TONE_TEXT[hitTone(r)]}>{fmtHitPct(r)}%</span>;
@@ -359,7 +374,10 @@ function Matrix({
 
   const firstBodyKey = sections[0]?.label ? `sec:${sections[0].key}` : sections[0]?.rows[0]?.key;
 
-  const dataCells = (s: BreakdownStats, opts: { second: boolean; model?: boolean; first?: boolean }) =>
+  const dataCells = (
+    s: BreakdownStats,
+    opts: { second: boolean; model?: boolean; first?: boolean; ttftThresholds?: TtftThresholds },
+  ) =>
     COLS.map((c, i) => {
       const on = c.key === focus;
       const sub = on && opts.second ? secondLine(c.key, s) : null;
@@ -375,7 +393,7 @@ function Matrix({
               : "text-foreground/55",
           )}
         >
-          {value(c.key, s)}
+          {value(c.key, s, opts.ttftThresholds)}
           {sub && (
             <span className="block text-[9.5px] font-normal text-muted-foreground">{sub}</span>
           )}
@@ -512,7 +530,13 @@ function Matrix({
             {sec.rows.map((r) => (
               <tr key={r.key} className="transition-colors hover:[&>td]:text-foreground">
                 {labelCell(r)}
-                {dataCells(r.stats, { second: true, model: r.kind === "model", first: r.key === firstBodyKey })}
+                {dataCells(r.stats, {
+                  second: true,
+                  model: r.kind === "model",
+                  first: r.key === firstBodyKey,
+                  // 仅主智能体（含其模型行）跟随对话阈值；子智能体行（如 DSH worker）保持默认 5s/10s
+                  ttftThresholds: r.tier === "main" ? ttftThresholds : undefined,
+                })}
               </tr>
             ))}
           </Fragment>
@@ -530,7 +554,7 @@ function Matrix({
                   on ? cn("font-bold text-foreground", BAND_BODY, "band-bottom") : "font-medium text-foreground/70",
                 )}
               >
-                {value(c.key, total)}
+                {value(c.key, total, ttftThresholds)}
               </td>
             );
           })}
@@ -621,6 +645,7 @@ export function BreakdownCard({
   unitHeader,
   eyebrowScope,
   ttftNote,
+  ttftThresholds,
 }: {
   metric: BreakdownMetric;
   total: BreakdownStats;
@@ -643,6 +668,8 @@ export function BreakdownCard({
   eyebrowScope?: string;
   /** 「首字」卡首行右侧口径备注（仅 antigravity 对话悬停卡传「含思考段」） */
   ttftNote?: string;
+  /** 对话级首字阈值（仅 Antigravity 对话 + Gemini 模型传 15s/30s；其余默认 5s/10s） */
+  ttftThresholds?: TtftThresholds;
 }) {
   const multi = buckets.length > 1;
   const isModel = metric === "model";
@@ -675,7 +702,7 @@ export function BreakdownCard({
       heroUnit = "Token";
       break;
     case "ttft":
-      hero = <TtftPill ms={total.ttft} size="lg" />;
+      hero = <TtftPill ms={total.ttft} size="lg" thresholds={ttftThresholds} />;
       heroUnit = isRequest ? "首字" : "平均首字";
       break;
     case "hit":
@@ -944,11 +971,13 @@ export function BreakdownCard({
       } else if (ttftPart == null) {
         footer = isRequest ? "该请求缺少首字时间戳，无法拆分" : "缺少首字时间戳，无法拆分";
       } else if (metric === "ttft") {
+        const scale = ttftThresholds ?? TTFT_THRESHOLDS_DEFAULT;
+        const legend = `≤${scale.greenSec}s 绿 / ${scale.greenSec}–${scale.yellowSec}s 黄 / >${scale.yellowSec}s 红`;
         footer = isRequest
-          ? `≤5s 绿 / 5–10s 黄 / >10s 红 · 耗时条按组内最长 ${fmtDuration(waterfallMaxMs ?? null)} 压缩`
+          ? `${legend} · 耗时条按组内最长 ${fmtDuration(waterfallMaxMs ?? null)} 压缩`
           : `按 ${fmtNumber(total.calls)} 条请求${
               total.ttftCount < total.calls ? ` · ${fmtNumber(total.ttftCount)} 条有首字` : ""
-            } · ≤5s 绿 / 5–10s 黄 / >10s 红`;
+            } · ${legend}`;
       } else {
         footer = "总速 = 输出 ÷ 耗时 · 解码 = 输出 ÷ (耗时 − 首字)";
       }
@@ -1042,7 +1071,14 @@ export function BreakdownCard({
         </>
       )}
 
-      <Matrix focus={focus} sections={sections} total={total} primary={primaryCurrency} unitHeader={unitHeader} />
+      <Matrix
+        focus={focus}
+        sections={sections}
+        total={total}
+        primary={primaryCurrency}
+        unitHeader={unitHeader}
+        ttftThresholds={ttftThresholds}
+      />
 
       <StatStrip items={cells} />
 
