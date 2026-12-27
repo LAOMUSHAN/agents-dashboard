@@ -143,7 +143,7 @@ export const TOKENS_HINT = (
 
 export const SPEED_HINT = (
   <HintText title="速度与首 token 口径">
-    上行为总速度（输出 ÷ LLM 耗时），下行为解码速度（输出 ÷ (LLM 耗时 − 首 token)）。Antigravity 首 token 含思考阶段，解码速度与首 token 口径与其他来源不同。
+    上行为总速度（输出 ÷ LLM 耗时），下行为解码速度（输出 ÷ (LLM 耗时 − 首 token)）。
   </HintText>
 );
 

@@ -24,9 +24,11 @@
 //!   跳过父会话重放前缀，只保留子线程真实新增调用。
 //! - `duration_ms` 用上一条 `task_started`/用户消息/工具回包时间到本步 `token_usage_record`
 //!   或末条 LLM 输出项时间戳反推，剔除旧版 `token_count` 滞后带入的工具执行耗时。
-//! - `time_to_first_token_ms` 按方案 A2 计算：先用末条思考项到末条正文/工具项的真实时间窗
-//!   测得正文吐字速率 `v = (output - reasoning) / vis_dt`，再按 `duration_ms - output / v`
-//!   得出等效首 token 耗时，使查询层 `output / (duration - ttft)` 严格等于真实正文解码速度。
+//! - `time_to_first_token_ms` 统一为「首 token（含思考段）」：优先取 `event_msg/item_completed`
+//!   中本步首个 Reasoning / AgentMessage 项的 `started_at_ms` 减该步起点（真实首 token 时间，
+//!   与 DSH / Claude 口径一致）；旧日志没有该字段时回退方案 A2：用末条思考项到末条正文/工具项
+//!   的真实时间窗测得正文吐字速率 `v = (output - reasoning) / vis_dt`，再按
+//!   `duration_ms - output / v` 得出等效首 token 耗时。
 
 use crate::error::AppError;
 use chrono::DateTime;
@@ -50,6 +52,10 @@ const SESSION_META_VERSION: &str = "1";
 /// 不清历史账本）。v2：识别 `<tool> failed:`、`<tool> received invalid arguments` 与
 /// `view_image` 的 `unable to locate image at ...`。
 const TOOL_STATUS_VERSION: &str = "2";
+/// 首 token 口径迁移版本：升级后清空 codex_files 指纹触发全量重解析（不 bump SCHEMA_VERSION、
+/// 不清历史账本）。v1：首 token 改为优先取 event_msg/item_completed 的 started_at_ms（本步
+/// 首个 Reasoning / AgentMessage 项的开始时间，真实首 token、含思考段），旧日志回退方案 A2。
+const FIRST_TOKEN_VERSION: &str = "1";
 /// 单次 LLM 请求耗时上限（10 分钟）；超过视为审批等待或系统休眠，耗时记 NULL 避免拉偏速度
 const MAX_LLM_DURATION_MS: i64 = 600_000;
 /// 方案 A2 正文段测速门槛：过滤极短正文与时间戳量化噪声
@@ -308,6 +314,12 @@ impl CodexIndexer {
                 [TOOL_STATUS_VERSION],
             )
             .map_err(db_err)?;
+            conn.execute(
+                "INSERT INTO codex_meta(key, value) VALUES('first_token_version', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [FIRST_TOKEN_VERSION],
+            )
+            .map_err(db_err)?;
             self.last_state_stamp = None;
         } else if self.last_state_stamp.is_none() {
             // 从持久化 meta 恢复上次 state_5.sqlite 指纹，冷启动无需无故重扫 state 库
@@ -419,6 +431,39 @@ impl CodexIndexer {
             false
         };
 
+        // 首 token 口径升级（优先取 event_msg/item_completed 的 started_at_ms 作为真实首 token，
+        // 旧日志回退方案 A2）：与 tool_status_version 同法，只清 codex_files 文件指纹触发全量
+        // 重解析，不 bump SCHEMA_VERSION、不清 codex_model_usage / codex_tool_usage / codex_session 历史总账。
+        let first_token_migrated = if !full_rebuild {
+            let fv: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM codex_meta WHERE key = 'first_token_version'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| AppError::Unavailable(format!("读取 Codex 首 token 迁移版本失败: {e}")))?;
+            if fv.as_deref() != Some(FIRST_TOKEN_VERSION) {
+                let tx = conn
+                    .transaction()
+                    .map_err(|e| AppError::Unavailable(format!("开启 Codex 首 token 迁移事务失败: {e}")))?;
+                tx.execute("DELETE FROM codex_files", []).map_err(db_err)?;
+                tx.execute(
+                    "INSERT INTO codex_meta(key, value) VALUES('first_token_version', ?1)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    [FIRST_TOKEN_VERSION],
+                )
+                .map_err(db_err)?;
+                tx.commit()
+                    .map_err(|e| AppError::Unavailable(format!("提交 Codex 首 token 迁移失败: {e}")))?;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
         let stored = load_stored_files(&conn)?;
         let discovered = discover_rollout_files(&self.codex_home);
         let live_paths: HashSet<String> = discovered.iter().map(|f| f.canonical.clone()).collect();
@@ -509,6 +554,7 @@ impl CodexIndexer {
             && !full_rebuild
             && !state_changed
             && !tool_status_migrated
+            && !first_token_migrated
         {
             self.last_check = Some(Instant::now());
             if let Some(cached) = &self.last_stats {
@@ -847,6 +893,7 @@ impl CodexIndexer {
             || provider_scope_migrated
             || tool_status_migrated
             || session_meta_migrated
+            || first_token_migrated
             || !parsed.is_empty()
             || !migrated_old_paths.is_empty()
             || state_applied;
@@ -1423,6 +1470,9 @@ fn parse_reader<R: BufRead>(
     let mut last_llm_out_ms: Option<i64> = None;
     let mut last_reasoning_ms: Option<i64> = None;
     let mut last_visible_ms: Option<i64> = None;
+    // 本步首个 LLM 输出项（Reasoning / AgentMessage）的开始时间：event_msg/item_completed 的
+    // started_at_ms，即真实首 token 时间戳（含思考段）
+    let mut first_token_ms: Option<i64> = None;
     // 正在进行中的 LLM 调用起点（task_started / tool_output 收齐后置位，usage / task_complete / tool_call 清零）
     let mut active_call_start_ms: Option<i64> = None;
 
@@ -1560,10 +1610,26 @@ fn parse_reader<R: BufRead>(
             continue;
         }
 
+        // 2.5) event_msg/item_completed：只取 LLM 输出项（Reasoning / AgentMessage）的
+        // started_at_ms 作为本步首个 token 的时间戳（真实首 token，含思考段）。item 正文可能是
+        // 数 MB 的工具输出，只做行首/行尾字节提取，绝不整行反序列化。
+        if contains_bytes(head, b"\"type\":\"item_completed\"") {
+            if contains_bytes(head, b"\"item\":{\"type\":\"Reasoning\"")
+                || contains_bytes(head, b"\"item\":{\"type\":\"AgentMessage\"")
+            {
+                let tail_start = buf.len().saturating_sub(FAST_EDGE_BYTES);
+                if let Some(ts) = extract_json_i64(&buf[tail_start..], b"\"started_at_ms\":") {
+                    if first_token_ms.map_or(true, |cur| ts < cur) {
+                        first_token_ms = Some(ts);
+                    }
+                }
+            }
+            continue;
+        }
+
         // 3) 明确可跳过的高频大体积类型
         if contains_bytes(head, b"\"type\":\"world_state\"")
             || contains_bytes(head, b"\"type\":\"compacted\"")
-            || contains_bytes(head, b"\"type\":\"item_completed\"")
             || contains_bytes(head, b"\"type\":\"thread_settings_applied\"")
         {
             continue;
@@ -1616,7 +1682,9 @@ fn parse_reader<R: BufRead>(
                                     };
                                     let (started_at, duration_ms) =
                                         compute_step_timing(step_start_ms, event_ts);
-                                    let ttft_ms = compute_step_ttft_ms(
+                                    let ttft_ms = step_ttft_ms(
+                                        step_start_ms,
+                                        first_token_ms,
                                         duration_ms,
                                         last_reasoning_ms,
                                         last_visible_ms,
@@ -1655,6 +1723,7 @@ fn parse_reader<R: BufRead>(
                                     last_llm_out_ms = None;
                                     last_reasoning_ms = None;
                                     last_visible_ms = None;
+                                    first_token_ms = None;
                                 }
                             }
                         }
@@ -1674,6 +1743,7 @@ fn parse_reader<R: BufRead>(
                     last_llm_out_ms = None;
                     last_reasoning_ms = None;
                     last_visible_ms = None;
+                    first_token_ms = None;
                 }
                 continue;
             }
@@ -1748,7 +1818,9 @@ fn parse_reader<R: BufRead>(
                                 };
                                 let (started_at, duration_ms) =
                                     compute_step_timing(step_start_ms, end_ms);
-                                let ttft_ms = compute_step_ttft_ms(
+                                let ttft_ms = step_ttft_ms(
+                                    step_start_ms,
+                                    first_token_ms,
                                     duration_ms,
                                     last_reasoning_ms,
                                     last_visible_ms,
@@ -1786,6 +1858,7 @@ fn parse_reader<R: BufRead>(
                                 last_llm_out_ms = None;
                                 last_reasoning_ms = None;
                                 last_visible_ms = None;
+                                first_token_ms = None;
                             }
                         }
                     }
@@ -1918,6 +1991,7 @@ fn parse_reader<R: BufRead>(
                     pending_next_start_ms = Some(t);
                 } else {
                     step_start_ms = Some(t);
+                    first_token_ms = None;
                 }
                 let replay = is_fork_replay(
                     forked_from.is_some(),
@@ -1989,6 +2063,7 @@ fn parse_reader<R: BufRead>(
                     last_llm_out_ms = None;
                     last_reasoning_ms = None;
                     last_visible_ms = None;
+                    first_token_ms = None;
                 }
                 continue;
             }
@@ -2200,7 +2275,34 @@ fn compute_step_timing(step_start_ms: Option<i64>, end_ms: i64) -> (i64, Option<
     (end_ms, None)
 }
 
-/// 方案 A2：用「末条思考项 → 末条正文/工具项」的实测可见段速率反推等效首 token 耗时。
+/// 单步首 token 耗时：统一口径为真实首 token（含思考段）。
+/// 优先用 `event_msg/item_completed` 的 `started_at_ms`（本步首个 Reasoning / AgentMessage 项
+/// 的开始时间）减步起点；该字段只有较新版 Codex 才写，旧日志回退方案 A2 的等效首 token 反推。
+fn step_ttft_ms(
+    step_start_ms: Option<i64>,
+    first_token_ms: Option<i64>,
+    duration_ms: Option<i64>,
+    last_reasoning_ms: Option<i64>,
+    last_visible_ms: Option<i64>,
+    output_tokens: i64,
+    reasoning_tokens: i64,
+) -> Option<i64> {
+    if let (Some(start), Some(first), Some(dur)) = (step_start_ms, first_token_ms, duration_ms) {
+        let t = first - start;
+        if t > 0 && t < dur {
+            return Some(t);
+        }
+    }
+    compute_step_ttft_ms(
+        duration_ms,
+        last_reasoning_ms,
+        last_visible_ms,
+        output_tokens,
+        reasoning_tokens,
+    )
+}
+
+/// 方案 A2（旧日志兜底）：用「末条思考项 → 末条正文/工具项」的实测可见段速率反推等效首 token 耗时。
 ///
 /// 设可见输出 `vis_tok = output - reasoning`，可见段耗时 `vis_dt = visible_end - reasoning_end`，
 /// 实测可见解码速率 `v = vis_tok / (vis_dt / 1000)`；按同速折算整段输出解码耗时
@@ -2422,6 +2524,20 @@ fn extract_json_str<'a>(haystack: &'a [u8], needle: &[u8]) -> Option<&'a str> {
     let rest = &haystack[pos + needle.len()..];
     let end = rest.iter().position(|&b| b == b'"')?;
     std::str::from_utf8(&rest[..end]).ok()
+}
+
+/// 从字节片里提取简单 JSON 整数值（如 item_completed 尾部的 `"started_at_ms":1798389160381`）。
+fn extract_json_i64(haystack: &[u8], needle: &[u8]) -> Option<i64> {
+    let pos = find_bytes(haystack, needle)?;
+    let rest = &haystack[pos + needle.len()..];
+    let end = rest
+        .iter()
+        .position(|b| !(b.is_ascii_digit() || *b == b'-'))
+        .unwrap_or(rest.len());
+    if end == 0 {
+        return None;
+    }
+    std::str::from_utf8(&rest[..end]).ok()?.parse::<i64>().ok()
 }
 
 fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
@@ -2813,6 +2929,49 @@ mod tests {
         // 噪声门槛：可见 token < 20 或可见时长 < 200ms 时不生成 ttft
         assert_eq!(compute_step_ttft_ms(Some(3000), Some(4000), Some(4100), 200, 120), None);
         assert_eq!(compute_step_ttft_ms(Some(3000), Some(4000), Some(5000), 130, 120), None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prefers_item_completed_started_at_ms_as_first_token() {
+        let dir = temp_dir("item-completed-ttft");
+        let codex_home = dir.join(".codex");
+        let index_db = dir.join("index.sqlite");
+        let pricing_path = dir.join("pricing.json");
+        crate::pricing::ensure_migrated(&pricing_path);
+
+        let sid = "019f79a0-ee76-7981-a351-e92701051d8d";
+        // task_started=09:00:02.000Z；Reasoning item started_at_ms=09:00:04.000Z（+2000ms，首 token）
+        // completed_at_ms=09:00:05.000Z；token_usage_record=09:00:05.000Z → duration=3000ms
+        // 首 token 取 item_completed.started_at_ms − 步起点 = 2000ms（真实首 token，含思考段），
+        // 不受 A2 的可见段门槛（reasoning / function_call 的 response_item 同毫秒落盘）影响。
+        write_jsonl(
+            &codex_home.join(format!("sessions/2026/12/28/rollout-2026-12-28-{sid}.jsonl")),
+            &[
+                &format!(r#"{{"timestamp":"2026-12-28T09:00:00.000Z","type":"session_meta","payload":{{"id":"{sid}","model_provider":"openai","cwd":"C:\\proj"}}}}"#),
+                r#"{"timestamp":"2026-12-28T09:00:02.000Z","type":"event_msg","payload":{"type":"task_started"}}"#,
+                r#"{"timestamp":"2026-12-28T09:00:02.001Z","type":"turn_context","payload":{"model":"gpt-5.6-luna"}}"#,
+                r#"{"timestamp":"2026-12-28T09:00:05.000Z","type":"event_msg","payload":{"type":"item_completed","thread_id":"t","turn_id":"u","item":{"type":"Reasoning","id":"r1","summary_text":["..."]},"started_at_ms":1798448404000,"completed_at_ms":1798448405000}}"#,
+                r#"{"timestamp":"2026-12-28T09:00:05.000Z","type":"response_item","payload":{"type":"reasoning","id":"r1"}}"#,
+                r#"{"timestamp":"2026-12-28T09:00:05.001Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"call_1"}}"#,
+                r#"{"timestamp":"2026-12-28T09:00:05.002Z","type":"token_usage_record","payload":{"model":"gpt-5.6-luna","usage":{"input_tokens":1000,"cached_input_tokens":800,"cache_write_input_tokens":0,"output_tokens":200,"reasoning_output_tokens":120,"total_tokens":1200}}}"#,
+            ],
+        );
+
+        let mut indexer = CodexIndexer::new(codex_home, index_db.clone());
+        indexer.ensure_fresh(true).unwrap();
+
+        let qconn = crate::unified::open_query(
+            &index_db,
+            &dir.join("no-zcode.sqlite"),
+            crate::sources::SourceFilter::Codex,
+        )
+        .unwrap();
+        let range = crate::types::Range { from: None, to: None };
+        let models = crate::queries::get_model_stats(&qconn, &range, &pricing_path).unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].avg_ttft_ms, Some(2000));
 
         let _ = fs::remove_dir_all(&dir);
     }

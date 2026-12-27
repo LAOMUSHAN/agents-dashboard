@@ -29,15 +29,10 @@ function isMain(agent: string | null): boolean {
 export function AgentStatsPanel({ stats }: { stats: AgentStat[] }) {
   const maxRequests = stats[0]?.requests ?? 0;
   const totalRequests = stats.reduce((s, a) => s + a.requests, 0);
-  const hasAgTiming = stats.some((a) => a.source === "antigravity");
   return (
     <Panel
       title="代理工作流对比"
-      sub={
-        hasAgTiming
-          ? `${fmtNumber(stats.length)} 类代理 · ${fmtNumber(totalRequests)} 次调用 · Antigravity 首 token 含思考段`
-          : `${fmtNumber(stats.length)} 类代理 · ${fmtNumber(totalRequests)} 次调用`
-      }
+      sub={`${fmtNumber(stats.length)} 类代理 · ${fmtNumber(totalRequests)} 次调用`}
     >
       <div className="overflow-x-auto">
         <table className={TABLE_BASE}>

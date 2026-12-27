@@ -731,11 +731,6 @@ export function TrendChart({
                   </button>
                 );
               })}
-              {(view === "decodeSpeed" || view === "ttft") && speedSources.includes("antigravity") && (
-                <span className="ml-auto text-[11px] text-muted-foreground/75">
-                  Antigravity 首 token 含思考段
-                </span>
-              )}
             </div>
           </>
         )

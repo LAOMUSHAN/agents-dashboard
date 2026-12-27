@@ -796,10 +796,6 @@ impl Inner {
                 push_cap("cacheCreateTokens");
                 push_cap("toolCancelled");
             }
-            if filter.includes(sources::SourceId::Antigravity) {
-                // Antigravity 的 viewable_at 位于部分模型思考结束之后，首 token / 解码速度口径与其他源不同
-                push_cap("antigravityTiming");
-            }
             if filter.includes(sources::SourceId::Hermes) {
                 // Hermes 为会话/小时桶级归档：无首 token 与解码速度、缓存写为 0、工具取消不可辨
                 push_cap("cacheCreateTokens");

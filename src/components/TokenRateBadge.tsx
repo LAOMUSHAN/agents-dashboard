@@ -96,9 +96,6 @@ export function TokenRateBadge({
       };
     });
   }, [displayRate, scope, sources]);
-  const hasAgTiming =
-    scope === "antigravity" ||
-    (displayRate?.bySource ?? []).some((s) => s.source === "antigravity");
   const hasHermes = sourceRows.some((s) => s.id === "hermes" && s.available);
 
   // 活跃优先：有贡献或在途的来源排前（按贡献降序），其余空闲来源折叠
@@ -378,7 +375,6 @@ export function TokenRateBadge({
                     ? " 仅原生调用。"
                     : ""}
                 {hasHermes ? " Hermes 小时桶归档。" : ""}
-                {hasAgTiming ? " Antigravity 首 token 含思考。" : ""}
               </p>
             </>
           ) : (

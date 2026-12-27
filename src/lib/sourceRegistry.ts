@@ -108,7 +108,7 @@ export const SOURCE_REGISTRY: Record<SourceId, SourceMeta> = {
     softVar: "var(--src-antigravity-soft)",
     borderVar: "var(--src-antigravity-border)",
     hex: { dark: "#f26152", light: "#e04a3d" },
-    partialNote: "（Antigravity 口径有差异）",
+    partialNote: "（Antigravity 未提供）",
   },
   hermes: {
     id: "hermes",

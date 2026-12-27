@@ -38,11 +38,8 @@ export function LatencyPanel({
   const [sortDir, setSortDir] = useState<"asc" | "desc">("desc");
   const [showAll, setShowAll] = useState(false);
 
-  const hasAgTiming =
-    capabilities.includes("antigravityTiming") || stats.some((m) => m.source === "antigravity");
   const hasHermes = capabilities.includes("hermesSessionLevel");
   const subParts = [`${fmtNumber(stats.length)} 个模型 · 端到端与首字分位`];
-  if (hasAgTiming) subParts.push("Antigravity 首字含思考段");
   if (hasHermes) subParts.push("Hermes 会话级不计单次分位");
 
   const toggleSort = (k: SortKey) => {

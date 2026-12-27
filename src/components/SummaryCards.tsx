@@ -235,7 +235,6 @@ export function SummaryCards({
   const partialReasoning = capabilities.includes("reasoningTokens");
   const partialCacheWrite = capabilities.includes("cacheCreateTokens");
   const partialDecode = capabilities.includes("decodeSpeed");
-  const agTiming = capabilities.includes("antigravityTiming");
   const hermesSessionLevel = capabilities.includes("hermesSessionLevel");
   const partialNote = sourcePartialNote(source);
 
@@ -307,13 +306,9 @@ export function SummaryCards({
           label: "解码速度",
           value: fmtSpeed(summary.decodeTokensPerSec),
           unit: "tok/s",
-          hint: agTiming
-            ? source === "antigravity"
-              ? "输出 ÷ (LLM 耗时 − 首 token) · Antigravity 首 token 含思考阶段，解码速度口径与其他来源不同"
-              : "输出 ÷ (LLM 耗时 − 首 token) · 含 Antigravity（首 token 含思考阶段，口径与 DSH/zcode 不同）"
-            : partialDecode
-              ? "输出 ÷ (LLM 耗时 − 首 token) · 仅含有流式时间戳的请求"
-              : "输出 ÷ (LLM 耗时 − 首 token)",
+          hint: partialDecode
+            ? "输出 ÷ (LLM 耗时 − 首 token) · 仅含有流式时间戳的请求"
+            : "输出 ÷ (LLM 耗时 − 首 token)",
           series: series.decode,
           deltaCur: summary.decodeTokensPerSec,
           deltaPrev: prev?.decodeTokensPerSec ?? null,

@@ -944,6 +944,7 @@ function GroupBreakdown({
       scope="session"
       live={live}
       sparkline={metric === "flow" ? flowSparkline(g.requests) : undefined}
+      ttftNote={g.source === "antigravity" ? "含思考段" : undefined}
     />
   );
 }

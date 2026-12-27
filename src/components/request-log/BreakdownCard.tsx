@@ -620,6 +620,7 @@ export function BreakdownCard({
   sparkline,
   unitHeader,
   eyebrowScope,
+  ttftNote,
 }: {
   metric: BreakdownMetric;
   total: BreakdownStats;
@@ -640,6 +641,8 @@ export function BreakdownCard({
   unitHeader?: string;
   /** 小标题后缀覆盖（如「 · 按调用方拆分」） */
   eyebrowScope?: string;
+  /** 「首字」卡首行右侧口径备注（仅 antigravity 对话悬停卡传「含思考段」） */
+  ttftNote?: string;
 }) {
   const multi = buckets.length > 1;
   const isModel = metric === "model";
@@ -1014,7 +1017,12 @@ export function BreakdownCard({
               {METRIC_TITLE[metric]}
               {eyebrowSuffix}
             </span>
-            {multi && hasMain && hasSub && <Legend />}
+            <span className="flex shrink-0 items-center gap-2">
+              {ttftNote && metric === "ttft" && (
+                <span className="text-[10px] text-muted-foreground/75">{ttftNote}</span>
+              )}
+              {multi && hasMain && hasSub && <Legend />}
+            </span>
           </div>
 
           <div className="mt-1.5 flex items-center gap-1.5">

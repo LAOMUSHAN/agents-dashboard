@@ -87,7 +87,7 @@ Agents Dashboard 是一个本地优先的多 AI 编码代理用量与实时监�
 | 数据源 | 默认数据路径 | 接入方式 | 环境变量覆盖 |
 | --- | --- | --- | --- |
 | **zcode** | `~/.zcode/cli/db/db.sqlite` | 只读同步实时库 + 早期历史消息反推物化 | `ZCODE_DB_PATH`、`ZCODE_PROVIDER_CONFIG_PATH`、`ZCODE_CONFIG_PATH` |
-| **Codex** | `~/.codex` | 增量解析会话 JSONL（不限制 model_provider），支持正文段解码速度与首字反推 | `CODEX_HOME` |
+| **Codex** | `~/.codex` | 增量解析会话 JSONL（不限制 model_provider），首 token 取 LLM 输出项开始时间，旧日志回退正文段反推 | `CODEX_HOME` |
 | **DSH** | `~/.dsh/sessions` | 流式解压多帧 zstd JSONL 增量索引 | `DSH_SESSIONS_PATH` / `DSH_HOME`、`DSH_PROFILES_DIR` |
 | **Claude Code** | `~/.claude/projects` | 追加读 + 尾部指纹增量索引 | `CLAUDE_PROJECTS_PATH` / `CLAUDE_CONFIG_DIR` |
 | **Antigravity** | `~/.gemini/antigravity*`（桌面 / CLI / IDE / backup） | 增量解析会话、步骤、工具与子智能体元数据 | `ANTIGRAVITY_HOME` / `GEMINI_HOME` |
@@ -97,7 +97,7 @@ Agents Dashboard 是一个本地优先的多 AI 编码代理用量与实时监�
 **跨源口径说明**：
 
 - 请求数、会话数、Token 与费用直接跨源相加；速度、首字延迟与分位数按原始来源独立计算，避免不同代理的计时定义互相污染（在「用量明细」聚合模式下按输出量/请求数做加权合并）。
-- **Antigravity**：首字延迟包含思考阶段，解码速度口径与纯正文流式源有所差异，界面在对应面板均会注明。
+- **Antigravity**：首 token 延迟包含思考阶段（与统一口径一致），仅在请求日志对话行「首字」悬停卡首行右侧标注「含思考段」。
 - **Hermes**：按会话级小时桶归档，不计入实时 Token 速度与单次请求延迟分位；请求日志运行态由 `state.db` 的 `session_turn_leases` + 最新消息阶段只读快照提供（thinking / tool / 子智能体）。
 - **DSH / Codex / MiMo / Claude**：部分来源不记录推理 Token、缓存写或工具取消状态，对应单元与指标副标题会自动标明缺口。
 
