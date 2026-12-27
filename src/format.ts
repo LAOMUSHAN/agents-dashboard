@@ -198,11 +198,10 @@ export function fmtDuration(ms: number | null | undefined): string {
   return `${Math.floor(ms / 60_000)}m${Math.round((ms % 60_000) / 1000)}s`;
 }
 
-/** 速度值(tok/s 口径,显示不带单位);无耗时数据时显示 "-";≥100 时省略小数位 */
+/** 速度值(tok/s 口径,显示不带单位);无耗时数据时显示 "-";四舍五入取整,不显示小数 */
 export function fmtSpeed(n: number | null | undefined): string {
   if (n == null || !isFinite(n)) return "-";
-  if (n >= 100) return String(Math.round(n));
-  return n.toFixed(1);
+  return String(Math.round(n));
 }
 
 /** 平均并发倍数展示：接近整数省略小数，10 倍以上取整；无数据时显示 "-" */
@@ -219,7 +218,7 @@ export function hasConcurrency(n: number | null | undefined): n is number {
 }
 
 /**
- * 速率的顶栏展示：≥1000 用 k/M 缩写，<1000 走 fmtSpeed 的小数位规则。
+ * 速率的顶栏展示：≥1000 用 k/M 缩写（同样取整），<1000 走 fmtSpeed 的取整规则。
  * 不能直接用 fmtTokens——它对 <1000 的值是 String(v)，会把 50.47336942755826 原样吐出来。
  */
 export function fmtRate(n: number | null | undefined): string {
@@ -227,8 +226,8 @@ export function fmtRate(n: number | null | undefined): string {
   if (!isFinite(v)) return "-";
   if (v === 0) return "0";
   const abs = Math.abs(v);
-  if (abs >= 1e6) return (v / 1e6).toFixed(2) + "M";
-  if (abs >= 1e3) return (v / 1e3).toFixed(1) + "k";
+  if (abs >= 1e6) return Math.round(v / 1e6) + "M";
+  if (abs >= 1e3) return Math.round(v / 1e3) + "k";
   return fmtSpeed(v);
 }
 

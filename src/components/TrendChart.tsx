@@ -318,6 +318,7 @@ export function TrendChart({
 
   const isTtft = view === "ttft";
   const isHitRate = view === "hitRate";
+  const isSpeedView = view === "speed" || view === "flow" || view === "decodeSpeed";
   const lineName =
     view === "speed"
       ? "总速度"
@@ -567,6 +568,7 @@ export function TrendChart({
                   <YAxis
                     domain={isHitRate ? [0, 100] : undefined}
                     ticks={isHitRate ? [0, 25, 50, 75, 100] : undefined}
+                    allowDecimals={isSpeedView ? false : undefined}
                     tickFormatter={(v) =>
                       isHitRate ? `${Math.round(v)}%` : isTtft ? fmtSeconds(v) : fmtSpeed(v)
                     }

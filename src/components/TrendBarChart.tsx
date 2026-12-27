@@ -409,6 +409,7 @@ export function TrendBarChart({
   }, [series, activePoints, metric, isBar, keyOf]);
 
   const isHitRate = metric === "hitRate";
+  const isSpeedMetric = metric === "speed" || metric === "flow" || metric === "decodeSpeed";
   const fmtV =
     metric === "cost"
       ? fmtCostRaw
@@ -1033,6 +1034,7 @@ export function TrendBarChart({
                   <YAxis
                     domain={isHitRate ? [0, 100] : undefined}
                     ticks={isHitRate ? [0, 25, 50, 75, 100] : undefined}
+                    allowDecimals={isSpeedMetric ? false : undefined}
                     tickFormatter={(v) => (isHitRate ? `${Math.round(v)}%` : fmtV(v))}
                     tick={{ fill: palette.tick, fontSize: 11 }}
                     tickLine={false}

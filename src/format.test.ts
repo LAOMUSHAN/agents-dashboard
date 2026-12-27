@@ -55,9 +55,10 @@ describe("metric formatting", () => {
   });
 
   it("formats rate without leaking raw floating point digits", () => {
-    expect(fmtSpeed(50.473)).toBe("50.5");
-    expect(fmtRate(50.473)).toBe("50.5");
-    expect(fmtRate(1500)).toBe("1.5k");
+    expect(fmtSpeed(50.473)).toBe("50");
+    expect(fmtSpeed(99.6)).toBe("100");
+    expect(fmtRate(50.473)).toBe("50");
+    expect(fmtRate(1500)).toBe("2k");
   });
 
   it("formats hour, day, week and unknown buckets", () => {

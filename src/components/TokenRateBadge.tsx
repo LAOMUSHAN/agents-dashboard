@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import type { DataScope, RateWindowMode, SourceFilter, SourceStatus, TokenRate } from "../../shared/types";
-import { fmtTimestamp, fmtTokens } from "../format";
+import { fmtSpeed, fmtTimestamp, fmtTokens } from "../format";
 import { SOURCE_ORDER, SOURCE_REGISTRY } from "@/lib/sourceRegistry";
 import { Hint } from "./ui/hint";
 import { Segmented } from "./ui/segmented";
@@ -132,7 +132,7 @@ export function TokenRateBadge({
       : s.available
         ? s.contribution > 0
           ? fmtSpeed(s.contribution)
-          : "0.0"
+          : "0"
         : "—";
     const shareText = isHermesBucket
       ? "小时桶"
@@ -413,7 +413,7 @@ export function TokenRateBadge({
           <>
             <span
               className={cn(
-                "inline-block min-w-[5ch] text-right text-[12px] leading-none font-medium tabular-nums",
+                "inline-block min-w-[4ch] text-right text-[12px] leading-none font-medium tabular-nums",
                 active ? "text-foreground" : "text-muted-foreground",
               )}
             >
@@ -426,9 +426,6 @@ export function TokenRateBadge({
     </Hint>
   );
 }
-
-/** 速率：纯数字 + 1 位小数（4 位整数 + 小数点 + 1 位，正好 5 个数字位；不带千分位逗号） */
-const fmtSpeed = (n: number) => n.toFixed(1);
 
 function StatCell({
   label,
