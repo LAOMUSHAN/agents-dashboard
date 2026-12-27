@@ -730,6 +730,12 @@ export function ActivityHeatmap({
       case "30d":
         anchor = range.from != null ? range.from + 30 * DAY_MS : undefined;
         break;
+      case "24h":
+      case "thisWeek":
+      case "thisMonth":
+      case "custom":
+      case "all":
+        break;
     }
     return new Date(startOfDay(anchor ?? liveTodayStart));
   }, [preset, range.from, range.to, liveTodayStart]);
@@ -956,7 +962,7 @@ export function ActivityHeatmap({
       dayTotals,
       mostActive,
     };
-  }, [cells, win, shownKeys, activeKeys]);
+  }, [cells, win, activeKeys]);
 
   // Token 条沿用 tokens 条的页面级标尺：取整个所选范围的最大日 Token，
   // 展开/收起时同一天的条长不跳变。

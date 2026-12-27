@@ -542,7 +542,7 @@ fn bench_source_slot(source: SourceId) -> usize {
         SourceId::Zcode => 2,
         SourceId::Codex => 3,
         SourceId::Antigravity => 4,
-        _ => 5,
+        SourceId::Hermes | SourceId::Mimo | SourceId::Others => 5,
     }
 }
 

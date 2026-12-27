@@ -309,8 +309,6 @@ function Matrix({
   primary: CostCurrency;
   unitHeader?: string;
 }) {
-  const lastIdx = COLS.length - 1;
-
   const value = (key: ColKey, s: BreakdownStats): ReactNode => {
     switch (key) {
       case "calls":

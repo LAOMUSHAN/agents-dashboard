@@ -2369,6 +2369,8 @@ pub fn get_request_log_filtered(
         } else {
             0.0
         };
+        let benchmark =
+            is_benchmark_session_id(&r.root_id) || is_benchmark_session_id(&r.session_id);
         let request_row = RequestRow {
             source: r.source,
             id: r.id,
@@ -2405,6 +2407,7 @@ pub fn get_request_log_filtered(
             tools: vec![],
             delegation_role: None,
             delegation_label: None,
+            benchmark,
         };
         if let Some(&gi) = group_index.get(&r.root_id) {
             groups[gi].requests.push(request_row);
@@ -2718,7 +2721,6 @@ fn fetch_group_rows_indexed(
     if let Some(sids) = by_prefix.get("mm:") {
         query_table("mimo_model_usage", "mimo", "mm:", "mm:", false, sids)?;
     }
-    drop(query_table);
 
     // 补入本页 Claude 会话的未匹配在途请求
     let claude_prov_ok =
@@ -2884,7 +2886,6 @@ fn fetch_group_rows_indexed(
         if let Some(sids) = by_prefix.get("mm:") {
             collect_table("mimo_model_usage", "mm:", "mm:", sids)?;
         }
-        drop(collect_table);
 
         // 同步并入本页 Claude 新鲜未匹配在途行，确保运行中步骤拿到真实顺延序号
         if let Some(sids) = by_prefix.get("cc:") {
@@ -4289,16 +4290,40 @@ pub fn get_monthly_trend(conn: &Connection, range: &Range, pricing_path: &std::p
 mod tests {
     use super::*;
 
+    /// 自包含的内存查询库：不读取本机 ZCode 数据库，保证 CI/干净机器上结果可复现。
+    /// 表结构对齐 `unified::open_query` 产出的统一视图，覆盖两组模型/项目/供应商，
+    /// 并带缓存读，供币种分账、请求日志、汇总与跨查询一致性测试共用。
     fn conn() -> Connection {
-        // 测试也走生产同一条统一查询层：zcode 视图带 source 列、id 加命名空间前缀。
-        // 索引库只需要存在，Zcode 范围的视图不会引用 dsh_* 表。
-        let index = std::env::temp_dir().join("agents-dashboard-test-index.sqlite");
-        crate::unified::open_query(
-            &index,
-            &crate::db::db_path(),
-            crate::sources::SourceFilter::Zcode,
+        let conn = Connection::open_in_memory().expect("打开内存查询库失败");
+        conn.execute_batch(
+            r#"
+            CREATE TABLE session(
+                source TEXT, id TEXT PRIMARY KEY, parent_id TEXT,
+                directory TEXT, title TEXT, task_type TEXT
+            );
+            CREATE TABLE model_usage(
+                source TEXT, id TEXT, session_id TEXT, model_id TEXT, provider_id TEXT,
+                agent TEXT, status TEXT, started_at INTEGER, duration_ms INTEGER,
+                time_to_first_token_ms INTEGER, input_tokens INTEGER, output_tokens INTEGER,
+                reasoning_tokens INTEGER, cache_read_input_tokens INTEGER,
+                cache_creation_input_tokens INTEGER, retry_count INTEGER,
+                cancelled_by_user INTEGER, context_exceeded INTEGER, error_type TEXT,
+                error_code TEXT, error_message TEXT, call_count INTEGER
+            );
+            INSERT INTO session VALUES
+                ('zcode', 'zc:s1', NULL, 'C:\proj-a', '项目 A 会话', 'interactive'),
+                ('zcode', 'zc:s2', NULL, 'C:\proj-b', '项目 B 会话', 'interactive');
+            INSERT INTO model_usage VALUES
+                ('zcode', 'zc:u1', 'zc:s1', 'model-a', 'zc:provider-a', 'zcode', 'completed',
+                 1000000, 10000, 2000, 1000000, 100000, 0, 400000, 0, 0, 0, 0,
+                 NULL, NULL, NULL, 1),
+                ('zcode', 'zc:u2', 'zc:s2', 'model-b', 'zc:provider-b', 'zcode', 'completed',
+                 1000000, 10000, 2000, 1000000, 100000, 0, 400000, 0, 0, 0, 0,
+                 NULL, NULL, NULL, 1);
+            "#,
         )
-        .expect("打开统一查询层失败")
+        .expect("初始化内存查询库失败");
+        conn
     }
 
     fn pricing_path() -> std::path::PathBuf {
@@ -4530,6 +4555,7 @@ mod tests {
             .expect("native group");
         assert!(!native.benchmark);
         assert_eq!(native.requests.len(), 1);
+        assert!(!native.requests[0].benchmark);
         let bench = all
             .groups
             .iter()
@@ -4537,6 +4563,7 @@ mod tests {
             .expect("bench group");
         assert!(bench.benchmark);
         assert_eq!(bench.requests.len(), 1);
+        assert!(bench.requests[0].benchmark);
 
         let bench_only = get_request_log_filtered(
             &conn, &range, 1, 10, &path, DataScope::Benchmark, &filters, None, None,

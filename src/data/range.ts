@@ -43,7 +43,7 @@ export function rangeForPreset(
       const to = customTo ? new Date(customTo + "T23:59:59.999").getTime() : undefined;
       return { from, to };
     }
-    default:
+    case "all":
       return {};
   }
 }

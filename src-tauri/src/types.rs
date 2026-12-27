@@ -554,6 +554,8 @@ pub struct RequestRow {
     /// 跨源委托任务摘要标题（如 `[worker:voice-act·项目]`），仅跨源子行填充
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegation_label: Option<String>,
+    /// 该请求是否属于 AI Bench（benchmark）隔离评测调用
+    pub benchmark: bool,
 }
 
 /// 单个运行中子智能体的实时阶段详情

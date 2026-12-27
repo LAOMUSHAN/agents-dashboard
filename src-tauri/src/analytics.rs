@@ -64,34 +64,15 @@ impl PartId {
     }
 
     pub fn source_idx(self) -> usize {
-        source_index(self.source())
-    }
-}
-
-fn source_index(id: SourceId) -> usize {
-    match id {
-        SourceId::Zcode => 0,
-        SourceId::Codex => 1,
-        SourceId::Dsh => 2,
-        SourceId::Claude => 3,
-        SourceId::Antigravity => 4,
-        SourceId::Hermes => 5,
-        SourceId::Mimo => 6,
-        SourceId::Others => 7,
+        self.source().index()
     }
 }
 
 fn source_from_index(idx: usize) -> SourceId {
-    match idx {
-        0 => SourceId::Zcode,
-        1 => SourceId::Codex,
-        2 => SourceId::Dsh,
-        3 => SourceId::Claude,
-        4 => SourceId::Antigravity,
-        5 => SourceId::Hermes,
-        6 => SourceId::Mimo,
-        _ => SourceId::Others,
-    }
+    SourceId::ALL
+        .get(idx)
+        .copied()
+        .unwrap_or_else(|| panic!("source index out of range: {idx}"))
 }
 
 fn bench_live_source(target: &str) -> Option<(SourceId, &'static str)> {
@@ -6120,6 +6101,9 @@ mod tests {
     use super::*;
     use crate::queries;
     use crate::unified;
+    use rusqlite::params;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     fn approx_eq(a: f64, b: f64, eps: f64) -> bool {
         (a - b).abs() <= eps.max(a.abs().max(b.abs()) * 1e-9)
@@ -6130,6 +6114,13 @@ mod tests {
             (None, None) => true,
             (Some(x), Some(y)) => approx_eq(x, y, eps),
             _ => false,
+        }
+    }
+
+    #[test]
+    fn source_index_roundtrips_all_sources() {
+        for &id in SourceId::ALL {
+            assert_eq!(source_from_index(id.index()), id);
         }
     }
 
@@ -6401,6 +6392,2196 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------------------------------------------------------------------
+    // 合成 SQLite ↔ AnalyticsEngine 全字段 parity fixture
+    //
+    // 不读取用户目录/真实数据库：临时索引库和 zcode 库都建在 std::env::temp_dir()，
+    // 用同一批合成行分别喂给 SQLite 查询层与 AnalyticsEngine，锁住计费、Token、
+    // 分源聚合、错误/工具、活动热力图、来源总量与实时速度口径。
+    // ---------------------------------------------------------------------
+
+    struct TempParityDir(PathBuf);
+
+    impl Drop for TempParityDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_parity_dir(tag: &str) -> TempParityDir {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "agents-dashboard-parity-{tag}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        TempParityDir(path)
+    }
+
+    struct MuFixture<'a> {
+        id: &'a str,
+        session_id: &'a str,
+        model_id: &'a str,
+        provider_id: &'a str,
+        agent: Option<&'a str>,
+        status: &'a str,
+        started_at: i64,
+        duration_ms: Option<i64>,
+        ttft_ms: Option<i64>,
+        input_tokens: i64,
+        output_tokens: i64,
+        reasoning_tokens: i64,
+        cache_read: i64,
+        cache_write: i64,
+        retry_count: i64,
+        cancelled_by_user: i64,
+        context_exceeded: i64,
+        error_type: Option<&'a str>,
+        error_code: Option<&'a str>,
+        error_message: Option<&'a str>,
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn completed_mu<'a>(
+        id: &'a str,
+        session_id: &'a str,
+        model_id: &'a str,
+        provider_id: &'a str,
+        agent: Option<&'a str>,
+        started_at: i64,
+        duration_ms: i64,
+        ttft_ms: i64,
+        input_tokens: i64,
+        output_tokens: i64,
+        reasoning_tokens: i64,
+        cache_read: i64,
+        cache_write: i64,
+    ) -> MuFixture<'a> {
+        MuFixture {
+            id,
+            session_id,
+            model_id,
+            provider_id,
+            agent,
+            status: "completed",
+            started_at,
+            duration_ms: Some(duration_ms),
+            ttft_ms: Some(ttft_ms),
+            input_tokens,
+            output_tokens,
+            reasoning_tokens,
+            cache_read,
+            cache_write,
+            retry_count: 0,
+            cancelled_by_user: 0,
+            context_exceeded: 0,
+            error_type: None,
+            error_code: None,
+            error_message: None,
+        }
+    }
+
+    fn init_parity_index_schema(index_path: &Path) {
+        // open_index_query 会调用各源 ensure_tables 创建全部索引表，然后立刻关闭连接。
+        let conn = unified::open_index_query(index_path, SourceFilter::All).unwrap();
+        drop(conn);
+    }
+
+    fn init_parity_zcode_db(path: &Path) {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session(
+                id TEXT, parent_id TEXT, directory TEXT, title TEXT, task_type TEXT
+             );
+             CREATE TABLE model_usage(
+                id TEXT, session_id TEXT, model_id TEXT, provider_id TEXT, agent TEXT,
+                status TEXT, started_at INTEGER, duration_ms INTEGER,
+                time_to_first_token_ms INTEGER, input_tokens INTEGER, output_tokens INTEGER,
+                reasoning_tokens INTEGER, cache_read_input_tokens INTEGER,
+                cache_creation_input_tokens INTEGER, retry_count INTEGER,
+                cancelled_by_user INTEGER, context_exceeded INTEGER, error_type TEXT,
+                error_code TEXT, error_message TEXT
+             );
+             CREATE TABLE tool_usage(
+                tool_name TEXT, status TEXT, started_at INTEGER, duration_ms INTEGER
+             );",
+        )
+        .unwrap();
+    }
+
+    fn write_parity_pricing(path: &Path) {
+        let mut cfg = PricingConfig {
+            display_currency: "usd".to_string(),
+            usd_cny_rate: 7.2,
+            models: BTreeMap::new(),
+            seeded_sources: Vec::new(),
+        };
+        let mut put = |id: &str,
+                       input: f64,
+                       output: f64,
+                       cache_read: f64,
+                       cache_write: f64,
+                       currency: Option<&str>,
+                       exempt: Option<bool>| {
+            cfg.models.insert(
+                id.to_string(),
+                PriceEntry {
+                    input,
+                    output,
+                    cache_read,
+                    cache_write,
+                    currency: currency.map(str::to_string),
+                    peak: None,
+                    long_context: None,
+                    exempt,
+                },
+            );
+        };
+        // 同模型跨源使用（shared-model），同时覆盖 USD、CNY、不计价、全 0 占位、未配置。
+        put("shared-model", 2.0, 8.0, 0.5, 2.5, None, None);
+        put("cny-model", 3.0, 12.0, 0.3, 1.5, Some("cny"), None);
+        put("exempt-model", 0.0, 0.0, 0.0, 0.0, Some("cny"), Some(true));
+        put("zero-model", 0.0, 0.0, 0.0, 0.0, None, None);
+        // unpriced-model 故意不写入价格表。
+        crate::pricing::save(path, &cfg).unwrap();
+    }
+
+    fn insert_zcode_session(
+        conn: &Connection,
+        table: &str,
+        id: &str,
+        parent_id: Option<&str>,
+        directory: &str,
+        title: &str,
+        task_type: &str,
+    ) {
+        conn.execute(
+            &format!(
+                "INSERT INTO {table}(id, parent_id, directory, title, task_type) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)"
+            ),
+            params![id, parent_id, directory, title, task_type],
+        )
+        .unwrap();
+    }
+
+    fn insert_dsh_session(
+        conn: &Connection,
+        id: &str,
+        parent_id: Option<&str>,
+        directory: &str,
+        title: &str,
+        task_type: &str,
+        agent: &str,
+    ) {
+        conn.execute(
+            "INSERT INTO dsh_session(
+                id, raw_id, parent_id, directory, title, task_type, origin, agent,
+                time_created, time_updated
+             ) VALUES (?1, ?1, ?2, ?3, ?4, ?5, 'dsh', ?6, 1, 1)",
+            params![id, parent_id, directory, title, task_type, agent],
+        )
+        .unwrap();
+    }
+
+    fn insert_others_session(
+        conn: &Connection,
+        id: &str,
+        directory: &str,
+        title: &str,
+        agent: &str,
+    ) {
+        conn.execute(
+            "INSERT INTO others_session(
+                id, parent_id, directory, title, task_type, agent, time_created, time_updated
+             ) VALUES (?1, NULL, ?2, ?3, 'interactive', ?4, 1, 1)",
+            params![id, directory, title, agent],
+        )
+        .unwrap();
+    }
+
+    fn insert_bench_session(
+        conn: &Connection,
+        id: &str,
+        target_source: &str,
+        directory: &str,
+        title: &str,
+        model_id: &str,
+    ) {
+        conn.execute(
+            "INSERT INTO bench_session(
+                id, target_source, parent_id, directory, title, task_type, agent,
+                run_id, run_label, harness, slot_id, round, model_id, started_at, ended_at
+             ) VALUES (?1, ?2, NULL, ?3, ?4, 'interactive', 'main',
+                       'r1', 'Run 1', ?2, 'slot-1', '1', ?5, 1, 2)",
+            params![id, target_source, directory, title, model_id],
+        )
+        .unwrap();
+    }
+
+    fn insert_zcode_mu(conn: &Connection, table: &str, r: &MuFixture) {
+        conn.execute(
+            &format!(
+                "INSERT INTO {table}(
+                    id, session_id, model_id, provider_id, agent, status, started_at,
+                    duration_ms, time_to_first_token_ms, input_tokens, output_tokens,
+                    reasoning_tokens, cache_read_input_tokens, cache_creation_input_tokens,
+                    retry_count, cancelled_by_user, context_exceeded, error_type,
+                    error_code, error_message
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
+                           ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)"
+            ),
+            params![
+                r.id,
+                r.session_id,
+                r.model_id,
+                r.provider_id,
+                r.agent,
+                r.status,
+                r.started_at,
+                r.duration_ms,
+                r.ttft_ms,
+                r.input_tokens,
+                r.output_tokens,
+                r.reasoning_tokens,
+                r.cache_read,
+                r.cache_write,
+                r.retry_count,
+                r.cancelled_by_user,
+                r.context_exceeded,
+                r.error_type,
+                r.error_code,
+                r.error_message,
+            ],
+        )
+        .unwrap();
+    }
+
+    fn insert_step_mu(conn: &Connection, table: &str, r: &MuFixture) {
+        let completed_at = r.duration_ms.map(|d| r.started_at + d);
+        conn.execute(
+            &format!(
+                "INSERT INTO {table}(
+                    id, session_id, turn, step, model_id, provider_id, agent, status,
+                    started_at, completed_at, duration_ms, time_to_first_token_ms,
+                    input_tokens, output_tokens, reasoning_tokens,
+                    cache_read_input_tokens, cache_creation_input_tokens, retry_count,
+                    cancelled_by_user, context_exceeded, error_type, error_code, error_message
+                 ) VALUES (?1, ?2, 1, 1, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
+                           ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)"
+            ),
+            params![
+                r.id,
+                r.session_id,
+                r.model_id,
+                r.provider_id,
+                r.agent,
+                r.status,
+                r.started_at,
+                completed_at,
+                r.duration_ms,
+                r.ttft_ms,
+                r.input_tokens,
+                r.output_tokens,
+                r.reasoning_tokens,
+                r.cache_read,
+                r.cache_write,
+                r.retry_count,
+                r.cancelled_by_user,
+                r.context_exceeded,
+                r.error_type,
+                r.error_code,
+                r.error_message,
+            ],
+        )
+        .unwrap();
+    }
+
+    fn insert_bench_mu(conn: &Connection, r: &MuFixture, target_source: &str) {
+        let completed_at = r.duration_ms.map(|d| r.started_at + d);
+        conn.execute(
+            "INSERT INTO bench_model_usage(
+                id, session_id, target_source, turn, step, model_id, provider_id,
+                agent, status, started_at, completed_at, duration_ms,
+                time_to_first_token_ms, input_tokens, output_tokens, reasoning_tokens,
+                cache_read_input_tokens, cache_creation_input_tokens, retry_count,
+                cancelled_by_user, context_exceeded, error_type, error_code, error_message
+             ) VALUES (?1, ?2, ?3, 1, 1, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
+                       ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+            params![
+                r.id,
+                r.session_id,
+                target_source,
+                r.model_id,
+                r.provider_id,
+                r.agent,
+                r.status,
+                r.started_at,
+                completed_at,
+                r.duration_ms,
+                r.ttft_ms,
+                r.input_tokens,
+                r.output_tokens,
+                r.reasoning_tokens,
+                r.cache_read,
+                r.cache_write,
+                r.retry_count,
+                r.cancelled_by_user,
+                r.context_exceeded,
+                r.error_type,
+                r.error_code,
+                r.error_message,
+            ],
+        )
+        .unwrap();
+    }
+
+    fn insert_zcode_live_tool(
+        conn: &Connection,
+        session_id: &str,
+        tool_name: &str,
+        status: &str,
+        started_at: i64,
+        duration_ms: i64,
+    ) {
+        conn.execute(
+            "INSERT INTO zcode_live_tool_usage(
+                session_id, tool_name, status, started_at, duration_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![session_id, tool_name, status, started_at, duration_ms],
+        )
+        .unwrap();
+    }
+
+    fn insert_zc_db_tool(
+        conn: &Connection,
+        tool_name: &str,
+        status: &str,
+        started_at: i64,
+        duration_ms: i64,
+    ) {
+        conn.execute(
+            "INSERT INTO tool_usage(tool_name, status, started_at, duration_ms) \
+             VALUES (?1, ?2, ?3, ?4)",
+            params![tool_name, status, started_at, duration_ms],
+        )
+        .unwrap();
+    }
+
+    fn insert_zcode_history_tool(
+        conn: &Connection,
+        id: &str,
+        session_id: &str,
+        tool_name: &str,
+        status: &str,
+        started_at: i64,
+        duration_ms: i64,
+    ) {
+        conn.execute(
+            "INSERT INTO zcode_history_tool_usage(
+                id, session_id, tool_name, status, started_at, duration_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![id, session_id, tool_name, status, started_at, duration_ms],
+        )
+        .unwrap();
+    }
+
+    fn insert_step_tool(
+        conn: &Connection,
+        table: &str,
+        id: &str,
+        session_id: &str,
+        tool_name: &str,
+        status: &str,
+        started_at: i64,
+        duration_ms: i64,
+    ) {
+        let tool_call_id = format!("{id}-call");
+        conn.execute(
+            &format!(
+                "INSERT INTO {table}(
+                    id, session_id, tool_call_id, tool_name, status, started_at,
+                    completed_at, duration_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
+            ),
+            params![
+                id,
+                session_id,
+                tool_call_id,
+                tool_name,
+                status,
+                started_at,
+                started_at + duration_ms,
+                duration_ms,
+            ],
+        )
+        .unwrap();
+    }
+
+    fn insert_bench_tool(
+        conn: &Connection,
+        id: &str,
+        session_id: &str,
+        target_source: &str,
+        tool_name: &str,
+        status: &str,
+        started_at: i64,
+        duration_ms: i64,
+    ) {
+        let tool_call_id = format!("{id}-call");
+        conn.execute(
+            "INSERT INTO bench_tool_usage(
+                id, session_id, target_source, tool_call_id, tool_name, status,
+                started_at, completed_at, duration_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                id,
+                session_id,
+                target_source,
+                tool_call_id,
+                tool_name,
+                status,
+                started_at,
+                started_at + duration_ms,
+                duration_ms,
+            ],
+        )
+        .unwrap();
+    }
+
+    struct SyntheticParityFixture {
+        _dir: TempParityDir,
+        index_path: PathBuf,
+        zcode_path: PathBuf,
+        pricing_path: PathBuf,
+        now: i64,
+        provider_names: HashMap<String, String>,
+    }
+
+    fn build_synthetic_parity_fixture() -> SyntheticParityFixture {
+        let dir = temp_parity_dir("synthetic");
+        let index_path = dir.0.join("dsh-index.sqlite");
+        let zcode_path = dir.0.join("zcode.sqlite");
+        let pricing_path = dir.0.join("pricing.json");
+        let now = 1_750_000_000_000i64;
+        let hour = 3_600_000i64;
+        let min = 60_000i64;
+
+        init_parity_index_schema(&index_path);
+        init_parity_zcode_db(&zcode_path);
+        write_parity_pricing(&pricing_path);
+
+        let idx = Connection::open(&index_path).unwrap();
+        let zc = Connection::open(&zcode_path).unwrap();
+
+        // 会话：zcode 实时镜像 + zc 主库同源；DSH 含父子会话（子目录故意不同，
+        // 项目应归到父会话目录）；Others 同时含原生会话与 bench:* 会话。
+        insert_zcode_session(
+            &idx,
+            "zcode_live_session",
+            "s-zc-1",
+            None,
+            r"C:\work\alpha",
+            "Alpha ZCode",
+            "interactive",
+        );
+        insert_zcode_session(
+            &zc,
+            "session",
+            "s-zc-1",
+            None,
+            r"C:\work\alpha",
+            "Alpha ZCode",
+            "interactive",
+        );
+        insert_dsh_session(
+            &idx,
+            "s-dsh-root",
+            None,
+            r"C:\work\beta",
+            "Beta Root",
+            "interactive",
+            "main",
+        );
+        insert_dsh_session(
+            &idx,
+            "s-dsh-child",
+            Some("s-dsh-root"),
+            r"C:\work\beta-child",
+            "Beta Child",
+            "subagent",
+            "worker",
+        );
+        insert_dsh_session(
+            &idx,
+            "s-dsh-1",
+            None,
+            r"C:\work\alpha",
+            "Alpha DSH",
+            "interactive",
+            "main",
+        );
+        insert_dsh_session(
+            &idx,
+            "s-dsh-running",
+            None,
+            r"C:\work\beta",
+            "Running DSH",
+            "interactive",
+            "worker",
+        );
+        insert_others_session(&idx, "sayit:s1", r"C:\work\others", "SayIt", "SayIt");
+        insert_others_session(
+            &idx,
+            "bench:r1:p6-doubao",
+            r"C:\work\bench",
+            "Bench Doubao",
+            "Others",
+        );
+        insert_bench_session(
+            &idx,
+            "bench:r1:p0-zc",
+            "zcode",
+            r"C:\work\bench",
+            "Bench ZCode",
+            "shared-model",
+        );
+        insert_bench_session(
+            &idx,
+            "bench:r1:p1-dsh",
+            "dsh",
+            r"C:\work\bench",
+            "Bench DSH",
+            "shared-model",
+        );
+
+        // ZCode 实时行：同时写入 zc 主库与索引镜像，模拟真实 zcode_live 镜像关系。
+        let zc_live_rows = [
+            // 最近窗口内完成（shared-model，USD）：cache read/write 均非 0。
+            completed_mu(
+                "zl-1",
+                "s-zc-1",
+                "shared-model",
+                "shared-provider",
+                Some("main"),
+                now - 25_000,
+                10_000,
+                2_000,
+                1_000,
+                200,
+                10,
+                300,
+                50,
+            ),
+            // 早先完成：用于跨小时/天桶与多会话统计。
+            completed_mu(
+                "zl-2",
+                "s-zc-1",
+                "shared-model",
+                "shared-provider",
+                Some("main"),
+                now - 20 * hour,
+                20_000,
+                4_000,
+                2_000,
+                500,
+                20,
+                500,
+                100,
+            ),
+            // 跨 30s 窗口左边界：验证实时速度的重叠摊分。
+            completed_mu(
+                "zl-4",
+                "s-zc-1",
+                "shared-model",
+                "shared-provider",
+                Some("main"),
+                now - 35_000,
+                10_000,
+                2_000,
+                500,
+                100,
+                5,
+                100,
+                0,
+            ),
+        ];
+        for row in &zc_live_rows {
+            insert_zcode_mu(&idx, "zcode_live_model_usage", row);
+            insert_zcode_mu(&zc, "model_usage", row);
+        }
+        // 取消状态：不进入主统计，但进入错误分析、活跃热力图（非 running）。
+        let cancelled = MuFixture {
+            id: "zl-3",
+            session_id: "s-zc-1",
+            model_id: "shared-model",
+            provider_id: "shared-provider",
+            agent: Some("main"),
+            status: "cancelled",
+            started_at: now - 5 * hour,
+            duration_ms: Some(5_000),
+            ttft_ms: Some(1_000),
+            input_tokens: 800,
+            output_tokens: 50,
+            reasoning_tokens: 0,
+            cache_read: 200,
+            cache_write: 0,
+            retry_count: 0,
+            cancelled_by_user: 1,
+            context_exceeded: 0,
+            error_type: Some("user_cancelled"),
+            error_code: Some("cancelled"),
+            error_message: Some("cancelled by user"),
+        };
+        insert_zcode_mu(&idx, "zcode_live_model_usage", &cancelled);
+        insert_zcode_mu(&zc, "model_usage", &cancelled);
+
+        // ZCode 历史行：与实时行共用同一会话；含 CNY、exempt、同模型跨分区。
+        let zh_rows = [
+            completed_mu(
+                "zh-1",
+                "s-zc-1",
+                "cny-model",
+                "shared-provider",
+                Some("main"),
+                now - 26 * hour,
+                15_000,
+                3_000,
+                3_000,
+                600,
+                30,
+                600,
+                150,
+            ),
+            completed_mu(
+                "zh-2",
+                "s-zc-1",
+                "exempt-model",
+                "local-provider",
+                Some("main"),
+                now - 27 * hour,
+                8_000,
+                1_000,
+                500,
+                100,
+                0,
+                0,
+                0,
+            ),
+            completed_mu(
+                "zh-3",
+                "s-zc-1",
+                "shared-model",
+                "shared-provider",
+                Some("main"),
+                now - 25 * hour,
+                9_000,
+                1_500,
+                600,
+                120,
+                12,
+                100,
+                20,
+            ),
+        ];
+        for row in &zh_rows {
+            insert_zcode_mu(&idx, "zcode_history_model_usage", row);
+        }
+
+        // DSH：原生多模型（同 provider 混用 USD/CNY）、error、running、未定价/全 0。
+        let dsh_rows = [
+            completed_mu(
+                "dsh-1",
+                "s-dsh-1",
+                "shared-model",
+                "shared-provider",
+                Some("main"),
+                now - 18_000,
+                12_000,
+                3_000,
+                2_000,
+                400,
+                40,
+                500,
+                100,
+            ),
+            completed_mu(
+                "dsh-2",
+                "s-dsh-child",
+                "cny-model",
+                "shared-provider",
+                Some("worker"),
+                now - 10_000,
+                6_000,
+                1_000,
+                500,
+                150,
+                15,
+                100,
+                0,
+            ),
+            completed_mu(
+                "dsh-3",
+                "s-dsh-root",
+                "shared-model",
+                "shared-provider",
+                Some("main"),
+                now - 20 * hour,
+                30_000,
+                5_000,
+                4_000,
+                800,
+                80,
+                1_000,
+                200,
+            ),
+            completed_mu(
+                "dsh-5",
+                "s-dsh-1",
+                "unpriced-model",
+                "relay-x",
+                Some("main"),
+                now - 2 * hour,
+                7_000,
+                1_500,
+                700,
+                120,
+                10,
+                100,
+                0,
+            ),
+            completed_mu(
+                "dsh-6",
+                "s-dsh-child",
+                "zero-model",
+                "relay-x",
+                Some("worker"),
+                now - 90 * min,
+                5_000,
+                1_000,
+                300,
+                60,
+                5,
+                50,
+                0,
+            ),
+        ];
+        for row in &dsh_rows {
+            insert_step_mu(&idx, "dsh_model_usage", row);
+        }
+        // worker 失败：error_type/error_code 进入错误分组与模型/供应商/项目/代理错误数。
+        let dsh_error = MuFixture {
+            id: "dsh-4",
+            session_id: "s-dsh-child",
+            model_id: "shared-model",
+            provider_id: "shared-provider",
+            agent: Some("worker"),
+            status: "error",
+            started_at: now - 4 * hour,
+            duration_ms: Some(4_000),
+            ttft_ms: Some(1_000),
+            input_tokens: 1_200,
+            output_tokens: 0,
+            reasoning_tokens: 0,
+            cache_read: 300,
+            cache_write: 0,
+            retry_count: 2,
+            cancelled_by_user: 0,
+            context_exceeded: 1,
+            error_type: Some("worker_crash"),
+            error_code: Some("3221226505"),
+            error_message: Some("worker crashed"),
+        };
+        insert_step_mu(&idx, "dsh_model_usage", &dsh_error);
+        // running 行只进入 in_flight，不进入历史统计/错误/热力图；SQL 侧也排除 running。
+        let dsh_running = MuFixture {
+            id: "dsh-run",
+            session_id: "s-dsh-running",
+            model_id: "shared-model",
+            provider_id: "shared-provider",
+            agent: Some("worker"),
+            status: "running",
+            started_at: now - 5_000,
+            duration_ms: None,
+            ttft_ms: None,
+            input_tokens: 0,
+            output_tokens: 0,
+            reasoning_tokens: 0,
+            cache_read: 0,
+            cache_write: 0,
+            retry_count: 0,
+            cancelled_by_user: 0,
+            context_exceeded: 0,
+            error_type: None,
+            error_code: None,
+            error_message: None,
+        };
+        insert_step_mu(&idx, "dsh_model_usage", &dsh_running);
+
+        // Others 原生 + bench:* 行（bench 行在 Others 表内用 session 前缀区分）。
+        let others_rows = [
+            completed_mu(
+                "ot-1",
+                "sayit:s1",
+                "shared-model",
+                "workbuddy",
+                Some("SayIt"),
+                now - 12_000,
+                5_000,
+                1_000,
+                400,
+                80,
+                8,
+                50,
+                0,
+            ),
+            completed_mu(
+                "ot-2",
+                "sayit:s1",
+                "exempt-model",
+                "workbuddy",
+                Some("SayIt"),
+                now - 3 * hour,
+                4_000,
+                800,
+                250,
+                50,
+                5,
+                20,
+                0,
+            ),
+            completed_mu(
+                "ot-bench-1",
+                "bench:r1:p6-doubao",
+                "shared-model",
+                "doubao-cloud",
+                Some("Others"),
+                now - 2 * hour,
+                8_000,
+                1_200,
+                900,
+                180,
+                18,
+                100,
+                0,
+            ),
+        ];
+        for row in &others_rows {
+            insert_step_mu(&idx, "others_model_usage", row);
+        }
+
+        // AI Bench：ZCode / DSH 各自归入目标源的 bench_model_usage。
+        insert_bench_mu(
+            &idx,
+            &completed_mu(
+                "bench-zc-1",
+                "bench:r1:p0-zc",
+                "shared-model",
+                "shared-provider",
+                Some("main"),
+                now - 28 * hour,
+                11_000,
+                2_500,
+                1_100,
+                250,
+                25,
+                300,
+                25,
+            ),
+            "zcode",
+        );
+        insert_bench_mu(
+            &idx,
+            &completed_mu(
+                "bench-dsh-1",
+                "bench:r1:p1-dsh",
+                "shared-model",
+                "shared-provider",
+                Some("main"),
+                now - 2 * hour,
+                9_000,
+                2_000,
+                1_500,
+                300,
+                30,
+                400,
+                50,
+            ),
+            "dsh",
+        );
+
+        // 工具：zcode 实时（同时写 zc.tool_usage 镜像）、zcode 历史、DSH 原生 + bench、Others。
+        let zcode_live_tools = [
+            ("read_file", "completed", now - 24_000, 40),
+            ("read_file", "completed", now - 23_000, 60),
+            ("run_command", "error", now - 22_000, 250),
+        ];
+        for (tool, status, started_at, duration) in zcode_live_tools {
+            insert_zcode_live_tool(&idx, "s-zc-1", tool, status, started_at, duration);
+            insert_zc_db_tool(&zc, tool, status, started_at, duration);
+        }
+        insert_zcode_history_tool(
+            &idx,
+            "zh-tool-1",
+            "s-zc-1",
+            "grep",
+            "completed",
+            now - 25 * hour,
+            30,
+        );
+        insert_zcode_history_tool(
+            &idx,
+            "zh-tool-2",
+            "s-zc-1",
+            "grep",
+            "cancelled",
+            now - 24 * hour,
+            20,
+        );
+        insert_bench_tool(
+            &idx,
+            "bench-tool-zc-1",
+            "bench:r1:p0-zc",
+            "zcode",
+            "search",
+            "completed",
+            now - 27 * hour,
+            80,
+        );
+        insert_step_tool(
+            &idx,
+            "dsh_tool_usage",
+            "dsh-tool-1",
+            "s-dsh-1",
+            "bash",
+            "completed",
+            now - 17_000,
+            100,
+        );
+        insert_step_tool(
+            &idx,
+            "dsh_tool_usage",
+            "dsh-tool-2",
+            "s-dsh-1",
+            "bash",
+            "error",
+            now - 16_000,
+            300,
+        );
+        insert_step_tool(
+            &idx,
+            "dsh_tool_usage",
+            "dsh-tool-3",
+            "s-dsh-child",
+            "edit_file",
+            "completed",
+            now - 9_000,
+            50,
+        );
+        insert_bench_tool(
+            &idx,
+            "bench-tool-dsh-1",
+            "bench:r1:p1-dsh",
+            "dsh",
+            "bash",
+            "error",
+            now - 2 * hour,
+            400,
+        );
+        insert_step_tool(
+            &idx,
+            "others_tool_usage",
+            "ot-tool-1",
+            "sayit:s1",
+            "sayit_transcribe",
+            "completed",
+            now - 11_000,
+            70,
+        );
+        insert_step_tool(
+            &idx,
+            "others_tool_usage",
+            "ot-tool-2",
+            "sayit:s1",
+            "sayit_transcribe",
+            "cancelled",
+            now - 10_000,
+            20,
+        );
+
+        drop(zc);
+        drop(idx);
+
+        let mut provider_names = HashMap::new();
+        provider_names.insert("zc:shared-provider".to_string(), "ZCode Shared Relay".to_string());
+        provider_names.insert("dsh:shared-provider".to_string(), "DSH Shared Relay".to_string());
+        provider_names.insert("ot:workbuddy".to_string(), "WorkBuddy".to_string());
+        provider_names.insert("ot:doubao-cloud".to_string(), "豆包工作".to_string());
+        // dsh:relay-x / zc:local-provider 故意不映射，验证回退为 provider_id。
+
+        SyntheticParityFixture {
+            _dir: dir,
+            index_path,
+            zcode_path,
+            pricing_path,
+            now,
+            provider_names,
+        }
+    }
+
+    fn assert_close(label: &str, got: f64, exp: f64) {
+        assert!(
+            approx_eq(got, exp, 1e-8),
+            "{label}: got={got} exp={exp}"
+        );
+    }
+
+    fn assert_opt_close(label: &str, got: Option<f64>, exp: Option<f64>) {
+        assert!(
+            opt_approx_eq(got, exp, 1e-8),
+            "{label}: got={got:?} exp={exp:?}"
+        );
+    }
+
+    fn keyed_map<'a, T, K>(
+        label: &str,
+        items: &'a [T],
+        mut key: impl FnMut(&T) -> K,
+    ) -> HashMap<K, &'a T>
+    where
+        K: Eq + std::hash::Hash + std::fmt::Debug,
+    {
+        let mut map = HashMap::with_capacity(items.len());
+        for item in items {
+            let k = key(item);
+            assert!(
+                map.insert(k, item).is_none(),
+                "{label}: duplicate key"
+            );
+        }
+        map
+    }
+
+    fn assert_summary_eq(label: &str, got: &Summary, exp: &Summary) {
+        assert_eq!(got.requests, exp.requests, "{label}.requests");
+        assert_eq!(got.sessions, exp.sessions, "{label}.sessions");
+        assert_eq!(got.input_tokens, exp.input_tokens, "{label}.input_tokens");
+        assert_eq!(got.output_tokens, exp.output_tokens, "{label}.output_tokens");
+        assert_eq!(got.reasoning_tokens, exp.reasoning_tokens, "{label}.reasoning_tokens");
+        assert_eq!(got.cache_read_tokens, exp.cache_read_tokens, "{label}.cache_read_tokens");
+        assert_eq!(got.cache_create_tokens, exp.cache_create_tokens, "{label}.cache_create_tokens");
+        assert_opt_close(
+            &format!("{label}.tokens_per_sec"),
+            got.tokens_per_sec,
+            exp.tokens_per_sec,
+        );
+        assert_opt_close(
+            &format!("{label}.decode_tokens_per_sec"),
+            got.decode_tokens_per_sec,
+            exp.decode_tokens_per_sec,
+        );
+        assert_close(&format!("{label}.cost"), got.cost, exp.cost);
+        assert_close(&format!("{label}.cost_usd"), got.cost_usd, exp.cost_usd);
+        assert_close(&format!("{label}.cost_cny"), got.cost_cny, exp.cost_cny);
+        assert_close(&format!("{label}.cache_savings"), got.cache_savings, exp.cache_savings);
+        assert_close(
+            &format!("{label}.cache_savings_usd"),
+            got.cache_savings_usd,
+            exp.cache_savings_usd,
+        );
+        assert_close(
+            &format!("{label}.cache_savings_cny"),
+            got.cache_savings_cny,
+            exp.cache_savings_cny,
+        );
+        assert_eq!(got.unpriced_models, exp.unpriced_models, "{label}.unpriced_models");
+        assert_eq!(got.collab_sessions, exp.collab_sessions, "{label}.collab_sessions");
+        assert_eq!(
+            got.collab_offloaded_requests,
+            exp.collab_offloaded_requests,
+            "{label}.collab_offloaded_requests"
+        );
+        assert_eq!(
+            got.collab_offloaded_tokens,
+            exp.collab_offloaded_tokens,
+            "{label}.collab_offloaded_tokens"
+        );
+    }
+
+    fn assert_token_cost_eq(label: &str, got: &TokenCost, exp: &TokenCost) {
+        assert_eq!(got.tokens, exp.tokens, "{label}.tokens");
+        assert_close(&format!("{label}.cost"), got.cost, exp.cost);
+        assert_opt_close(
+            &format!("{label}.tokens_per_sec"),
+            got.tokens_per_sec,
+            exp.tokens_per_sec,
+        );
+        assert_opt_close(
+            &format!("{label}.decode_tokens_per_sec"),
+            got.decode_tokens_per_sec,
+            exp.decode_tokens_per_sec,
+        );
+        assert_eq!(got.avg_ttft_ms, exp.avg_ttft_ms, "{label}.avg_ttft_ms");
+        assert_opt_close(
+            &format!("{label}.cache_hit_rate"),
+            got.cache_hit_rate,
+            exp.cache_hit_rate,
+        );
+        assert_eq!(got.speed_output_tokens, exp.speed_output_tokens, "{label}.speed_output_tokens");
+        assert_eq!(got.speed_duration_ms, exp.speed_duration_ms, "{label}.speed_duration_ms");
+        assert_eq!(got.decode_output_tokens, exp.decode_output_tokens, "{label}.decode_output_tokens");
+        assert_eq!(got.decode_duration_ms, exp.decode_duration_ms, "{label}.decode_duration_ms");
+        assert_eq!(got.ttft_sum_ms, exp.ttft_sum_ms, "{label}.ttft_sum_ms");
+        assert_eq!(got.ttft_count, exp.ttft_count, "{label}.ttft_count");
+        assert_eq!(got.cache_read_tokens, exp.cache_read_tokens, "{label}.cache_read_tokens");
+        assert_eq!(got.prompt_tokens, exp.prompt_tokens, "{label}.prompt_tokens");
+        // flow_tokens_per_sec / flow_output_tokens / flow_active_ms 目前只有
+        // AnalyticsEngine 产出，旧 SQL 查询层固定为 None/0；这里不把该已知差异当 parity。
+    }
+
+    fn assert_trend_eq(label: &str, got: &[TrendPoint], exp: &[TrendPoint]) {
+        let got_map = keyed_map(label, got, |t| t.bucket.clone());
+        let exp_map = keyed_map(label, exp, |t| t.bucket.clone());
+        assert_eq!(got_map.len(), exp_map.len(), "{label}: bucket count");
+        for (bucket, g) in &got_map {
+            let e = exp_map
+                .get(bucket)
+                .unwrap_or_else(|| panic!("{label}: missing bucket {bucket}"));
+            let b = format!("{label}[{bucket}]");
+            assert_eq!(g.input_tokens, e.input_tokens, "{b}.input_tokens");
+            assert_eq!(g.output_tokens, e.output_tokens, "{b}.output_tokens");
+            assert_eq!(g.cache_read_tokens, e.cache_read_tokens, "{b}.cache_read_tokens");
+            assert_eq!(g.cache_create_tokens, e.cache_create_tokens, "{b}.cache_create_tokens");
+            assert_opt_close(&format!("{b}.tokens_per_sec"), g.tokens_per_sec, e.tokens_per_sec);
+            assert_opt_close(
+                &format!("{b}.decode_tokens_per_sec"),
+                g.decode_tokens_per_sec,
+                e.decode_tokens_per_sec,
+            );
+            assert_close(&format!("{b}.cost"), g.cost, e.cost);
+            assert_eq!(g.by_source, e.by_source, "{b}.by_source");
+            assert_eq!(g.speed_output_tokens, e.speed_output_tokens, "{b}.speed_output_tokens");
+            assert_eq!(g.speed_duration_ms, e.speed_duration_ms, "{b}.speed_duration_ms");
+            assert_eq!(g.decode_output_tokens, e.decode_output_tokens, "{b}.decode_output_tokens");
+            assert_eq!(g.decode_duration_ms, e.decode_duration_ms, "{b}.decode_duration_ms");
+            assert_eq!(g.sources.len(), e.sources.len(), "{b}.sources.len");
+            for (source, gc) in &g.sources {
+                let ec = e
+                    .sources
+                    .get(source)
+                    .unwrap_or_else(|| panic!("{b}: missing source {source}"));
+                assert_token_cost_eq(&format!("{b}.sources[{source}]"), gc, ec);
+            }
+        }
+    }
+
+    fn assert_model_trend_eq(label: &str, got: &[ModelTrendPoint], exp: &[ModelTrendPoint]) {
+        let got_map = keyed_map(label, got, |t| t.bucket.clone());
+        let exp_map = keyed_map(label, exp, |t| t.bucket.clone());
+        assert_eq!(got_map.len(), exp_map.len(), "{label}: bucket count");
+        for (bucket, g) in &got_map {
+            let e = exp_map
+                .get(bucket)
+                .unwrap_or_else(|| panic!("{label}: missing bucket {bucket}"));
+            let b = format!("{label}[{bucket}]");
+            assert_eq!(g.models.len(), e.models.len(), "{b}.models.len");
+            for (model, gc) in &g.models {
+                let ec = e
+                    .models
+                    .get(model)
+                    .unwrap_or_else(|| panic!("{b}: missing model {model}"));
+                assert_token_cost_eq(&format!("{b}.models[{model}]"), gc, ec);
+            }
+        }
+    }
+
+    fn assert_provider_trend_eq(
+        label: &str,
+        got: &[ProviderTrendPoint],
+        exp: &[ProviderTrendPoint],
+    ) {
+        let got_map = keyed_map(label, got, |t| t.bucket.clone());
+        let exp_map = keyed_map(label, exp, |t| t.bucket.clone());
+        assert_eq!(got_map.len(), exp_map.len(), "{label}: bucket count");
+        for (bucket, g) in &got_map {
+            let e = exp_map
+                .get(bucket)
+                .unwrap_or_else(|| panic!("{label}: missing bucket {bucket}"));
+            let b = format!("{label}[{bucket}]");
+            assert_eq!(g.providers.len(), e.providers.len(), "{b}.providers.len");
+            for (provider, gc) in &g.providers {
+                let ec = e
+                    .providers
+                    .get(provider)
+                    .unwrap_or_else(|| panic!("{b}: missing provider {provider}"));
+                assert_token_cost_eq(&format!("{b}.providers[{provider}]"), gc, ec);
+            }
+        }
+    }
+
+    fn assert_monthly_trend_eq(label: &str, got: &[MonthPoint], exp: &[MonthPoint]) {
+        let got_map = keyed_map(label, got, |m| m.bucket.clone());
+        let exp_map = keyed_map(label, exp, |m| m.bucket.clone());
+        assert_eq!(got_map.len(), exp_map.len(), "{label}: bucket count");
+        for (bucket, g) in &got_map {
+            let e = exp_map
+                .get(bucket)
+                .unwrap_or_else(|| panic!("{label}: missing bucket {bucket}"));
+            let b = format!("{label}[{bucket}]");
+            assert_eq!(g.requests, e.requests, "{b}.requests");
+            assert_eq!(g.input_tokens, e.input_tokens, "{b}.input_tokens");
+            assert_eq!(g.output_tokens, e.output_tokens, "{b}.output_tokens");
+            assert_eq!(g.cache_read_tokens, e.cache_read_tokens, "{b}.cache_read_tokens");
+            assert_eq!(g.cache_create_tokens, e.cache_create_tokens, "{b}.cache_create_tokens");
+            assert_opt_close(&format!("{b}.tokens_per_sec"), g.tokens_per_sec, e.tokens_per_sec);
+            assert_opt_close(
+                &format!("{b}.decode_tokens_per_sec"),
+                g.decode_tokens_per_sec,
+                e.decode_tokens_per_sec,
+            );
+            assert_close(&format!("{b}.cost"), g.cost, e.cost);
+            assert_eq!(g.by_source, e.by_source, "{b}.by_source");
+            assert_eq!(g.sources.len(), e.sources.len(), "{b}.sources.len");
+            for (source, gc) in &g.sources {
+                let ec = e
+                    .sources
+                    .get(source)
+                    .unwrap_or_else(|| panic!("{b}: missing source {source}"));
+                assert_token_cost_eq(&format!("{b}.sources[{source}]"), gc, ec);
+            }
+        }
+    }
+
+    fn assert_models_eq(label: &str, got: &[ModelStat], exp: &[ModelStat]) {
+        let got_map = keyed_map(label, got, |m| (m.source.clone(), m.model_id.clone()));
+        let exp_map = keyed_map(label, exp, |m| (m.source.clone(), m.model_id.clone()));
+        assert_eq!(got_map.len(), exp_map.len(), "{label}: row count");
+        for (k, g) in &got_map {
+            let e = exp_map
+                .get(k)
+                .unwrap_or_else(|| panic!("{label}: missing model {k:?}"));
+            let l = format!("{label}{k:?}");
+            assert_eq!(g.requests, e.requests, "{l}.requests");
+            assert_eq!(g.sessions, e.sessions, "{l}.sessions");
+            assert_eq!(g.input_tokens, e.input_tokens, "{l}.input_tokens");
+            assert_eq!(g.output_tokens, e.output_tokens, "{l}.output_tokens");
+            assert_eq!(g.cache_read_tokens, e.cache_read_tokens, "{l}.cache_read_tokens");
+            assert_eq!(g.cache_create_tokens, e.cache_create_tokens, "{l}.cache_create_tokens");
+            assert_opt_close(&format!("{l}.tokens_per_sec"), g.tokens_per_sec, e.tokens_per_sec);
+            assert_opt_close(
+                &format!("{l}.decode_tokens_per_sec"),
+                g.decode_tokens_per_sec,
+                e.decode_tokens_per_sec,
+            );
+            assert_eq!(g.avg_ttft_ms, e.avg_ttft_ms, "{l}.avg_ttft_ms");
+            assert_close(&format!("{l}.cost"), g.cost, e.cost);
+            assert_eq!(g.currency, e.currency, "{l}.currency");
+            assert_eq!(g.priced, e.priced, "{l}.priced");
+            assert_eq!(g.errors, e.errors, "{l}.errors");
+            assert_eq!(g.speed_output_tokens, e.speed_output_tokens, "{l}.speed_output_tokens");
+            assert_eq!(g.speed_duration_ms, e.speed_duration_ms, "{l}.speed_duration_ms");
+            assert_eq!(g.decode_output_tokens, e.decode_output_tokens, "{l}.decode_output_tokens");
+            assert_eq!(g.decode_duration_ms, e.decode_duration_ms, "{l}.decode_duration_ms");
+            assert_eq!(g.ttft_sum_ms, e.ttft_sum_ms, "{l}.ttft_sum_ms");
+            assert_eq!(g.ttft_count, e.ttft_count, "{l}.ttft_count");
+        }
+    }
+
+    fn assert_agents_eq(label: &str, got: &[AgentStat], exp: &[AgentStat]) {
+        let got_map = keyed_map(label, got, |a| (a.source.clone(), a.agent.clone()));
+        let exp_map = keyed_map(label, exp, |a| (a.source.clone(), a.agent.clone()));
+        assert_eq!(got_map.len(), exp_map.len(), "{label}: row count");
+        for (k, g) in &got_map {
+            let e = exp_map
+                .get(k)
+                .unwrap_or_else(|| panic!("{label}: missing agent {k:?}"));
+            let l = format!("{label}{k:?}");
+            assert_eq!(g.requests, e.requests, "{l}.requests");
+            assert_eq!(g.sessions, e.sessions, "{l}.sessions");
+            assert_eq!(g.input_tokens, e.input_tokens, "{l}.input_tokens");
+            assert_eq!(g.output_tokens, e.output_tokens, "{l}.output_tokens");
+            assert_eq!(g.cache_read_tokens, e.cache_read_tokens, "{l}.cache_read_tokens");
+            assert_eq!(g.cache_create_tokens, e.cache_create_tokens, "{l}.cache_create_tokens");
+            assert_opt_close(&format!("{l}.tokens_per_sec"), g.tokens_per_sec, e.tokens_per_sec);
+            assert_opt_close(
+                &format!("{l}.decode_tokens_per_sec"),
+                g.decode_tokens_per_sec,
+                e.decode_tokens_per_sec,
+            );
+            assert_eq!(g.avg_ttft_ms, e.avg_ttft_ms, "{l}.avg_ttft_ms");
+            assert_eq!(g.errors, e.errors, "{l}.errors");
+        }
+    }
+
+    fn assert_projects_eq(label: &str, got: &[ProjectStat], exp: &[ProjectStat]) {
+        let got_map = keyed_map(label, got, |p| p.directory.clone());
+        let exp_map = keyed_map(label, exp, |p| p.directory.clone());
+        assert_eq!(got_map.len(), exp_map.len(), "{label}: row count");
+        for (k, g) in &got_map {
+            let e = exp_map
+                .get(k)
+                .unwrap_or_else(|| panic!("{label}: missing project {k}"));
+            let l = format!("{label}[{k}]");
+            assert_eq!(g.name, e.name, "{l}.name");
+            assert_eq!(g.requests, e.requests, "{l}.requests");
+            assert_eq!(g.sessions, e.sessions, "{l}.sessions");
+            assert_eq!(g.input_tokens, e.input_tokens, "{l}.input_tokens");
+            assert_eq!(g.output_tokens, e.output_tokens, "{l}.output_tokens");
+            assert_eq!(g.cache_read_tokens, e.cache_read_tokens, "{l}.cache_read_tokens");
+            assert_eq!(g.cache_create_tokens, e.cache_create_tokens, "{l}.cache_create_tokens");
+            assert_eq!(g.total_tokens, e.total_tokens, "{l}.total_tokens");
+            assert_opt_close(&format!("{l}.tokens_per_sec"), g.tokens_per_sec, e.tokens_per_sec);
+            assert_opt_close(
+                &format!("{l}.decode_tokens_per_sec"),
+                g.decode_tokens_per_sec,
+                e.decode_tokens_per_sec,
+            );
+            assert_eq!(g.avg_ttft_ms, e.avg_ttft_ms, "{l}.avg_ttft_ms");
+            assert_close(&format!("{l}.cost"), g.cost, e.cost);
+            assert_close(&format!("{l}.cost_usd"), g.cost_usd, e.cost_usd);
+            assert_close(&format!("{l}.cost_cny"), g.cost_cny, e.cost_cny);
+            assert_eq!(g.errors, e.errors, "{l}.errors");
+            assert_eq!(g.by_source, e.by_source, "{l}.by_source");
+            assert_eq!(g.by_model, e.by_model, "{l}.by_model");
+        }
+    }
+
+    fn assert_provider_model_eq(label: &str, got: &ProviderModelStat, exp: &ProviderModelStat) {
+        assert_eq!(got.model_id, exp.model_id, "{label}.model_id");
+        assert_eq!(got.requests, exp.requests, "{label}.requests");
+        assert_eq!(got.sessions, exp.sessions, "{label}.sessions");
+        assert_eq!(got.input_tokens, exp.input_tokens, "{label}.input_tokens");
+        assert_eq!(got.output_tokens, exp.output_tokens, "{label}.output_tokens");
+        assert_eq!(got.cache_read_tokens, exp.cache_read_tokens, "{label}.cache_read_tokens");
+        assert_eq!(got.cache_create_tokens, exp.cache_create_tokens, "{label}.cache_create_tokens");
+        assert_eq!(got.total_tokens, exp.total_tokens, "{label}.total_tokens");
+        assert_opt_close(
+            &format!("{label}.tokens_per_sec"),
+            got.tokens_per_sec,
+            exp.tokens_per_sec,
+        );
+        assert_opt_close(
+            &format!("{label}.decode_tokens_per_sec"),
+            got.decode_tokens_per_sec,
+            exp.decode_tokens_per_sec,
+        );
+        assert_eq!(got.avg_ttft_ms, exp.avg_ttft_ms, "{label}.avg_ttft_ms");
+        assert_close(&format!("{label}.cost"), got.cost, exp.cost);
+        assert_eq!(got.currency, exp.currency, "{label}.currency");
+        assert_eq!(got.priced, exp.priced, "{label}.priced");
+        assert_eq!(got.errors, exp.errors, "{label}.errors");
+        assert_eq!(got.speed_output_tokens, exp.speed_output_tokens, "{label}.speed_output_tokens");
+        assert_eq!(got.speed_duration_ms, exp.speed_duration_ms, "{label}.speed_duration_ms");
+        assert_eq!(got.decode_output_tokens, exp.decode_output_tokens, "{label}.decode_output_tokens");
+        assert_eq!(got.decode_duration_ms, exp.decode_duration_ms, "{label}.decode_duration_ms");
+        assert_eq!(got.ttft_sum_ms, exp.ttft_sum_ms, "{label}.ttft_sum_ms");
+        assert_eq!(got.ttft_count, exp.ttft_count, "{label}.ttft_count");
+    }
+
+    fn assert_providers_eq(label: &str, got: &[ProviderStat], exp: &[ProviderStat]) {
+        let got_map = keyed_map(label, got, |p| (p.source.clone(), p.provider_id.clone()));
+        let exp_map = keyed_map(label, exp, |p| (p.source.clone(), p.provider_id.clone()));
+        assert_eq!(got_map.len(), exp_map.len(), "{label}: row count");
+        for (k, g) in &got_map {
+            let e = exp_map
+                .get(k)
+                .unwrap_or_else(|| panic!("{label}: missing provider {k:?}"));
+            let l = format!("{label}{k:?}");
+            assert_eq!(g.name, e.name, "{l}.name");
+            assert_eq!(g.requests, e.requests, "{l}.requests");
+            assert_eq!(g.sessions, e.sessions, "{l}.sessions");
+            assert_eq!(g.input_tokens, e.input_tokens, "{l}.input_tokens");
+            assert_eq!(g.output_tokens, e.output_tokens, "{l}.output_tokens");
+            assert_eq!(g.cache_read_tokens, e.cache_read_tokens, "{l}.cache_read_tokens");
+            assert_eq!(g.cache_create_tokens, e.cache_create_tokens, "{l}.cache_create_tokens");
+            assert_eq!(g.total_tokens, e.total_tokens, "{l}.total_tokens");
+            assert_opt_close(&format!("{l}.tokens_per_sec"), g.tokens_per_sec, e.tokens_per_sec);
+            assert_opt_close(
+                &format!("{l}.decode_tokens_per_sec"),
+                g.decode_tokens_per_sec,
+                e.decode_tokens_per_sec,
+            );
+            assert_eq!(g.avg_ttft_ms, e.avg_ttft_ms, "{l}.avg_ttft_ms");
+            assert_close(&format!("{l}.cost"), g.cost, e.cost);
+            assert_close(&format!("{l}.cost_usd"), g.cost_usd, e.cost_usd);
+            assert_close(&format!("{l}.cost_cny"), g.cost_cny, e.cost_cny);
+            assert_eq!(g.errors, e.errors, "{l}.errors");
+            assert_eq!(g.speed_output_tokens, e.speed_output_tokens, "{l}.speed_output_tokens");
+            assert_eq!(g.speed_duration_ms, e.speed_duration_ms, "{l}.speed_duration_ms");
+            assert_eq!(g.decode_output_tokens, e.decode_output_tokens, "{l}.decode_output_tokens");
+            assert_eq!(g.decode_duration_ms, e.decode_duration_ms, "{l}.decode_duration_ms");
+            assert_eq!(g.ttft_sum_ms, e.ttft_sum_ms, "{l}.ttft_sum_ms");
+            assert_eq!(g.ttft_count, e.ttft_count, "{l}.ttft_count");
+            let gm = keyed_map(&format!("{l}.models"), &g.models, |m| m.model_id.clone());
+            let em = keyed_map(&format!("{l}.models"), &e.models, |m| m.model_id.clone());
+            assert_eq!(gm.len(), em.len(), "{l}.models.len");
+            for (model, gpm) in &gm {
+                let epm = em
+                    .get(model)
+                    .unwrap_or_else(|| panic!("{l}: missing provider model {model}"));
+                assert_provider_model_eq(&format!("{l}.models[{model}]"), gpm, epm);
+            }
+        }
+    }
+
+    fn assert_tools_eq(label: &str, got: &[ToolStat], exp: &[ToolStat]) {
+        let got_map = keyed_map(label, got, |t| (t.source.clone(), t.tool_name.clone()));
+        let exp_map = keyed_map(label, exp, |t| (t.source.clone(), t.tool_name.clone()));
+        assert_eq!(got_map.len(), exp_map.len(), "{label}: row count");
+        for (k, g) in &got_map {
+            let e = exp_map
+                .get(k)
+                .unwrap_or_else(|| panic!("{label}: missing tool {k:?}"));
+            let l = format!("{label}{k:?}");
+            assert_eq!(g.calls, e.calls, "{l}.calls");
+            assert_eq!(g.errors, e.errors, "{l}.errors");
+            assert_eq!(g.cancelled, e.cancelled, "{l}.cancelled");
+            assert_eq!(g.avg_ms, e.avg_ms, "{l}.avg_ms");
+            assert_eq!(g.max_ms, e.max_ms, "{l}.max_ms");
+        }
+    }
+
+    fn assert_errors_eq(label: &str, got: &ErrorStats, exp: &ErrorStats) {
+        assert_eq!(got.total, exp.total, "{label}.total");
+        assert_eq!(got.completed, exp.completed, "{label}.completed");
+        assert_eq!(got.error, exp.error, "{label}.error");
+        assert_eq!(got.cancelled, exp.cancelled, "{label}.cancelled");
+        assert_eq!(got.cancelled_by_user, exp.cancelled_by_user, "{label}.cancelled_by_user");
+        assert_eq!(got.retried_requests, exp.retried_requests, "{label}.retried_requests");
+        assert_eq!(got.context_exceeded, exp.context_exceeded, "{label}.context_exceeded");
+        let got_map = keyed_map(label, &got.groups, |g| {
+            (g.error_type.clone(), g.error_code.clone())
+        });
+        let exp_map = keyed_map(label, &exp.groups, |g| {
+            (g.error_type.clone(), g.error_code.clone())
+        });
+        assert_eq!(got_map.len(), exp_map.len(), "{label}: group count");
+        for (k, g) in &got_map {
+            let e = exp_map
+                .get(k)
+                .unwrap_or_else(|| panic!("{label}: missing error group {k:?}"));
+            let l = format!("{label}{k:?}");
+            assert_eq!(g.count, e.count, "{l}.count");
+            assert_eq!(g.sample_message, e.sample_message, "{l}.sample_message");
+            // SQL get_error_stats 不填 sources/models/last_seen_at；这三项是引擎侧附加归属信息。
+        }
+    }
+
+    fn assert_latency_eq(label: &str, got: &[LatencyStat], exp: &[LatencyStat]) {
+        let got_map = keyed_map(label, got, |l| (l.source.clone(), l.model_id.clone()));
+        let exp_map = keyed_map(label, exp, |l| (l.source.clone(), l.model_id.clone()));
+        assert_eq!(got_map.len(), exp_map.len(), "{label}: row count");
+        for (k, g) in &got_map {
+            let e = exp_map
+                .get(k)
+                .unwrap_or_else(|| panic!("{label}: missing latency {k:?}"));
+            let l = format!("{label}{k:?}");
+            assert_eq!(g.requests, e.requests, "{l}.requests");
+            assert_eq!(g.avg_ms, e.avg_ms, "{l}.avg_ms");
+            assert_eq!(g.p50_ms, e.p50_ms, "{l}.p50_ms");
+            assert_eq!(g.p95_ms, e.p95_ms, "{l}.p95_ms");
+            assert_eq!(g.ttft_p50_ms, e.ttft_p50_ms, "{l}.ttft_p50_ms");
+            assert_eq!(g.ttft_p95_ms, e.ttft_p95_ms, "{l}.ttft_p95_ms");
+            assert_opt_close(&format!("{l}.tokens_per_sec"), g.tokens_per_sec, e.tokens_per_sec);
+            assert_opt_close(
+                &format!("{l}.decode_tokens_per_sec"),
+                g.decode_tokens_per_sec,
+                e.decode_tokens_per_sec,
+            );
+        }
+    }
+
+    fn assert_activity_eq(label: &str, got: &[HeatCell], exp: &[HeatCell]) {
+        let got_map = keyed_map(label, got, |c| (c.day.clone(), c.hour));
+        let exp_map = keyed_map(label, exp, |c| (c.day.clone(), c.hour));
+        assert_eq!(got_map.len(), exp_map.len(), "{label}: cell count");
+        for (k, g) in &got_map {
+            let e = exp_map
+                .get(k)
+                .unwrap_or_else(|| panic!("{label}: missing heat cell {k:?}"));
+            let l = format!("{label}{k:?}");
+            assert_eq!(g.dow, e.dow, "{l}.dow");
+            assert_eq!(g.tokens, e.tokens, "{l}.tokens");
+            assert_eq!(g.by_source, e.by_source, "{l}.by_source");
+        }
+    }
+
+    fn assert_source_totals_eq(label: &str, got: &[SourceTotal], exp: &[SourceTotal]) {
+        let got_map = keyed_map(label, got, |s| s.source.clone());
+        let exp_map = keyed_map(label, exp, |s| s.source.clone());
+        assert_eq!(got_map.len(), exp_map.len(), "{label}: row count");
+        for (k, g) in &got_map {
+            let e = exp_map
+                .get(k)
+                .unwrap_or_else(|| panic!("{label}: missing source total {k}"));
+            let l = format!("{label}[{k}]");
+            assert_eq!(g.input_tokens, e.input_tokens, "{l}.input_tokens");
+            assert_eq!(g.output_tokens, e.output_tokens, "{l}.output_tokens");
+            assert_eq!(g.requests, e.requests, "{l}.requests");
+        }
+    }
+
+    fn assert_token_rate_eq(label: &str, got: &TokenRate, exp: &TokenRate) {
+        assert_eq!(got.window_sec, exp.window_sec, "{label}.window_sec");
+        assert_eq!(got.window_from, exp.window_from, "{label}.window_from");
+        assert_eq!(got.sampled_at, exp.sampled_at, "{label}.sampled_at");
+        assert_eq!(got.tokens, exp.tokens, "{label}.tokens");
+        assert_eq!(got.input_tokens, exp.input_tokens, "{label}.input_tokens");
+        assert_eq!(got.output_tokens, exp.output_tokens, "{label}.output_tokens");
+        assert_eq!(got.cache_read_tokens, exp.cache_read_tokens, "{label}.cache_read_tokens");
+        assert_close(&format!("{label}.tokens_per_sec"), got.tokens_per_sec, exp.tokens_per_sec);
+        assert_close(
+            &format!("{label}.output_tokens_per_sec"),
+            got.output_tokens_per_sec,
+            exp.output_tokens_per_sec,
+        );
+        assert_eq!(got.active_ms, exp.active_ms, "{label}.active_ms");
+        assert_close(
+            &format!("{label}.active_tokens_per_sec"),
+            got.active_tokens_per_sec,
+            exp.active_tokens_per_sec,
+        );
+        assert_close(
+            &format!("{label}.decode_tokens_per_sec"),
+            got.decode_tokens_per_sec,
+            exp.decode_tokens_per_sec,
+        );
+        assert_close(&format!("{label}.concurrency"), got.concurrency, exp.concurrency);
+        assert_eq!(got.requests, exp.requests, "{label}.requests");
+        assert_eq!(got.sessions, exp.sessions, "{label}.sessions");
+
+        let compare_live = got.in_flight_requests == 0 && exp.in_flight_requests == 0;
+        if compare_live {
+            assert_eq!(got.in_flight_requests, 0, "{label}.in_flight_requests");
+            assert_eq!(got.in_flight_oldest_ms, None, "{label}.in_flight_oldest_ms");
+            assert!(got.in_flight_by_source.is_empty(), "{label}.in_flight_by_source");
+            assert_eq!(got.estimated_active_ms, exp.estimated_active_ms, "{label}.estimated_active_ms");
+            assert_opt_close(
+                &format!("{label}.estimated_active_tokens_per_sec"),
+                got.estimated_active_tokens_per_sec,
+                exp.estimated_active_tokens_per_sec,
+            );
+            assert_eq!(
+                got.estimated_in_flight_output,
+                exp.estimated_in_flight_output,
+                "{label}.estimated_in_flight_output"
+            );
+            assert_opt_close(
+                &format!("{label}.estimated_concurrency"),
+                got.estimated_concurrency,
+                exp.estimated_concurrency,
+            );
+            assert_eq!(got.live_output_tokens, exp.live_output_tokens, "{label}.live_output_tokens");
+            assert_eq!(got.live_active_ms, exp.live_active_ms, "{label}.live_active_ms");
+            assert_close(
+                &format!("{label}.live_tokens_per_sec"),
+                got.live_tokens_per_sec,
+                exp.live_tokens_per_sec,
+            );
+            assert_close(
+                &format!("{label}.live_concurrency"),
+                got.live_concurrency,
+                exp.live_concurrency,
+            );
+        } else {
+            // SQL get_token_rate 只读落库 completed 行，不感知 in_flight；
+            // 这里只验证纯实测字段一致，并确认引擎确实识别到 running 行。
+            assert_eq!(exp.in_flight_requests, 0, "{label}: SQL should not see in_flight");
+            assert!(got.in_flight_requests > 0, "{label}: engine should see in_flight");
+            assert!(got.in_flight_oldest_ms.is_some(), "{label}.in_flight_oldest_ms");
+            assert!(!got.in_flight_by_source.is_empty(), "{label}.in_flight_by_source");
+        }
+
+        let got_map = keyed_map(label, &got.by_source, |s| s.source.clone());
+        let exp_map = keyed_map(label, &exp.by_source, |s| s.source.clone());
+        assert_eq!(got_map.len(), exp_map.len(), "{label}: by_source count");
+        for (source, g) in &got_map {
+            let e = exp_map
+                .get(source)
+                .unwrap_or_else(|| panic!("{label}: missing rate source {source}"));
+            let l = format!("{label}.by_source[{source}]");
+            assert_eq!(g.output_tokens, e.output_tokens, "{l}.output_tokens");
+            assert_eq!(g.input_tokens, e.input_tokens, "{l}.input_tokens");
+            assert_eq!(g.cache_read_tokens, e.cache_read_tokens, "{l}.cache_read_tokens");
+            assert_close(&format!("{l}.tokens_per_sec"), g.tokens_per_sec, e.tokens_per_sec);
+            assert_eq!(g.requests, e.requests, "{l}.requests");
+            assert_eq!(g.sessions, e.sessions, "{l}.sessions");
+            if compare_live {
+                assert_eq!(g.live_output_tokens, e.live_output_tokens, "{l}.live_output_tokens");
+                assert_close(
+                    &format!("{l}.live_tokens_per_sec"),
+                    g.live_tokens_per_sec,
+                    e.live_tokens_per_sec,
+                );
+            }
+        }
+    }
+
+    fn parity_previous_range(range: &Range, now: i64) -> Option<Range> {
+        let from = range.from?;
+        let to = range.to.unwrap_or(now);
+        if to <= from {
+            return None;
+        }
+        let span = to - from;
+        if range.to.is_none() && span < 86_400_000 {
+            Some(Range {
+                from: Some(from - 86_400_000),
+                to: Some(now - 86_400_000),
+            })
+        } else {
+            Some(Range {
+                from: Some(from - span),
+                to: Some(from - 1),
+            })
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn assert_sql_engine_parity(
+        engine: &mut AnalyticsEngine,
+        versions: [u64; PART_COUNT],
+        sql_index_path: &Path,
+        sql_zcode_path: &Path,
+        range: &Range,
+        filter: SourceFilter,
+        data_scope: DataScope,
+        pricing_path: &Path,
+        provider_names: &HashMap<String, String>,
+        now: i64,
+        label: &str,
+    ) {
+        let got = engine.query_dashboard(
+            versions,
+            range,
+            filter,
+            data_scope,
+            pricing_path,
+            provider_names,
+            Some(30),
+            now,
+            vec![],
+            vec![],
+        );
+
+        let conn = unified::open_query(sql_index_path, sql_zcode_path, filter).unwrap();
+        let conn_all =
+            unified::open_query(sql_index_path, sql_zcode_path, SourceFilter::All).unwrap();
+
+        let exp_summary = queries::get_summary(&conn, range, pricing_path).unwrap();
+        let exp_trend = queries::get_trend(&conn, range, pricing_path, None).unwrap();
+        let exp_model_trend = queries::get_trend_by_model(&conn, range, pricing_path, None).unwrap();
+        let exp_provider_trend =
+            queries::get_trend_by_provider(&conn, range, pricing_path, None).unwrap();
+        let exp_monthly = queries::get_monthly_trend(&conn, range, pricing_path).unwrap();
+        let exp_models = queries::get_model_stats(&conn, range, pricing_path).unwrap();
+        let exp_projects = queries::get_project_stats(&conn, range, pricing_path).unwrap();
+        let exp_providers =
+            queries::get_provider_stats(&conn, range, pricing_path, provider_names).unwrap();
+        let exp_tools = queries::get_tool_stats(&conn, range).unwrap();
+        let exp_agents = queries::get_agent_stats(&conn, range).unwrap();
+        let exp_errors = queries::get_error_stats(&conn, range).unwrap();
+        let exp_latency = queries::get_latency_stats(&conn, range).unwrap();
+        let exp_activity = queries::get_activity_heatmap(&conn, range).unwrap();
+        let exp_source_totals = queries::get_source_totals(&conn_all, range).unwrap();
+        let exp_rate = queries::get_token_rate(&conn, 30, now).unwrap();
+
+        assert_summary_eq(&format!("{label}.summary"), &got.summary, &exp_summary);
+        assert_trend_eq(&format!("{label}.trend"), &got.trend, &exp_trend);
+        assert_model_trend_eq(
+            &format!("{label}.model_trend"),
+            &got.model_trend,
+            &exp_model_trend,
+        );
+        assert_provider_trend_eq(
+            &format!("{label}.provider_trend"),
+            &got.provider_trend,
+            &exp_provider_trend,
+        );
+        assert_monthly_trend_eq(
+            &format!("{label}.monthly_trend"),
+            &got.monthly_trend,
+            &exp_monthly,
+        );
+        assert_models_eq(&format!("{label}.models"), &got.models, &exp_models);
+        assert_projects_eq(&format!("{label}.projects"), &got.projects, &exp_projects);
+        assert_providers_eq(&format!("{label}.providers"), &got.providers, &exp_providers);
+        assert_tools_eq(&format!("{label}.tools"), &got.tools, &exp_tools);
+        assert_agents_eq(&format!("{label}.agents"), &got.agents, &exp_agents);
+        assert_errors_eq(&format!("{label}.errors"), &got.errors, &exp_errors);
+        assert_latency_eq(&format!("{label}.latency"), &got.latency, &exp_latency);
+        assert_activity_eq(&format!("{label}.activity"), &got.activity, &exp_activity);
+        assert_source_totals_eq(
+            &format!("{label}.source_totals"),
+            &got.source_totals,
+            &exp_source_totals,
+        );
+        assert_eq!(got.sources.len(), 0, "{label}.sources");
+        assert_eq!(got.capabilities.len(), 0, "{label}.capabilities");
+        assert!(got.live_summary.is_some(), "{label}.live_summary should be present");
+        let got_rate = got.token_rate.as_ref().expect("rate_window_sec=Some(30)");
+        assert_token_rate_eq(&format!("{label}.token_rate"), got_rate, &exp_rate);
+
+        match parity_previous_range(range, now) {
+            Some(prev_range) => {
+                let exp_prev = queries::get_summary(&conn, &prev_range, pricing_path).unwrap();
+                let got_prev = got
+                    .previous_summary
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("{label}: previous_summary should exist"));
+                assert_summary_eq(
+                    &format!("{label}.previous_summary"),
+                    got_prev,
+                    &exp_prev,
+                );
+            }
+            None => assert!(
+                got.previous_summary.is_none(),
+                "{label}: previous_summary should be None"
+            ),
+        }
+
+        // 显式周/月粒度走各自独立聚合路径，避免只锁默认桶粒度。
+        let got_week = engine.query_trend(range, filter, pricing_path, Some(TrendGranularity::Week));
+        let exp_week =
+            queries::get_trend(&conn, range, pricing_path, Some(TrendGranularity::Week)).unwrap();
+        assert_trend_eq(&format!("{label}.trend.week"), &got_week, &exp_week);
+
+        let got_month =
+            engine.query_trend(range, filter, pricing_path, Some(TrendGranularity::Month));
+        let exp_month =
+            queries::get_trend(&conn, range, pricing_path, Some(TrendGranularity::Month)).unwrap();
+        assert_trend_eq(&format!("{label}.trend.month"), &got_month, &exp_month);
+
+        let got_week_model = engine.query_trend_by_model(
+            range,
+            filter,
+            pricing_path,
+            Some(TrendGranularity::Week),
+        );
+        let exp_week_model =
+            queries::get_trend_by_model(&conn, range, pricing_path, Some(TrendGranularity::Week))
+                .unwrap();
+        assert_model_trend_eq(
+            &format!("{label}.model_trend.week"),
+            &got_week_model,
+            &exp_week_model,
+        );
+
+        let got_week_provider = engine.query_trend_by_provider(
+            range,
+            filter,
+            pricing_path,
+            Some(TrendGranularity::Week),
+        );
+        let exp_week_provider = queries::get_trend_by_provider(
+            &conn,
+            range,
+            pricing_path,
+            Some(TrendGranularity::Week),
+        )
+        .unwrap();
+        assert_provider_trend_eq(
+            &format!("{label}.provider_trend.week"),
+            &got_week_provider,
+            &exp_week_provider,
+        );
+    }
+
+    /// 把完整合成 fixture 复制成只含指定 scope 行的 SQLite 副本：
+    /// SQL 查询层没有 DataScope 参数，而引擎的 Benchmark/Native 会过滤数据范围，
+    /// 用同源数据删掉另一 scope 的行，就能在相同口径下对比两种实现。
+    fn make_scope_copy(
+        fixture: &SyntheticParityFixture,
+        tag: &str,
+        scope: DataScope,
+    ) -> (TempParityDir, PathBuf, PathBuf) {
+        let dir = temp_parity_dir(tag);
+        let index_path = dir.0.join("dsh-index.sqlite");
+        let zcode_path = dir.0.join("zcode.sqlite");
+        std::fs::copy(&fixture.index_path, &index_path).unwrap();
+        std::fs::copy(&fixture.zcode_path, &zcode_path).unwrap();
+
+        let conn = Connection::open(&index_path).unwrap();
+        match scope {
+            DataScope::Benchmark => {
+                conn.execute_batch(
+                    "DELETE FROM zcode_live_model_usage;
+                     DELETE FROM zcode_live_tool_usage;
+                     DELETE FROM zcode_live_session;
+                     DELETE FROM zcode_history_model_usage;
+                     DELETE FROM zcode_history_tool_usage;
+                     DELETE FROM dsh_model_usage;
+                     DELETE FROM dsh_tool_usage;
+                     DELETE FROM dsh_session;
+                     DELETE FROM others_model_usage WHERE session_id NOT LIKE 'bench:%';
+                     DELETE FROM others_tool_usage WHERE session_id NOT LIKE 'bench:%';
+                     DELETE FROM others_session WHERE id NOT LIKE 'bench:%';",
+                )
+                .unwrap();
+                let zc = Connection::open(&zcode_path).unwrap();
+                zc.execute_batch(
+                    "DELETE FROM model_usage;
+                     DELETE FROM session;
+                     DELETE FROM tool_usage;",
+                )
+                .unwrap();
+            }
+            DataScope::Native => {
+                conn.execute_batch(
+                    "DELETE FROM bench_model_usage;
+                     DELETE FROM bench_tool_usage;
+                     DELETE FROM bench_session;
+                     DELETE FROM others_model_usage WHERE session_id LIKE 'bench:%';
+                     DELETE FROM others_tool_usage WHERE session_id LIKE 'bench:%';
+                     DELETE FROM others_session WHERE id LIKE 'bench:%';",
+                )
+                .unwrap();
+            }
+            DataScope::All => {}
+        }
+        drop(conn);
+        (dir, index_path, zcode_path)
+    }
+
+    #[test]
+    fn synthetic_sqlite_analytics_full_field_parity() {
+        let fx = build_synthetic_parity_fixture();
+        let versions = [1u64; PART_COUNT];
+        let mut engine = AnalyticsEngine::new();
+        engine
+            .sync_partitions(&fx.index_path, versions, DataScope::All)
+            .unwrap();
+
+        let range_all = Range {
+            from: None,
+            to: Some(fx.now),
+        };
+        let range_48h = Range {
+            from: Some(fx.now - 48 * 3_600_000),
+            to: Some(fx.now),
+        };
+        let range_6h = Range {
+            from: Some(fx.now - 6 * 3_600_000),
+            to: Some(fx.now),
+        };
+        let range_empty = Range {
+            from: Some(fx.now + 1),
+            to: Some(fx.now + 2),
+        };
+        let ranges = [
+            ("all", range_all),
+            ("48h", range_48h),
+            ("6h", range_6h),
+            ("empty", range_empty),
+        ];
+        let filters = [
+            ("all", SourceFilter::All),
+            ("zcode", SourceFilter::Zcode),
+            ("dsh", SourceFilter::Dsh),
+            ("others", SourceFilter::Others),
+            ("codex-empty", SourceFilter::Codex),
+        ];
+
+        for (range_label, range) in ranges {
+            for (filter_label, filter) in filters {
+                assert_sql_engine_parity(
+                    &mut engine,
+                    versions,
+                    &fx.index_path,
+                    &fx.zcode_path,
+                    &range,
+                    filter,
+                    DataScope::All,
+                    &fx.pricing_path,
+                    &fx.provider_names,
+                    fx.now,
+                    &format!("all/{range_label}/{filter_label}"),
+                );
+            }
+        }
+
+        let payload = engine.query_dashboard(
+            versions,
+            &range_all,
+            SourceFilter::All,
+            DataScope::All,
+            &fx.pricing_path,
+            &fx.provider_names,
+            Some(30),
+            fx.now,
+            vec![],
+            vec![],
+        );
+        assert!(payload.summary.cost_usd > 0.0, "USD cost should be positive");
+        assert!(payload.summary.cost_cny > 0.0, "CNY cost should be positive");
+        assert_eq!(
+            payload.summary.unpriced_models,
+            vec!["unpriced-model".to_string(), "zero-model".to_string()]
+        );
+        let shared_sources: BTreeSet<&str> = payload
+            .models
+            .iter()
+            .filter(|m| m.model_id == "shared-model")
+            .map(|m| m.source.as_str())
+            .collect();
+        assert!(shared_sources.contains("zcode"));
+        assert!(shared_sources.contains("dsh"));
+        assert!(shared_sources.contains("others"));
+        assert!(payload.errors.error >= 1);
+        assert!(payload.errors.cancelled >= 1);
+        assert!(payload.errors.total > payload.summary.requests);
+        assert!(payload
+            .tools
+            .iter()
+            .any(|t| t.source == "dsh" && t.tool_name == "bash" && t.errors >= 2));
+        assert!(payload
+            .source_totals
+            .iter()
+            .any(|s| s.source == "others"));
+
+        // 同模型跨 ZCode 实时/历史/benchmark 三分区：请求应累加，会话按根会话去重。
+        let zc_shared = payload
+            .models
+            .iter()
+            .find(|m| m.source == "zcode" && m.model_id == "shared-model")
+            .unwrap();
+        assert_eq!(zc_shared.requests, 5);
+        assert_eq!(zc_shared.sessions, 2);
+
+        // running 行只进入引擎 in_flight，SQL 侧按 status='running' 排除。
+        let rate_dsh = engine.compute_token_rate(SourceFilter::Dsh, 30, fx.now);
+        assert_eq!(
+            rate_dsh.in_flight_requests, 1,
+            "running DSH row should be in_flight"
+        );
+        let rate_all = engine.compute_token_rate(SourceFilter::All, 30, fx.now);
+        assert_eq!(rate_all.in_flight_requests, 1);
+    }
+
+    #[test]
+    fn synthetic_scope_parity_benchmark_and_native() {
+        let fx = build_synthetic_parity_fixture();
+        let versions = [1u64; PART_COUNT];
+        let range = Range {
+            from: None,
+            to: Some(fx.now),
+        };
+
+        let mut engine_all = AnalyticsEngine::new();
+        engine_all
+            .sync_partitions(&fx.index_path, versions, DataScope::All)
+            .unwrap();
+        let mut engine_bench = AnalyticsEngine::new();
+        engine_bench
+            .sync_partitions(&fx.index_path, versions, DataScope::Benchmark)
+            .unwrap();
+        let mut engine_native = AnalyticsEngine::new();
+        engine_native
+            .sync_partitions(&fx.index_path, versions, DataScope::Native)
+            .unwrap();
+
+        let (_bench_dir, bench_index, bench_zcode) =
+            make_scope_copy(&fx, "scope-bench", DataScope::Benchmark);
+        let (_native_dir, native_index, native_zcode) =
+            make_scope_copy(&fx, "scope-native", DataScope::Native);
+
+        for (label, filter) in [
+            ("all", SourceFilter::All),
+            ("dsh", SourceFilter::Dsh),
+            ("others", SourceFilter::Others),
+        ] {
+            assert_sql_engine_parity(
+                &mut engine_bench,
+                versions,
+                &bench_index,
+                &bench_zcode,
+                &range,
+                filter,
+                DataScope::Benchmark,
+                &fx.pricing_path,
+                &fx.provider_names,
+                fx.now,
+                &format!("benchmark/{label}"),
+            );
+        }
+        for (label, filter) in [
+            ("all", SourceFilter::All),
+            ("others", SourceFilter::Others),
+            ("zcode", SourceFilter::Zcode),
+        ] {
+            assert_sql_engine_parity(
+                &mut engine_native,
+                versions,
+                &native_index,
+                &native_zcode,
+                &range,
+                filter,
+                DataScope::Native,
+                &fx.pricing_path,
+                &fx.provider_names,
+                fx.now,
+                &format!("native/{label}"),
+            );
+        }
+
+        let all = engine_all.query_dashboard(
+            versions,
+            &range,
+            SourceFilter::All,
+            DataScope::All,
+            &fx.pricing_path,
+            &fx.provider_names,
+            Some(30),
+            fx.now,
+            vec![],
+            vec![],
+        );
+        let bench = engine_bench.query_dashboard(
+            versions,
+            &range,
+            SourceFilter::All,
+            DataScope::Benchmark,
+            &fx.pricing_path,
+            &fx.provider_names,
+            Some(30),
+            fx.now,
+            vec![],
+            vec![],
+        );
+        let native = engine_native.query_dashboard(
+            versions,
+            &range,
+            SourceFilter::All,
+            DataScope::Native,
+            &fx.pricing_path,
+            &fx.provider_names,
+            Some(30),
+            fx.now,
+            vec![],
+            vec![],
+        );
+
+        assert!(bench.summary.requests > 0, "benchmark fixture should have rows");
+        assert!(native.summary.requests > 0, "native fixture should have rows");
+        assert_eq!(
+            all.summary.requests,
+            bench.summary.requests + native.summary.requests
+        );
+        assert_eq!(
+            all.summary.input_tokens,
+            bench.summary.input_tokens + native.summary.input_tokens
+        );
+        assert_eq!(
+            all.summary.output_tokens,
+            bench.summary.output_tokens + native.summary.output_tokens
+        );
+        assert_close(
+            "scope cost conservation",
+            all.summary.cost,
+            bench.summary.cost + native.summary.cost,
+        );
+        assert!(bench.summary.unpriced_models.is_empty());
+        assert_eq!(
+            native.summary.unpriced_models,
+            vec!["unpriced-model".to_string(), "zero-model".to_string()]
+        );
+        assert!(bench.models.iter().all(|m| m.model_id == "shared-model"));
+        assert!(native.models.iter().any(|m| m.model_id == "shared-model"));
+    }
+
+    #[test]
+    fn synthetic_empty_index_parity_is_zero_safe() {
+        let dir = temp_parity_dir("empty");
+        let index_path = dir.0.join("dsh-index.sqlite");
+        let zcode_path = dir.0.join("zcode.sqlite");
+        let pricing_path = dir.0.join("pricing.json");
+        init_parity_index_schema(&index_path);
+        init_parity_zcode_db(&zcode_path);
+        crate::pricing::save(&pricing_path, &PricingConfig::default()).unwrap();
+
+        let versions = [1u64; PART_COUNT];
+        let mut engine = AnalyticsEngine::new();
+        engine
+            .sync_partitions(&index_path, versions, DataScope::All)
+            .unwrap();
+        let now = 1_750_000_000_000i64;
+        let names = HashMap::new();
+        let ranges = [
+            (
+                "all",
+                Range {
+                    from: None,
+                    to: Some(now),
+                },
+            ),
+            (
+                "empty",
+                Range {
+                    from: Some(now + 1),
+                    to: Some(now + 2),
+                },
+            ),
+            (
+                "past",
+                Range {
+                    from: Some(now - 86_400_000),
+                    to: Some(now - 86_300_000),
+                },
+            ),
+        ];
+
+        for (label, range) in ranges {
+            assert_sql_engine_parity(
+                &mut engine,
+                versions,
+                &index_path,
+                &zcode_path,
+                &range,
+                SourceFilter::All,
+                DataScope::All,
+                &pricing_path,
+                &names,
+                now,
+                &format!("empty-db/{label}"),
+            );
+        }
+
+        let got = engine.query_dashboard(
+            versions,
+            &ranges[0].1,
+            SourceFilter::All,
+            DataScope::All,
+            &pricing_path,
+            &names,
+            Some(30),
+            now,
+            vec![],
+            vec![],
+        );
+        assert_eq!(got.summary.requests, 0);
+        assert_eq!(got.summary.sessions, 0);
+        assert_eq!(got.summary.cost, 0.0);
+        assert!(got.summary.unpriced_models.is_empty());
+        assert!(got.summary.tokens_per_sec.is_none());
+        assert!(got.models.is_empty());
+        assert!(got.providers.is_empty());
+        assert!(got.projects.is_empty());
+        assert!(got.tools.is_empty());
+        assert!(got.agents.is_empty());
+        assert_eq!(got.errors.total, 0);
+        assert!(got.errors.groups.is_empty());
+        assert!(got.latency.is_empty());
+        assert!(got.activity.is_empty());
+        assert!(got.source_totals.is_empty());
+        let rate = got.token_rate.as_ref().unwrap();
+        assert_eq!(rate.requests, 0);
+        assert_eq!(rate.active_tokens_per_sec, 0.0);
+        assert!(rate.by_source.is_empty());
     }
 
     fn make_row(

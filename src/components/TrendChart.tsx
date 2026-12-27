@@ -188,13 +188,14 @@ export function TrendChart({
   });
 
   // 跟随主面板刷新同步按需粒度数据（不新增独立定时器，隐藏托盘时零后台活动）
+  const refetchCustomTrend = customQuery.refetch;
   const lastSyncRef = useRef(dataUpdatedAt);
   useEffect(() => {
     if (dataUpdatedAt && dataUpdatedAt !== lastSyncRef.current) {
       lastSyncRef.current = dataUpdatedAt;
-      if (needsCustomQuery) void customQuery.refetch();
+      if (needsCustomQuery) void refetchCustomTrend();
     }
-  }, [dataUpdatedAt, needsCustomQuery, customQuery.refetch]);
+  }, [dataUpdatedAt, needsCustomQuery, refetchCustomTrend]);
 
   const rawPoints = useMemo<Array<TrendPoint | MonthPoint>>(() => {
     if (localRolledPoints) return localRolledPoints;

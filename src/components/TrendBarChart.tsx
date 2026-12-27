@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { ArrowUpRight, ChevronUp, Loader2, X } from "lucide-react";
 import { Popover as PopoverPrimitive } from "radix-ui";
@@ -243,13 +243,14 @@ export function TrendBarChart({
   });
 
   // 跟随主快照刷新，保持按需粒度同步且零额外后台活动
+  const refetchCustomTrend = customQuery.refetch;
   const lastSyncRef = useRef(dataUpdatedAt);
   useEffect(() => {
     if (dataUpdatedAt && dataUpdatedAt !== lastSyncRef.current) {
       lastSyncRef.current = dataUpdatedAt;
-      if (needsCustomQuery) void customQuery.refetch();
+      if (needsCustomQuery) void refetchCustomTrend();
     }
-  }, [dataUpdatedAt, needsCustomQuery, customQuery.refetch]);
+  }, [dataUpdatedAt, needsCustomQuery, refetchCustomTrend]);
 
   const rawActivePoints = localRolledPoints
     ? localRolledPoints
@@ -377,8 +378,14 @@ export function TrendBarChart({
     return map;
   }, [seriesInfo.otherItems, sourceOf, palette, theme]);
 
-  const keyOf = (name: string) => (topSet.has(name) ? name : series.includes(OTHER) ? OTHER : null);
-  const colorOfName = (name: string) => colorMap.get(name) ?? colorOf(palette, name, 0);
+  const keyOf = useCallback(
+    (name: string) => (topSet.has(name) ? name : series.includes(OTHER) ? OTHER : null),
+    [topSet, series],
+  );
+  const colorOfName = useCallback(
+    (name: string) => colorMap.get(name) ?? colorOf(palette, name, 0),
+    [colorMap, palette],
+  );
 
   // 柱状图从下往上堆叠;把所选口径下总量更大的系列排在下面
   const { stackOrder, metricTotals, metricGrand } = useMemo(() => {
@@ -399,7 +406,7 @@ export function TrendBarChart({
       ? [...series].sort((a, b) => (totals.get(b) ?? 0) - (totals.get(a) ?? 0))
       : series;
     return { stackOrder: order, metricTotals: totals, metricGrand: grand };
-  }, [series, activePoints, metric, isBar, topSet]);
+  }, [series, activePoints, metric, isBar, keyOf]);
 
   const isHitRate = metric === "hitRate";
   const fmtV =
@@ -484,7 +491,7 @@ export function TrendBarChart({
       peakBucket: bestVal > 0 ? { label: bestLabel, total: bestVal } : null,
       bucketRows: rowMap,
     };
-  }, [isBar, activePoints, stackOrder, metric, resolveLabel, colorMap, topSet, fmtV]);
+  }, [isBar, activePoints, stackOrder, metric, resolveLabel, colorOfName, keyOf, fmtV]);
 
   // 折线数据（总速度 / 解码速度 / 首字 / 命中率）
   const lineData = useMemo(() => {
@@ -516,7 +523,7 @@ export function TrendBarChart({
       }
       return row;
     });
-  }, [isBar, activePoints, series, metric, topSet]);
+  }, [isBar, activePoints, series, metric, keyOf]);
 
   const { speedPeak, hasLinePoints, hitRateOverall } = useMemo(() => {
     if (isBar) {

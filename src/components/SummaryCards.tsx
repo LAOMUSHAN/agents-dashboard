@@ -103,7 +103,7 @@ function useFittedValue(candidates: string[] | undefined, fallback: string) {
     measure();
     // 字体加载完成后再测一次：首屏跑在 webfont 应用之前，探针宽度偏小会误判。
     let cancelled = false;
-    document.fonts?.ready.then(() => {
+    void document.fonts?.ready.then(() => {
       if (cancelled) return;
       lastWidth = -1;
       measure();
@@ -230,7 +230,7 @@ export function SummaryCards({
   // summary 变化时重算。
   const costCandidates = useMemo(
     () => (summary ? costSplitCandidates(summary.costUsd, summary.costCny) : ["$0.00"]),
-    [summary?.costUsd, summary?.costCny],
+    [summary],
   );
   const partialReasoning = capabilities.includes("reasoningTokens");
   const partialCacheWrite = capabilities.includes("cacheCreateTokens");

@@ -926,7 +926,7 @@ export function PricingPanel({
         <button
           className="rounded-lg bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-50"
           disabled={saving}
-          onClick={save}
+          onClick={() => void save()}
         >
           {saving ? "保存中…" : "保存单价"}
         </button>

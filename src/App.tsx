@@ -238,13 +238,13 @@ export default function App() {
   const trend = payload?.trend ?? [];
   const modelTrend = payload?.modelTrend ?? [];
   const providerTrend = payload?.providerTrend ?? [];
-  const models = payload?.models ?? [];
+  const models = useMemo(() => payload?.models ?? [], [payload?.models]);
   const projects = payload?.projects ?? [];
-  const providers = payload?.providers ?? [];
+  const providers = useMemo(() => payload?.providers ?? [], [payload?.providers]);
   const tools = payload?.tools ?? [];
   const agents = payload?.agents ?? [];
   const errors = payload?.errors ?? null;
-  const latency = payload?.latency ?? [];
+  const latency = useMemo(() => payload?.latency ?? [], [payload?.latency]);
   const activity = payload?.activity ?? [];
   const monthlyTrend = payload?.monthlyTrend ?? [];
   const sources = payload?.sources ?? [];

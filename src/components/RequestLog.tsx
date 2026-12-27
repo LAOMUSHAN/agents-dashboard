@@ -71,7 +71,6 @@ import {
   TD_NUM,
   THEAD_STICKY,
   TH_BASE,
-  TH_NUM,
   TOKENS_HINT,
   TR_CHILD,
   TR_ROW,
@@ -303,7 +302,8 @@ function formatLivePhaseLabel(
       return activeSubagents > 0 ? `等待 ${activeSubagents} 个子智能体` : "等待子智能体";
     case "grace":
       return "工具间隙宽限";
-    default:
+    case "idle":
+    case undefined:
       return "思考等待中";
   }
 }
@@ -1054,16 +1054,10 @@ function workerFailureLabel(w: WorkerRunOutcome): string {
       return "规则中止";
     case "exit_error":
       return w.exitCode != null ? `退出码 ${w.exitCode}` : "异常退出";
+    case null:
     default:
       return "Worker 失败";
   }
-}
-
-function fmtClockHms(ms: number): string {
-  if (!ms) return "—";
-  const d = new Date(ms);
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
 /** 报错类别中文标签（与后端 normalize_model_error_category 的 key 一一对应） */
@@ -1844,13 +1838,18 @@ export function RequestLog({
     othersSummaryQuery.data?.lastCallAt ?? othersFirstPage?.lastCallAt ?? null;
   const othersLastClient =
     othersSummaryQuery.data?.lastClient ?? othersFirstPage?.lastClient ?? null;
-  const othersTicks60m =
-    othersSummaryQuery.data?.ticks60m ?? othersFirstPage?.ticks60m ?? [];
+  const othersTicks60m = useMemo(
+    () => othersSummaryQuery.data?.ticks60m ?? othersFirstPage?.ticks60m ?? [],
+    [othersSummaryQuery.data?.ticks60m, othersFirstPage?.ticks60m],
+  );
   const othersRecent60m = useMemo(
     () => othersTicks60m.reduce((s, n) => s + n, 0),
     [othersTicks60m],
   );
-  const othersClients = othersFirstPage?.clients ?? [];
+  const othersClients = useMemo(
+    () => othersFirstPage?.clients ?? [],
+    [othersFirstPage?.clients],
+  );
   const hasOthersNarrowFilter =
     Boolean(othersClient) ||
     othersErrorsOnly ||
@@ -2136,6 +2135,9 @@ export function RequestLog({
   const activeQuery = isOthersView ? othersBurstsQuery : query;
   const loading = activeQuery.isPending || activeQuery.isFetchingNextPage;
   const hasMore = Boolean(activeQuery.hasNextPage);
+  const activeHasNextPage = Boolean(activeQuery.hasNextPage);
+  const activeFetchingNextPage = activeQuery.isFetchingNextPage;
+  const fetchNextActivePage = activeQuery.fetchNextPage;
   const error = activeQuery.error ? String(activeQuery.error) : null;
   const loadedCount = isOthersView ? othersBursts.length : groups.length;
 
@@ -2156,18 +2158,18 @@ export function RequestLog({
   // 滚动到底自动加载下一页（主对话与外部调用波次共用同一哨兵）
   useEffect(() => {
     const el = sentinelRef.current;
-    if (!el || !hasMore || activeQuery.isFetchingNextPage) return;
+    if (!el || !hasMore || activeFetchingNextPage) return;
     const io = new IntersectionObserver(
       (entries) => {
-        if (entries.some((e) => e.isIntersecting) && activeQuery.hasNextPage && !activeQuery.isFetchingNextPage) {
-          void activeQuery.fetchNextPage();
+        if (entries.some((e) => e.isIntersecting) && activeHasNextPage && !activeFetchingNextPage) {
+          void fetchNextActivePage();
         }
       },
       { rootMargin: "400px" },
     );
     io.observe(el);
     return () => io.disconnect();
-  }, [hasMore, activeQuery.isFetchingNextPage, activeQuery.hasNextPage, activeQuery.fetchNextPage, loadedCount]);
+  }, [hasMore, activeFetchingNextPage, activeHasNextPage, fetchNextActivePage, loadedCount]);
 
   const toggleGroup = (sessionId: string) =>
     setExpanded((prev) => {
@@ -2604,7 +2606,6 @@ export function RequestLog({
               const workerBySid = new Map((g.workerRuns ?? []).map((w) => [w.sessionId, w]));
               const ownWorkerOutcome = g.source === "dsh" ? workerBySid.get(g.sessionId) ?? null : null;
               const hiddenWorkerChildren = isSingleSourceScope && (g.delegatedChildren?.length ?? 0) > 0;
-              const ownWorkerFailed = Boolean(ownWorkerOutcome && !ownWorkerOutcome.ok);
               const first = g.requests[0];
               const srcColor = sourceColorVar(g.source);
               const liveInfo = liveByRoot.get(g.sessionId) ?? null;

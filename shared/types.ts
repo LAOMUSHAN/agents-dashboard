@@ -337,7 +337,7 @@ export interface RequestRow {
   /** 跨源委托任务摘要标题（如 [worker:voice-act·项目]） */
   delegationLabel?: string | null;
   /** 是否属于 AI Bench（benchmark）隔离评测调用 */
-  benchmark?: boolean;
+  benchmark: boolean;
 }
 
 /** 单个运行中子智能体的实时阶段详情 */
@@ -447,7 +447,7 @@ export interface RequestGroup {
   /** 单源父视图中未计入本视图统计的外部协作源计数 */
   delegatedChildren?: DelegatedSourceCount[];
   /** 该根会话属于 AI Bench（benchmark）隔离评测调用 */
-  benchmark?: boolean;
+  benchmark: boolean;
   /** 派出的子 worker 调用失败汇总（按外层进程退出回执计调用次数，与主 Agent 模型报错分开） */
   workerSummary?: WorkerFailureSummary | null;
   /** 本组相关 DSH worker 单次调用结果（含跨源子会话与组自身），按 sessionId 匹配子任务 */
@@ -455,7 +455,7 @@ export interface RequestGroup {
   /** 主/子智能体对称的报错类型构成（模型按错误类别、工具按工具名；与进程回执失败分开） */
   errorBreakdown?: ErrorAttributionBreakdown | null;
   /** 行内错误徽标数字（后端统一口径，含工具报错且不重复计 Worker 失败） */
-  rowErrorCount?: number;
+  rowErrorCount: number;
 }
 
 export interface ErrorTypeSlice {

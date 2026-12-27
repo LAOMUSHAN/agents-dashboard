@@ -1,7 +1,7 @@
 # Agents Dashboard
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-0.6.7-blue.svg)](package.json)
+[![Version](https://img.shields.io/badge/version-0.6.8-blue.svg)](package.json)
 [![Tauri](https://img.shields.io/badge/Tauri-2-24C8DB.svg)](https://v2.tauri.app/)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg)](#安装与运行)
 
@@ -130,7 +130,7 @@ Agents Dashboard 是一个本地优先的多 AI 编码代理用量与实时监�
 
 ### 从源码构建
 
-需要 [Node.js](https://nodejs.org) 18+、[Rust 工具链](https://rustup.rs)（`rustup`），以及 Windows 平台内置的 [WebView2](https://developer.microsoft.com/microsoft-edge/webview2/)。
+需要 [Node.js](https://nodejs.org) 22.13+（22 LTS / 24 LTS 或 26+）、[Rust 工具链](https://rustup.rs)（`rustup`），以及 Windows 平台内置的 [WebView2](https://developer.microsoft.com/microsoft-edge/webview2/)。
 
 ```bash
 npm install
@@ -138,7 +138,7 @@ npm run dev          # 开发模式：启动 Vite 并打开桌面窗口
 npx tauri build      # 打包安装包：产物位于 src-tauri/target/release/bundle/
 ```
 
-> Windows 打包建议直接使用 `npx tauri build`（不要在 cmd/PowerShell 下运行带 bash 前缀的 `npm run build`）；构建前先从系统托盘退出正在运行的旧进程，避免 `.exe` 被占用。
+> Windows 打包直接运行 `npm run build`（或 `npx tauri build`）；构建前先从系统托盘退出正在运行的旧进程，避免 `.exe` 被占用。
 
 macOS 未签名包若首次启动提示「已损坏，无法打开」，执行以下隔离属性清除命令即可：
 

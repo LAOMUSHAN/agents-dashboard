@@ -22,7 +22,7 @@ export interface SourceMeta {
 }
 
 /** 固定展示与堆叠顺序：zcode → Codex → DSH → Claude → Antigravity → Hermes → MiMo → Others */
-export const SOURCE_ORDER: readonly SourceId[] = [
+export const SOURCE_ORDER = [
   "zcode",
   "codex",
   "dsh",
@@ -31,7 +31,13 @@ export const SOURCE_ORDER: readonly SourceId[] = [
   "hermes",
   "mimo",
   "others",
-] as const;
+] as const satisfies readonly SourceId[];
+
+// 编译期护栏：新增 SourceId 时如果忘了补进展示顺序，这里会直接报类型错误。
+type AssertNever<T extends never> = T;
+export type SourceOrderExhaustive = AssertNever<
+  Exclude<SourceId, (typeof SOURCE_ORDER)[number]>
+>;
 
 export const SOURCE_REGISTRY: Record<SourceId, SourceMeta> = {
   zcode: {
