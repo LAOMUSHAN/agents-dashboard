@@ -46,6 +46,10 @@ const PROVIDER_SCOPE_VERSION: &str = "all";
 /// session_meta，旧解析被父 meta 覆盖导致子会话并回父会话；升级后清空 codex_files 指纹触发全量
 /// 重解析（不 bump SCHEMA_VERSION、不清历史账本）。
 const SESSION_META_VERSION: &str = "1";
+/// 工具判错口径迁移版本：升级后清空 codex_files 指纹触发全量重解析（不 bump SCHEMA_VERSION、
+/// 不清历史账本）。v2：识别 `<tool> failed:`、`<tool> received invalid arguments` 与
+/// `view_image` 的 `unable to locate image at ...`。
+const TOOL_STATUS_VERSION: &str = "2";
 /// 单次 LLM 请求耗时上限（10 分钟）；超过视为审批等待或系统休眠，耗时记 NULL 避免拉偏速度
 const MAX_LLM_DURATION_MS: i64 = 600_000;
 /// 方案 A2 正文段测速门槛：过滤极短正文与时间戳量化噪声
@@ -299,9 +303,9 @@ impl CodexIndexer {
         if full_rebuild {
             clear_tables(&conn)?;
             conn.execute(
-                "INSERT INTO codex_meta(key, value) VALUES('tool_status_version', '1')
+                "INSERT INTO codex_meta(key, value) VALUES('tool_status_version', ?1)
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                [],
+                [TOOL_STATUS_VERSION],
             )
             .map_err(db_err)?;
             self.last_state_stamp = None;
@@ -362,15 +366,15 @@ impl CodexIndexer {
                 )
                 .optional()
                 .map_err(|e| AppError::Unavailable(format!("读取 Codex 工具判错迁移版本失败: {e}")))?;
-            if tv.as_deref() != Some("1") {
+            if tv.as_deref() != Some(TOOL_STATUS_VERSION) {
                 let tx = conn
                     .transaction()
                     .map_err(|e| AppError::Unavailable(format!("开启 Codex 工具迁移事务失败: {e}")))?;
                 tx.execute("DELETE FROM codex_files", []).map_err(db_err)?;
                 tx.execute(
-                    "INSERT INTO codex_meta(key, value) VALUES('tool_status_version', '1')
+                    "INSERT INTO codex_meta(key, value) VALUES('tool_status_version', ?1)
                      ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    [],
+                    [TOOL_STATUS_VERSION],
                 )
                 .map_err(db_err)?;
                 tx.commit().map_err(|e| AppError::Unavailable(format!("提交 Codex 工具迁移失败: {e}")))?;
@@ -1932,7 +1936,7 @@ fn parse_reader<R: BufRead>(
                             if let Some(sid) = session_id.as_ref() {
                                 let dur = (t - start_ms)
                                     .clamp(0, MAX_TOOL_DURATION_MS);
-                                let status = classify_tool_output_status(&buf);
+                                let status = classify_tool_output_status(&buf, &tool_name);
                                 tools.push(ToolRow {
                                     file_path: file.canonical.clone(),
                                     session_id: sid.clone(),
@@ -2254,9 +2258,12 @@ fn extract_call_id(line: &[u8]) -> Option<&str> {
 /// 只走高置信契约规则，不做泛化正文报错文本猜测（避免把 rg/console.log 打印的错误日志误判为失败）：
 /// - 非零 `Process exited with code N`（包装器头部）→ error；若包装器明确 exit 0 则直接 completed，忽略正文里的 is_error 文本；
 /// - `output` 文本以 `exec_command failed:` 或 `collab spawn failed` 开头 → error；
+/// - `output` 文本以当前工具名开头且紧跟 `failed:` / `received invalid arguments` → error
+///   （如 `write_stdin failed: Unknown process id ...`、`list_threads received invalid arguments...`）；
+/// - `view_image` 的 `unable to locate image at ...`（含本地化系统错误 / os error 2）→ error；
 /// - `output` 文本尾部为 `aborted by user`（如 `Wall time: ...\naborted by user`）→ cancelled；
 /// - 解析后的 `output` JSON 对象/数组（含 input_text 块 text 与已反转义的 JSON 字符串）带 `isError:true` / `is_error:true` → error。
-fn classify_tool_output_status(line: &[u8]) -> &'static str {
+fn classify_tool_output_status(line: &[u8], tool_name: &str) -> &'static str {
     // 超大行多为 view_image base64 结果：不整行反序列化，走字节级兜底
     if line.len() > 2 * 1024 * 1024 {
         return classify_codex_raw_line_fallback(line);
@@ -2265,19 +2272,19 @@ fn classify_tool_output_status(line: &[u8]) -> &'static str {
         return classify_codex_raw_line_fallback(line);
     };
     match v.get("payload").and_then(|p| p.get("output")) {
-        Some(out) => classify_codex_output_value(out),
+        Some(out) => classify_codex_output_value(out, tool_name),
         None => "completed",
     }
 }
 
-fn classify_codex_output_value(out: &Value) -> &'static str {
+fn classify_codex_output_value(out: &Value, tool_name: &str) -> &'static str {
     match out {
-        Value::String(s) => classify_codex_text_status(s),
+        Value::String(s) => classify_codex_text_status(s, tool_name),
         Value::Object(_) => {
             if codex_json_error_flag(out) {
                 "error"
             } else if let Some(t) = out.get("text").and_then(Value::as_str) {
-                classify_codex_text_status(t)
+                classify_codex_text_status(t, tool_name)
             } else {
                 "completed"
             }
@@ -2295,7 +2302,7 @@ fn classify_codex_output_value(out: &Value) -> &'static str {
                     item.get("text").and_then(Value::as_str)
                 };
                 if let Some(txt) = t {
-                    let st = classify_codex_text_status(txt);
+                    let st = classify_codex_text_status(txt, tool_name);
                     if st != "completed" {
                         return st;
                     }
@@ -2312,9 +2319,19 @@ fn codex_json_error_flag(v: &Value) -> bool {
         || v.get("is_error").and_then(Value::as_bool) == Some(true)
 }
 
-fn classify_codex_text_status(text: &str) -> &'static str {
+fn classify_codex_text_status(text: &str, tool_name: &str) -> &'static str {
     let t_start = text.trim_start();
     if t_start.starts_with("exec_command failed:") || t_start.starts_with("collab spawn failed") {
+        return "error";
+    }
+    // 工具路由器/参数校验的通用失败前缀：`write_stdin failed: ...`、
+    // `list_threads received invalid arguments: ...` 等。只按当前工具名精确匹配，
+    // 避免把 exec_command 正文里的同名文本误判为失败。
+    if starts_with_tool_failure(t_start, tool_name) {
+        return "error";
+    }
+    // view_image 找不到/打不开图片时的固定错误文本（可能附带本地化系统错误与 os error 2）。
+    if tool_name == "view_image" && t_start.starts_with("unable to locate image at ") {
         return "error";
     }
     if text.trim_end().ends_with("aborted by user") {
@@ -2342,6 +2359,23 @@ fn classify_codex_text_status(text: &str) -> &'static str {
         }
     }
     "completed"
+}
+
+/// 当前工具自身的失败前缀（高置信、与工具名绑定，不做泛化正文猜测）：
+/// - `<tool> failed: ...`（如 write_stdin failed: Unknown process id ...）
+/// - `<tool> received invalid arguments...`（参数校验失败）
+fn starts_with_tool_failure(text: &str, tool_name: &str) -> bool {
+    if tool_name.is_empty() {
+        return false;
+    }
+    let Some(rest) = text.strip_prefix(tool_name) else {
+        return false;
+    };
+    if !rest.chars().next().map_or(true, |c| c.is_whitespace()) {
+        return false;
+    }
+    let rest = rest.trim_start();
+    rest.starts_with("failed:") || rest.starts_with("received invalid arguments")
 }
 
 fn parse_process_exit_code(hdr: &[u8]) -> Option<i64> {
@@ -3233,7 +3267,7 @@ mod tests {
             for (k, v) in [
                 ("schema_version", SCHEMA_VERSION),
                 ("provider_scope_version", PROVIDER_SCOPE_VERSION),
-                ("tool_status_version", "1"),
+                ("tool_status_version", TOOL_STATUS_VERSION),
             ] {
                 conn.execute(
                     "INSERT INTO codex_meta(key,value) VALUES(?1,?2)",
@@ -3616,38 +3650,84 @@ mod tool_output_status_tests {
     #[test]
     fn classifies_exit_code_prefix_cancel_and_json_flags_conservatively() {
         assert_eq!(
-            classify_tool_output_status(&line_with_output(json!("Chunk ID: a\nWall time: 0.1s\nProcess exited with code 2\nOutput:\nfail"))),
+            classify_tool_output_status(&line_with_output(json!("Chunk ID: a\nWall time: 0.1s\nProcess exited with code 2\nOutput:\nfail")), "exec_command"),
             "error"
         );
         assert_eq!(
-            classify_tool_output_status(&line_with_output(json!("Chunk ID: a\nWall time: 0.1s\nProcess exited with code 0\nOutput:\nrg found Process exited with code 1 and \"isError\":true"))),
+            classify_tool_output_status(&line_with_output(json!("Chunk ID: a\nWall time: 0.1s\nProcess exited with code 0\nOutput:\nrg found Process exited with code 1 and \"isError\":true")), "exec_command"),
             "completed"
         );
         assert_eq!(
-            classify_tool_output_status(&line_with_output(json!("exec_command failed: CreateProcess { message: \"Rejected(...)\" }"))),
+            classify_tool_output_status(&line_with_output(json!("exec_command failed: CreateProcess { message: \"Rejected(...)\" }")), "exec_command"),
             "error"
         );
         assert_eq!(
-            classify_tool_output_status(&line_with_output(json!("collab spawn failed: agent thread limit reached"))),
+            classify_tool_output_status(&line_with_output(json!("collab spawn failed: agent thread limit reached")), "spawn_agent"),
             "error"
         );
         assert_eq!(
-            classify_tool_output_status(&line_with_output(json!("Wall time: 2.1 seconds\naborted by user"))),
+            classify_tool_output_status(&line_with_output(json!("Wall time: 2.1 seconds\naborted by user")), "exec_command"),
             "cancelled"
         );
         assert_eq!(
-            classify_tool_output_status(&line_with_output(json!("{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":\"boom\"}]}"))),
+            classify_tool_output_status(&line_with_output(json!("{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":\"boom\"}]}")), "mcp_tool"),
             "error"
         );
         assert_eq!(
             classify_tool_output_status(&line_with_output(json!([
                 {"type":"input_image","image_url":"data:image/png;base64,AAAA"},
                 {"type":"input_text","text":"{\"is_error\":true,\"msg\":\"x\"}"}
-            ]))),
+            ])), "mcp_tool"),
             "error"
         );
         assert_eq!(
-            classify_tool_output_status(&line_with_output(json!("普通正文里提到 is_error=true 或 Illegal return statement"))),
+            classify_tool_output_status(&line_with_output(json!("普通正文里提到 is_error=true 或 Illegal return statement")), "exec_command"),
+            "completed"
+        );
+    }
+
+    #[test]
+    fn classifies_tool_level_failures_without_guessing_output_text() {
+        assert_eq!(
+            classify_tool_output_status(
+                &line_with_output(json!("unable to locate image at `C:\\missing.jpg`: 系统找不到指定的文件。 (os error 2)")),
+                "view_image"
+            ),
+            "error"
+        );
+        assert_eq!(
+            classify_tool_output_status(&line_with_output(json!("write_stdin failed: Unknown process id 80316")), "write_stdin"),
+            "error"
+        );
+        assert_eq!(
+            classify_tool_output_status(
+                &line_with_output(json!([
+                    {"type":"input_text","text":"Wall time: 0.0063 seconds\nOutput:"},
+                    {"type":"input_text","text":"list_threads received invalid arguments: arguments: Unrecognized key: \"projectId\"."}
+                ])),
+                "list_threads"
+            ),
+            "error"
+        );
+        assert_eq!(
+            classify_tool_output_status(&line_with_output(json!("create_thread received invalid arguments.")), "create_thread"),
+            "error"
+        );
+        // exec_command 正文里出现同名失败文本，不能误判为工具失败
+        assert_eq!(
+            classify_tool_output_status(
+                &line_with_output(json!("Chunk ID: a\nWall time: 0.1s\nProcess exited with code 0\nOutput:\nwrite_stdin failed: test")),
+                "exec_command"
+            ),
+            "completed"
+        );
+        // 其他工具的失败前缀不跨工具误判；js 输出文本不做泛化报错猜测
+        assert_eq!(
+            classify_tool_output_status(&line_with_output(json!("write_stdin failed: Unknown process id")), "exec_command"),
+            "completed"
+        );
+        assert_eq!(
+            classify_tool_output_status(&line_with_output(json!("ERR ReferenceError: WebSocket is not defined")), "js"),
             "completed"
         );
     }
@@ -3657,6 +3737,6 @@ mod tool_output_status_tests {
         let mut s = String::from("{\"type\":\"response_item\",\"payload\":{\"output\":\"Process exited with code 3\\nOutput: ");
         s.push_str(&"A".repeat(3 * 1024 * 1024));
         s.push_str("\"}}");
-        assert_eq!(classify_tool_output_status(s.as_bytes()), "error");
+        assert_eq!(classify_tool_output_status(s.as_bytes(), "exec_command"), "error");
     }
 }
