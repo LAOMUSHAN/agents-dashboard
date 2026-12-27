@@ -42,6 +42,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const SCHEMA_VERSION: &str = "2";
 /// provider 解析口径迁移版本：首次升级时仅清空 skipped 跟踪行，让旧过滤漏掉的文件重新解析。
 const PROVIDER_SCOPE_VERSION: &str = "all";
+/// 会话身份解析口径迁移版本：新版 Codex fork 子智能体 rollout 在自身 session_meta 后回放父会话
+/// session_meta，旧解析被父 meta 覆盖导致子会话并回父会话；升级后清空 codex_files 指纹触发全量
+/// 重解析（不 bump SCHEMA_VERSION、不清历史账本）。
+const SESSION_META_VERSION: &str = "1";
 /// 单次 LLM 请求耗时上限（10 分钟）；超过视为审批等待或系统休眠，耗时记 NULL 避免拉偏速度
 const MAX_LLM_DURATION_MS: i64 = 600_000;
 /// 方案 A2 正文段测速门槛：过滤极短正文与时间戳量化噪声
@@ -370,6 +374,39 @@ impl CodexIndexer {
                 )
                 .map_err(db_err)?;
                 tx.commit().map_err(|e| AppError::Unavailable(format!("提交 Codex 工具迁移失败: {e}")))?;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        // 会话身份解析口径升级（fork 子智能体 rollout 的第 2 条 session_meta 是父会话回放）：
+        // 与 tool_status_version 同法，只清 codex_files 文件指纹触发全量重解析，不 bump
+        // SCHEMA_VERSION、不清 codex_model_usage / codex_tool_usage / codex_session 历史总账。
+        let session_meta_migrated = if !full_rebuild {
+            let mv: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM codex_meta WHERE key = 'session_meta_version'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| AppError::Unavailable(format!("读取 Codex 会话身份迁移版本失败: {e}")))?;
+            if mv.as_deref() != Some(SESSION_META_VERSION) {
+                let tx = conn
+                    .transaction()
+                    .map_err(|e| AppError::Unavailable(format!("开启 Codex 会话身份迁移事务失败: {e}")))?;
+                tx.execute("DELETE FROM codex_files", []).map_err(db_err)?;
+                tx.execute(
+                    "INSERT INTO codex_meta(key, value) VALUES('session_meta_version', ?1)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    [SESSION_META_VERSION],
+                )
+                .map_err(db_err)?;
+                tx.commit()
+                    .map_err(|e| AppError::Unavailable(format!("提交 Codex 会话身份迁移失败: {e}")))?;
                 true
             } else {
                 false
@@ -769,6 +806,12 @@ impl CodexIndexer {
             )
             .map_err(db_err)?;
             tx.execute(
+                "INSERT INTO codex_meta(key, value) VALUES('session_meta_version', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [SESSION_META_VERSION],
+            )
+            .map_err(db_err)?;
+            tx.execute(
                 "INSERT INTO codex_meta(key, value) VALUES('indexed_at', ?1)
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 [now.to_string()],
@@ -799,6 +842,7 @@ impl CodexIndexer {
         let data_mutated = full_rebuild
             || provider_scope_migrated
             || tool_status_migrated
+            || session_meta_migrated
             || !parsed.is_empty()
             || !migrated_old_paths.is_empty()
             || state_applied;
@@ -1407,65 +1451,72 @@ fn parse_reader<R: BufRead>(
         let head = &buf[..head_len];
 
         // 1) session_meta（始终在第 0 行附近）
+        //    只有首条携带会话 id 的 session_meta 决定本文件的会话身份。新版 Codex（0.180+）的
+        //    fork 子智能体 rollout 在第 0 行写自身 meta 后，会从第 1 行起回放父会话历史（含父会话
+        //    的 session_meta：id=父、thread_source=user）。若后续回放 meta 覆盖 session_id /
+        //    forked_from_id 等身份字段，子会话会被整段并回父会话：codex_session 没有子行、
+        //    active_subagents 恒为 0（⑂ 胶囊消失），子智能体用量也全部记到父会话名下。
         if contains_bytes(head, b"\"type\":\"session_meta\"") {
-            if let Ok(v) = serde_json::from_slice::<Value>(&buf) {
-                if v.get("type").and_then(|t| t.as_str()) == Some("session_meta") {
-                    meta_line_ts_ms = v
-                        .get("timestamp")
-                        .and_then(|s| s.as_str())
-                        .and_then(parse_iso_ms);
-                    if let Some(pl) = v.get("payload") {
-                        let sid = pl
-                            .get("id")
-                            .or_else(|| pl.get("session_id"))
+            if session_id.is_none() {
+                if let Ok(v) = serde_json::from_slice::<Value>(&buf) {
+                    if v.get("type").and_then(|t| t.as_str()) == Some("session_meta") {
+                        meta_line_ts_ms = v
+                            .get("timestamp")
                             .and_then(|s| s.as_str())
-                            .map(|s| s.to_string());
-                        if let Some(ref s) = sid {
-                            session_id_ms = uuidv7_ms(s);
-                            session_id = Some(s.clone());
-                        }
-                        file_provider = pl
-                            .get("model_provider")
-                            .and_then(|s| s.as_str())
-                            .map(|s| s.to_string());
-                        let sid_str = session_id.as_deref().unwrap_or("");
-                        provider_id = state_meta
-                            .effective_provider(sid_str, file_provider.as_deref())
-                            .map(str::to_string)
-                            .unwrap_or_else(|| "unknown".to_string());
-                        if let Some(cwd) = pl.get("cwd").and_then(|s| s.as_str()) {
-                            file_cwd = cwd.to_string();
-                        }
-                        forked_from = pl
-                            .get("forked_from_id")
-                            .and_then(|s| s.as_str())
-                            .filter(|s| !s.is_empty())
-                            .map(|s| s.to_string());
-                        let ts_kind = pl.get("thread_source").and_then(|s| s.as_str());
-                        if ts_kind == Some("subagent") {
-                            is_subagent = true;
-                        } else if ts_kind == Some("guardian_review") {
-                            is_guardian = true;
-                        }
-                        if let Some(src) = pl.get("source").and_then(|s| s.as_object()) {
-                            if let Some(sub) = src.get("subagent").and_then(|s| s.as_object()) {
+                            .and_then(parse_iso_ms);
+                        if let Some(pl) = v.get("payload") {
+                            let sid = pl
+                                .get("id")
+                                .or_else(|| pl.get("session_id"))
+                                .and_then(|s| s.as_str())
+                                .map(|s| s.to_string());
+                            if let Some(ref s) = sid {
+                                session_id_ms = uuidv7_ms(s);
+                                session_id = Some(s.clone());
+                            }
+                            file_provider = pl
+                                .get("model_provider")
+                                .and_then(|s| s.as_str())
+                                .map(|s| s.to_string());
+                            let sid_str = session_id.as_deref().unwrap_or("");
+                            provider_id = state_meta
+                                .effective_provider(sid_str, file_provider.as_deref())
+                                .map(str::to_string)
+                                .unwrap_or_else(|| "unknown".to_string());
+                            if let Some(cwd) = pl.get("cwd").and_then(|s| s.as_str()) {
+                                file_cwd = cwd.to_string();
+                            }
+                            forked_from = pl
+                                .get("forked_from_id")
+                                .and_then(|s| s.as_str())
+                                .filter(|s| !s.is_empty())
+                                .map(|s| s.to_string());
+                            let ts_kind = pl.get("thread_source").and_then(|s| s.as_str());
+                            if ts_kind == Some("subagent") {
                                 is_subagent = true;
-                                if let Some(sp) = sub.get("thread_spawn").and_then(|s| s.as_object()) {
-                                    if let Some(pid) = sp.get("parent_thread_id").and_then(|s| s.as_str()) {
-                                        source_parent_id = Some(pid.to_string());
-                                    }
-                                    if let Some(role) = sp.get("agent_role").and_then(|s| s.as_str()) {
-                                        if !role.is_empty() {
-                                            agent_label = Some(role.to_string());
+                            } else if ts_kind == Some("guardian_review") {
+                                is_guardian = true;
+                            }
+                            if let Some(src) = pl.get("source").and_then(|s| s.as_object()) {
+                                if let Some(sub) = src.get("subagent").and_then(|s| s.as_object()) {
+                                    is_subagent = true;
+                                    if let Some(sp) = sub.get("thread_spawn").and_then(|s| s.as_object()) {
+                                        if let Some(pid) = sp.get("parent_thread_id").and_then(|s| s.as_str()) {
+                                            source_parent_id = Some(pid.to_string());
+                                        }
+                                        if let Some(role) = sp.get("agent_role").and_then(|s| s.as_str()) {
+                                            if !role.is_empty() {
+                                                agent_label = Some(role.to_string());
+                                            }
                                         }
                                     }
-                                }
-                                if sub.get("other").and_then(|s| s.as_str()) == Some("guardian") {
-                                    is_guardian = true;
+                                    if sub.get("other").and_then(|s| s.as_str()) == Some("guardian") {
+                                        is_guardian = true;
+                                    }
                                 }
                             }
-                        }
 
+                        }
                     }
                 }
             }
@@ -3018,6 +3069,246 @@ mod tests {
             .unwrap();
         assert_eq!(parent_id.as_deref(), Some(parent_sid));
         assert_eq!(task_type.as_deref(), Some("subagent_child"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fork_subagent_replayed_parent_session_meta_keeps_child_identity() {
+        // 新版 Codex（0.180+）fork 子智能体 rollout：第 0 行是子会话自身 session_meta，
+        // 第 1 行起回放父会话历史（含父会话 session_meta：id=父、thread_source=user）。
+        // 子会话必须保留自己的 id / parent_id / 用量归属，不能被父回放 meta 覆盖并回父会话。
+        let dir = temp_dir("fork-replay-meta");
+        let codex_home = dir.join(".codex");
+        let index_db = dir.join("index.sqlite");
+        let parent_sid = "01a2b81b-ff94-7352-ae7b-1c7d9b47dba2";
+        let child_sid = "01a2b81c-8400-78f1-94f7-186a42585d8e";
+        let old_turn_id = "01a2b81c-44bd-7733-a475-d71bbb908b5c"; // 早于 child_sid → 回放
+        let own_turn_id = "01a2b81c-843d-7d73-87bf-15b17acc3f75"; // 晚于 child_sid → 子会话真实新增
+        let t0 = "2026-12-27T15:26:46.314Z";
+
+        // 父会话自身文件（无回放 meta）
+        let parent_lines = vec![
+            format!(
+                r#"{{"timestamp":"2026-12-27T15:26:12.413Z","type":"session_meta","payload":{{"id":"{parent_sid}","cwd":"C:\\proj","model_provider":"custom","thread_source":"user","source":"vscode"}}}}"#
+            ),
+            r#"{"timestamp":"2026-12-27T15:26:13.000Z","type":"turn_context","payload":{"model":"deepseek-v4.1-flash","turn_id":"01a2b81b-ff97-7733-8313-a5198020953f"}}"#.to_string(),
+            r#"{"timestamp":"2026-12-27T15:26:20.000Z","type":"token_usage_record","payload":{"response_id":"resp_parent","usage":{"input_tokens":100,"output_tokens":10}}}"#.to_string(),
+        ];
+        let parent_refs: Vec<&str> = parent_lines.iter().map(String::as_str).collect();
+        write_jsonl(
+            &codex_home.join(format!(
+                "sessions/2026/12/27/rollout-2026-12-27T23-26-12-{parent_sid}.jsonl"
+            )),
+            &parent_refs,
+        );
+
+        // 子会话文件：自身 meta → 父回放 meta → 父旧 turn 回放（应跳过）→ 子自身 turn + 用量
+        let child_lines = vec![
+            format!(
+                r#"{{"timestamp":"{t0}","type":"session_meta","payload":{{"id":"{child_sid}","session_id":"{parent_sid}","forked_from_id":"{parent_sid}","parent_thread_id":"{parent_sid}","cwd":"C:\\proj","model_provider":"custom","thread_source":"subagent","source":{{"subagent":{{"thread_spawn":{{"parent_thread_id":"{parent_sid}","depth":1,"agent_nickname":"Faraday"}}}}}}}}}}"#
+            ),
+            format!(
+                r#"{{"timestamp":"{t0}","type":"session_meta","payload":{{"id":"{parent_sid}","session_id":"{parent_sid}","cwd":"C:\\proj","model_provider":"custom","thread_source":"user","source":"vscode"}}}}"#
+            ),
+            format!(
+                r#"{{"timestamp":"{t0}","type":"turn_context","payload":{{"model":"deepseek-v4.1-flash","turn_id":"{old_turn_id}"}}}}"#
+            ),
+            format!(
+                r#"{{"timestamp":"2026-12-27T15:26:47.000Z","type":"token_usage_record","payload":{{"response_id":"resp_replayed_parent","usage":{{"input_tokens":900,"output_tokens":90}}}}}}"#
+            ),
+            format!(
+                r#"{{"timestamp":"2026-12-27T15:26:47.500Z","type":"turn_context","payload":{{"model":"deepseek-v4.1-flash","turn_id":"{own_turn_id}"}}}}"#
+            ),
+            format!(
+                r#"{{"timestamp":"2026-12-27T15:26:52.000Z","type":"token_usage_record","payload":{{"thread_id":"{child_sid}","response_id":"resp_child","usage":{{"input_tokens":50,"output_tokens":5}}}}}}"#
+            ),
+        ];
+        let child_refs: Vec<&str> = child_lines.iter().map(String::as_str).collect();
+        write_jsonl(
+            &codex_home.join(format!(
+                "sessions/2026/12/27/rollout-2026-12-27T23-26-46-{child_sid}.jsonl"
+            )),
+            &child_refs,
+        );
+
+        let mut indexer = CodexIndexer::new(codex_home, index_db.clone());
+        let st = indexer.ensure_fresh(true).unwrap();
+        assert_eq!(st.sessions, 2);
+        assert_eq!(st.requests, 2);
+
+        let conn = Connection::open(&index_db).unwrap();
+        let (parent_id, task_type): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT parent_id, task_type FROM codex_session WHERE id = ?1",
+                [child_sid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(parent_id.as_deref(), Some(parent_sid));
+        assert_eq!(task_type.as_deref(), Some("subagent_child"));
+
+        let parent_task: String = conn
+            .query_row(
+                "SELECT task_type FROM codex_session WHERE id = ?1",
+                [parent_sid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(parent_task, "interactive", "父会话不能被回放 meta 或子文件改写");
+
+        let child_input: i64 = conn
+            .query_row(
+                "SELECT COALESCE(SUM(input_tokens), 0) FROM codex_model_usage WHERE session_id = ?1",
+                [child_sid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(child_input, 50, "子会话只计自身真实新增调用，回放前缀应跳过");
+        let parent_input: i64 = conn
+            .query_row(
+                "SELECT COALESCE(SUM(input_tokens), 0) FROM codex_model_usage WHERE session_id = ?1",
+                [parent_sid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(parent_input, 100, "父会话用量不能被混入子智能体用量");
+
+        let file_sid: String = conn
+            .query_row(
+                "SELECT session_id FROM codex_files WHERE path LIKE ?1",
+                [format!("%{child_sid}%")],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(file_sid, child_sid, "codex_files 也必须归属子会话 id");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_meta_migration_reparses_collapsed_children() {
+        // 模拟修复前已入库的坏状态：子文件指纹已记录且与磁盘一致（Windows 下句柄未关时 mtime
+        // 冻结、size 已到终值，单靠指纹不会重解析），子会话被旧解析并回父会话。升级后
+        // session_meta_version 迁移清空 codex_files 触发重解析，子会话行与用量归属应被纠正。
+        let dir = temp_dir("session-meta-migration");
+        let codex_home = dir.join(".codex");
+        let index_db = dir.join("index.sqlite");
+        let parent_sid = "01a2b81b-ff94-7352-ae7b-1c7d9b47dba2";
+        let child_a = "01a2b81c-8400-78f1-94f7-186a42585d8e";
+        let child_b = "01a2b81c-844e-7831-a3bd-46f277466b98";
+        let t0 = "2026-12-27T15:26:46.314Z";
+
+        let mut paths = Vec::new();
+        for (child_sid, tag, input) in [
+            (child_a, "resp_a", 50),
+            (child_b, "resp_b", 70),
+        ] {
+            let path = codex_home.join(format!(
+                "sessions/2026/12/27/rollout-2026-12-27T23-26-46-{child_sid}.jsonl"
+            ));
+            let lines = vec![
+                format!(
+                    r#"{{"timestamp":"{t0}","type":"session_meta","payload":{{"id":"{child_sid}","session_id":"{parent_sid}","forked_from_id":"{parent_sid}","parent_thread_id":"{parent_sid}","cwd":"C:\\proj","model_provider":"custom","thread_source":"subagent","source":{{"subagent":{{"thread_spawn":{{"parent_thread_id":"{parent_sid}","depth":1}}}}}}}}}}"#
+                ),
+                format!(
+                    r#"{{"timestamp":"{t0}","type":"session_meta","payload":{{"id":"{parent_sid}","session_id":"{parent_sid}","cwd":"C:\\proj","model_provider":"custom","thread_source":"user","source":"vscode"}}}}"#
+                ),
+                format!(
+                    r#"{{"timestamp":"2026-12-27T15:26:47.500Z","type":"turn_context","payload":{{"model":"deepseek-v4.1-flash","turn_id":"01a2b81c-8500-7000-8000-000000000001"}}}}"#
+                ),
+                format!(
+                    r#"{{"timestamp":"2026-12-27T15:26:52.000Z","type":"token_usage_record","payload":{{"response_id":"{tag}","usage":{{"input_tokens":{input},"output_tokens":5}}}}}}"#
+                ),
+            ];
+            let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+            write_jsonl(&path, &refs);
+            paths.push(path);
+        }
+
+        // 修复前坏状态：两个子文件的指纹都已是最新（size/mtime 与磁盘一致），session_id 却是父 id
+        {
+            let conn = open_index_db(&index_db).unwrap();
+            ensure_tables(&conn).unwrap();
+            for (k, v) in [
+                ("schema_version", SCHEMA_VERSION),
+                ("provider_scope_version", PROVIDER_SCOPE_VERSION),
+                ("tool_status_version", "1"),
+            ] {
+                conn.execute(
+                    "INSERT INTO codex_meta(key,value) VALUES(?1,?2)",
+                    params![k, v],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO codex_session(id,parent_id,directory,title,task_type)
+                 VALUES(?1,NULL,'C:\\proj','collapsed','subagent_child')",
+                [parent_sid],
+            )
+            .unwrap();
+            for (path, tag) in paths.iter().zip(["resp_a", "resp_b"]) {
+                let meta = fs::metadata(path).unwrap();
+                let mtime = meta
+                    .modified()
+                    .unwrap()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as i64;
+                let canonical = canonical_key(path);
+                conn.execute(
+                    "INSERT INTO codex_files(path,size,mtime,session_id,skipped)
+                     VALUES(?1,?2,?3,?4,0)",
+                    params![canonical, meta.len() as i64, mtime, parent_sid],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO codex_model_usage(
+                        id,file_path,session_id,model_id,provider_id,agent,status,
+                        started_at,duration_ms,time_to_first_token_ms,input_tokens,output_tokens,
+                        reasoning_tokens,cache_read_input_tokens,cache_creation_input_tokens,
+                        retry_count,cancelled_by_user,context_exceeded,error_type,error_code,error_message
+                     ) VALUES(
+                        ?1,?2,?3,'deepseek-v4.1-flash','custom','subagent','completed',
+                        1798385212000,1000,100,50,5,0,0,0,0,0,0,NULL,NULL,NULL
+                     )",
+                    params![format!("stale:{tag}"), canonical, parent_sid],
+                )
+                .unwrap();
+            }
+        }
+
+        let mut indexer = CodexIndexer::new(codex_home, index_db.clone());
+        let st = indexer.ensure_fresh(false).unwrap();
+        assert_eq!(st.parsed_files, 2, "迁移应清空指纹并重解析 2 个子文件");
+        assert_eq!(st.sessions, 2);
+        assert_eq!(st.requests, 2);
+
+        let conn = Connection::open(&index_db).unwrap();
+        let child_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM codex_session WHERE parent_id = ?1 AND task_type = 'subagent_child'",
+                [parent_sid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(child_rows, 2);
+        let stale_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM codex_model_usage WHERE id LIKE 'stale:%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stale_rows, 0, "旧归属行应随文件重解析被替换");
+        let migrated: String = conn
+            .query_row(
+                "SELECT value FROM codex_meta WHERE key = 'session_meta_version'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(migrated, SESSION_META_VERSION);
 
         let _ = fs::remove_dir_all(&dir);
     }
