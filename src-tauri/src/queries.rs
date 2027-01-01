@@ -28,7 +28,7 @@ const BENCH_SESSION_PREFIXES: [&str; 7] = [
 ];
 
 /// 判断根会话是否来自 AI Bench。
-fn is_benchmark_session_id(id: &str) -> bool {
+pub(crate) fn is_benchmark_session_id(id: &str) -> bool {
     BENCH_SESSION_PREFIXES.iter().any(|p| id.starts_with(p))
 }
 

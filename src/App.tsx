@@ -23,6 +23,7 @@ import {
 import { ProviderTrendChart } from "./components/ProviderTrendChart";
 import { RequestLog, type RequestLogDrillFilter } from "./components/RequestLog";
 import { RequestLogSettingsPanel } from "./components/RequestLogSettingsPanel";
+import { TaskbarMetricSettingsPanel } from "./components/TaskbarMetricSettingsPanel";
 import { CommandPalette } from "./components/CommandPalette";
 import { Sidebar, type SidebarGroup } from "./components/Sidebar";
 import { SummaryCards } from "./components/SummaryCards";
@@ -73,9 +74,15 @@ const REFRESH_DROPDOWN_OPTIONS: DropdownOption<number>[] = REFRESH_OPTIONS.map((
 
 const RATE_WINDOW_KEY = "rateWindowMode";
 const SHOW_LOG_TIME_KEY = "showRequestLogTime";
+const TASKBAR_METRIC_EXPORT_KEY = "taskbarMetricExport";
 
 function getInitialShowRequestLogTime(): boolean {
   return localStorage.getItem(SHOW_LOG_TIME_KEY) === "1";
+}
+
+// 任务栏实时速度快照：默认开启；偏好落盘 ui-prefs.json，localStorage 只作即时缓存
+function getInitialTaskbarMetricExport(): boolean {
+  return localStorage.getItem(TASKBAR_METRIC_EXPORT_KEY) !== "0";
 }
 
 function parseRateWindowMode(v: unknown): RateWindowMode | null {
@@ -167,6 +174,9 @@ export default function App() {
   const [rateWindowMode, setRateWindowModeState] = useState<RateWindowMode>(getInitialRateWindowMode);
   const [showRequestLogTime, setShowRequestLogTimeState] = useState<boolean>(
     getInitialShowRequestLogTime,
+  );
+  const [taskbarMetricExport, setTaskbarMetricExportState] = useState<boolean>(
+    getInitialTaskbarMetricExport,
   );
   const [source, setSource] = useState<SourceFilter>(getInitialSource);
   const [dataScope, setDataScopeState] = useState<DataScope>(getInitialDataScope);
@@ -360,6 +370,12 @@ export default function App() {
     savePrefs({ showRequestLogTime: next });
   };
 
+  const setTaskbarMetricExport = (next: boolean) => {
+    localStorage.setItem(TASKBAR_METRIC_EXPORT_KEY, next ? "1" : "0");
+    setTaskbarMetricExportState(next);
+    savePrefs({ taskbarMetricExport: next });
+  };
+
   const setSourceScope = (v: SourceFilter) => {
     setSource(v);
     localStorage.setItem(SOURCE_KEY, v);
@@ -415,6 +431,10 @@ export default function App() {
         if (typeof prefs.showRequestLogTime === "boolean") {
           localStorage.setItem(SHOW_LOG_TIME_KEY, prefs.showRequestLogTime ? "1" : "0");
           setShowRequestLogTimeState(prefs.showRequestLogTime);
+        }
+        if (typeof prefs.taskbarMetricExport === "boolean") {
+          localStorage.setItem(TASKBAR_METRIC_EXPORT_KEY, prefs.taskbarMetricExport ? "1" : "0");
+          setTaskbarMetricExportState(prefs.taskbarMetricExport);
         }
         const s = prefs.sourceScope;
         if (isSourceFilter(s)) {
@@ -877,6 +897,10 @@ export default function App() {
                   <RequestLogSettingsPanel
                     showTime={showRequestLogTime}
                     onChange={setShowRequestLogTime}
+                  />
+                  <TaskbarMetricSettingsPanel
+                    enabled={taskbarMetricExport}
+                    onChange={setTaskbarMetricExport}
                   />
                   <OverviewModulesPanel layout={overviewLayout} onChange={updateOverviewLayout} />
                   <PricingPanel

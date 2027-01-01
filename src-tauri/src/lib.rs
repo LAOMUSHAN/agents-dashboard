@@ -15,6 +15,7 @@ mod pricing;
 mod providers;
 mod queries;
 mod sources;
+mod taskbar_metric;
 mod types;
 mod unified;
 mod window_state;
@@ -26,7 +27,7 @@ use serde::Serialize;
 use sources::{SourceFilter, SourceStatus};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -64,8 +65,16 @@ pub struct Inner {
     delegations: Mutex<delegations::DelegationStore>,
     /// 按源分区的常驻内存分析引擎；只在源数据版本号变化时局部重载对应分区
     analytics: Mutex<analytics::AnalyticsEngine>,
-    /// 主窗口是否可见；隐藏到托盘时即使前端还有漏网的刷新，也不做索引扫描/写入
+    /// 主窗口是否处于前台正常显示（可见、未最小化、未被系统 cloaked 遮蔽）。
+    /// 为 false 时（托盘隐藏 / 最小化 / 其他虚拟桌面等）普通界面查询不做索引扫描/写入，
+    /// 任务栏快照改由后端专用轻量循环独立驱动；恢复前台时自动回到界面查询驱动。
     visible: AtomicBool,
+    /// 任务栏快照输出器（开关、节流、原子写盘与后台唤醒统一内置；ui-prefs.json 的 taskbarMetricExport）
+    taskbar_metric: taskbar_metric::TaskbarMetricWriter,
+    /// 最近一次实时查询的数据源筛选：非前台快照沿用同一筛选口径，与顶栏展示一致
+    live_source_filter: Mutex<SourceFilter>,
+    /// 最近一次前端实时速度实际生效的采样窗口（秒）；后台快照直接沿用固定值，不重扫 15 分钟历史做自适应推荐
+    metric_window_sec: AtomicI64,
     pricing_path: PathBuf,
     /// 主窗口位置/尺寸记忆管理器（落盘至 window-placement.json）
     window_state: Arc<window_state::WindowStateManager>,
@@ -101,7 +110,7 @@ impl AppState {
 }
 
 impl Inner {
-    /// 读取（并按 1s 节流增量更新）DSH 实时流式吞吐快照；隐藏托盘或非原生范围时返回 None。
+    /// 读取（并按 1s 节流增量更新）DSH 实时流式吞吐快照；隐藏托盘/最小化或非原生范围时返回 None。
     /// 必须在获取 analytics 锁之前调用，避免跨锁顺序依赖。
     fn dsh_stream_snapshot(
         &self,
@@ -887,6 +896,163 @@ impl Inner {
             live_summary,
         })
     }
+
+    /// 记录最近一次实时查询的数据源筛选与实际生效的采样窗口，供非前台后台快照沿用。
+    fn record_live_query_params(&self, filter: SourceFilter, effective_window_sec: Option<i64>) {
+        if let Ok(mut f) = self.live_source_filter.lock() {
+            *f = filter;
+        }
+        if let Some(w) = effective_window_sec {
+            self.metric_window_sec.store(w.clamp(10, 600), Ordering::Relaxed);
+        }
+    }
+
+    /// 前台顺带导出：直接复用 `query_live_state` 刚同步进内存引擎的分区与实时快照算指标，
+    /// 不重复触发任何索引器扫描或分区重载；写盘按 2 秒节流。
+    fn export_taskbar_from_engine(&self, filter: SourceFilter, window_sec: i64) {
+        let (rate, concurrency) = {
+            let engine = self.analytics.lock().expect("analytics engine mutex poisoned");
+            engine.compute_taskbar_metrics(filter, window_sec, queries::now_ms())
+        };
+        self.taskbar_metric.export(
+            rate,
+            concurrency,
+            taskbar_metric::SNAPSHOT_INTERVAL,
+            false,
+        );
+    }
+
+    /// 后台独立采样（非前台或前台断流兜底共用）：只同步实时 Token 速度与当前并发所需的原生对话
+    /// 索引器与权威运行态快照。刻意不做：
+    /// - Bench 扫描与 Bench 分区版本混入、NAS Others 扫描、ZCode 历史归档扫描；
+    /// - 跨源委托拓扑 `delegations.jsonl` 检查与 SQLite 写入；
+    /// - 近 15 分钟自适应窗口推荐扫描（直接沿用最近一次生效窗口）；
+    /// - `TokenRate` 全量构造与 `LiveSessionsSummary` 会话明细/单线程流速构造。
+    fn compute_background_taskbar_sample(&self) -> (f64, i64) {
+        let filter = self
+            .live_source_filter
+            .lock()
+            .map(|f| *f)
+            .unwrap_or_default();
+        let window_sec = self.metric_window_sec.load(Ordering::Relaxed).clamp(10, 600);
+
+        let inc_zc = filter.includes(sources::SourceId::Zcode);
+        let inc_cx = filter.includes(sources::SourceId::Codex);
+        let inc_dsh = filter.includes(sources::SourceId::Dsh);
+        let inc_cc = filter.includes(sources::SourceId::Claude);
+        let inc_ag = filter.includes(sources::SourceId::Antigravity);
+        let inc_hm = filter.includes(sources::SourceId::Hermes);
+        let inc_mm = filter.includes(sources::SourceId::Mimo);
+
+        // 直接调用各索引器自身的增量节流入口（不改全局 visible 门禁，不临时放行无关命令的写盘）
+        let ((zc_ver, zc_live), dsh_ver, claude_ver, codex_ver, (ag_ver, ag_live), (hm_ver, hm_live), mimo_ver) =
+            std::thread::scope(|s| {
+                let h_zl = s.spawn(|| {
+                    let mut idx = self.zcode_live.lock().expect("zcode live index mutex poisoned");
+                    if inc_zc {
+                        let _ = idx.ensure_fresh(false);
+                    }
+                    let ver = idx.data_version();
+                    let snap = if inc_zc {
+                        idx.live_snapshot()
+                    } else {
+                        zcode_live::ZcodeLiveSnapshot::default()
+                    };
+                    (ver, snap)
+                });
+                let h_dsh = s.spawn(|| {
+                    let mut idx = self.dsh.lock().expect("dsh index mutex poisoned");
+                    if inc_dsh {
+                        let _ = idx.ensure_fresh(false);
+                    }
+                    idx.data_version()
+                });
+                let h_cc = s.spawn(|| {
+                    let mut idx = self.claude.lock().expect("claude index mutex poisoned");
+                    if inc_cc {
+                        let _ = idx.ensure_fresh(false);
+                    }
+                    idx.data_version()
+                });
+                let h_cx = s.spawn(|| {
+                    let mut idx = self.codex.lock().expect("codex index mutex poisoned");
+                    if inc_cx {
+                        let _ = idx.ensure_fresh(false);
+                    }
+                    idx.data_version()
+                });
+                let h_ag = s.spawn(|| {
+                    let mut idx = self.antigravity.lock().expect("antigravity index mutex poisoned");
+                    let live = if inc_ag {
+                        idx.poll_live_states()
+                    } else {
+                        antigravity::AgLiveSnapshot::default()
+                    };
+                    (idx.data_version(), live)
+                });
+                let h_hm = s.spawn(|| {
+                    let mut idx = self.hermes.lock().expect("hermes index mutex poisoned");
+                    let live = if inc_hm {
+                        idx.poll_live_states()
+                    } else {
+                        hermes::HermesLiveSnapshot::default()
+                    };
+                    (idx.data_version(), live)
+                });
+                let h_mm = s.spawn(|| {
+                    let mut idx = self.mimo.lock().expect("mimo index mutex poisoned");
+                    if inc_mm {
+                        let _ = idx.ensure_fresh(false);
+                    }
+                    idx.data_version()
+                });
+                (
+                    h_zl.join().unwrap_or((1, zcode_live::ZcodeLiveSnapshot::default())),
+                    h_dsh.join().unwrap_or(1),
+                    h_cc.join().unwrap_or(1),
+                    h_cx.join().unwrap_or(1),
+                    h_ag.join().unwrap_or((1, antigravity::AgLiveSnapshot::default())),
+                    h_hm.join().unwrap_or((1, hermes::HermesLiveSnapshot::default())),
+                    h_mm.join().unwrap_or(1),
+                )
+            });
+
+        // DSH 实时流尾部追踪：必须在 ensure_dsh 之后跑，才能读到最新 running 会话列表（内部 1s 节流）
+        let dsh_stream = if inc_dsh {
+            self.dsh_stream.lock().ok().map(|mut tracker| {
+                tracker.sync(&self.index_path, queries::now_ms(), false)
+            })
+        } else {
+            None
+        };
+
+        let versions: Vec<(analytics::PartId, u64)> = analytics::taskbar_metric_part_ids(filter)
+            .into_iter()
+            .map(|pid| {
+                let ver = match pid {
+                    analytics::PartId::ZcodeLive => zc_ver,
+                    analytics::PartId::Codex => codex_ver,
+                    analytics::PartId::Dsh => dsh_ver,
+                    analytics::PartId::Claude => claude_ver,
+                    analytics::PartId::Antigravity => ag_ver,
+                    analytics::PartId::Hermes => hm_ver,
+                    analytics::PartId::Mimo => mimo_ver,
+                    _ => 1,
+                };
+                (pid, ver)
+            })
+            .collect();
+
+        let mut engine = self.analytics.lock().expect("analytics engine mutex poisoned");
+        if let Err(e) = engine.sync_taskbar_partitions(&self.index_path, &versions) {
+            eprintln!("[taskbar-metric] partition sync failed: {e}");
+        }
+        engine.set_ag_live(ag_live);
+        engine.set_hm_live(hm_live);
+        engine.set_zc_live(zc_live);
+        engine.set_dsh_stream_snapshot_only(dsh_stream);
+        engine.compute_taskbar_metrics(filter, window_sec, queries::now_ms())
+    }
 }
 
 /// 一次刷新只走一个命令：14 个查询在同一个阻塞任务里跑完，避免 14 次 IPC 往返。
@@ -1281,7 +1447,15 @@ async fn get_live_state(
     let auto = rate_window_auto.unwrap_or(false);
     let data_scope = data_scope.unwrap_or_default();
     tauri::async_runtime::spawn_blocking(move || {
-        inner.query_live_state(filter, rate_window_sec, auto, data_scope)
+        let payload = inner.query_live_state(filter, rate_window_sec, auto, data_scope)?;
+        let eff_window = payload.token_rate.as_ref().map(|t| t.window_sec);
+        inner.record_live_query_params(filter, eff_window);
+        // 前台正常显示：顺带导出（内部 2s 节流 + 开关检查），不增加任何额外同步；
+        // 非前台（托盘/最小化/隐藏）：由后端快照循环独立驱动，这里不写以避免双写双算。
+        if inner.visible.load(Ordering::Relaxed) && inner.taskbar_metric.is_enabled() {
+            inner.export_taskbar_from_engine(filter, eff_window.unwrap_or(30));
+        }
+        Ok(payload)
     })
     .await
     .map_err(|e| AppError::Task(e.to_string()))?
@@ -1308,8 +1482,223 @@ fn save_ui_prefs(state: tauri::State<'_, AppState>, prefs: serde_json::Value) ->
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
+    let mut prefs = prefs;
+    // 开关即时生效：键缺失时保留当前内存开关（避免其他偏好保存把已关闭的快照误开）；
+    // 同时回填进落盘 JSON，保证文件与运行态一致。
+    let current = state.taskbar_metric.is_enabled();
+    let export_enabled = taskbar_export_pref_from_value(&prefs, current);
+    if let Some(obj) = prefs.as_object_mut() {
+        obj.insert(
+            "taskbarMetricExport".to_string(),
+            serde_json::Value::Bool(export_enabled),
+        );
+    }
     let text = serde_json::to_string_pretty(&prefs).map_err(|e| e.to_string())?;
-    std::fs::write(&path, text).map_err(|e| e.to_string())
+    std::fs::write(&path, text).map_err(|e| e.to_string())?;
+    state.taskbar_metric.set_enabled(export_enabled);
+    Ok(())
+}
+
+/// 从 ui-prefs JSON 解析任务栏快照开关；键缺失时沿用给定默认值（启动默认 true，保存时传当前开关）。
+fn taskbar_export_pref_from_value(prefs: &serde_json::Value, default: bool) -> bool {
+    prefs
+        .get("taskbarMetricExport")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(default)
+}
+
+/// 读取 ui-prefs.json 的任务栏快照开关；缺省/损坏按默认开启处理。
+fn load_taskbar_metric_export_pref(config_dir: &std::path::Path) -> bool {
+    let prefs = std::fs::read_to_string(config_dir.join("ui-prefs.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    taskbar_export_pref_from_value(&prefs, true)
+}
+
+/// 是否属于「前台正常显示」：窗口可见、未最小化、未被系统遮蔽（如其他虚拟桌面）。
+/// 注意不以「是否获得焦点」为界：副屏常驻但未聚焦时仍属正常显示，由界面心跳继续刷新。
+fn foreground_display_state(is_visible: bool, is_minimized: bool, cloaked: bool) -> bool {
+    is_visible && !is_minimized && !cloaked
+}
+
+/// Windows DWM 遮蔽检测：切到其他虚拟桌面或被 Shell 隐藏时 `IsWindowVisible` 仍为 true，
+/// 但 DWMWA_CLOAKED 非 0，借此避免误判为前台显示。失败时按未遮蔽处理。
+#[cfg(windows)]
+fn is_window_cloaked(w: &tauri::WebviewWindow) -> bool {
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmGetWindowAttribute(
+            hwnd: isize,
+            dw_attribute: u32,
+            pv_attribute: *mut std::ffi::c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+    const DWMWA_CLOAKED: u32 = 14;
+    let Ok(h) = w.hwnd() else {
+        return false;
+    };
+    let mut cloaked: u32 = 0;
+    let hr = unsafe {
+        DwmGetWindowAttribute(
+            h.0 as isize,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut std::ffi::c_void,
+            std::mem::size_of::<u32>() as u32,
+        )
+    };
+    hr == 0 && cloaked != 0
+}
+
+#[cfg(not(windows))]
+fn is_window_cloaked(_w: &tauri::WebviewWindow) -> bool {
+    false
+}
+
+/// 统一核对主窗口实际呈现状态：同步 `Inner.visible`（非前台时阻断普通界面查询的索引写盘），
+/// 状态翻转时发 `window-hidden` / `window-shown` 让前端暂停或恢复界面心跳，并唤醒快照后台循环。
+/// 返回当前是否处于前台正常显示。
+fn reconcile_main_window_visibility(app: &tauri::AppHandle, inner: &Inner) -> bool {
+    let Some(w) = app.get_webview_window("main") else {
+        return inner.visible.load(Ordering::Relaxed);
+    };
+    let is_visible = w.is_visible().unwrap_or(true);
+    let is_minimized = w.is_minimized().unwrap_or(false);
+    let cloaked = is_window_cloaked(&w);
+    let foreground = foreground_display_state(is_visible, is_minimized, cloaked);
+    let prev = inner.visible.swap(foreground, Ordering::Relaxed);
+    if prev != foreground {
+        if foreground {
+            let _ = app.emit("window-shown", ());
+        } else {
+            let _ = app.emit("window-hidden", ());
+        }
+        inner.taskbar_metric.notify();
+    }
+    foreground
+}
+
+/// 任务栏快照后台驱动（单线程、纯内存调度 + 轻量采样，无任何全局索引门禁放行）：
+/// - 开关关闭：线程在 Condvar 上无限期挂起（零周期唤醒、零磁盘读写），开关或窗口变化立即唤醒；
+/// - 非前台正常显示（关闭到托盘、隐藏、最小化、其他虚拟桌面遮蔽）：每 2 秒独立采样并原子写盘，
+///   完全不依赖 WebView 前端 IPC 或定时器；
+/// - 前台正常显示：由前端 `get_live_state` 顺带导出，本线程仅以 7.5s 断流看门狗待命兜底；
+///   前端一旦恢复写盘立即退出兜底，避免两份重计算。
+fn spawn_taskbar_metric_loop(app: tauri::AppHandle, inner: Arc<Inner>) {
+    let _ = std::thread::Builder::new()
+        .name("taskbar-metric".into())
+        .spawn(move || {
+            let mut prev_foreground: Option<bool> = None;
+            let mut next_bg_due = std::time::Instant::now();
+            let mut fallback = taskbar_metric::ForegroundFallback::default();
+            loop {
+                if !inner.taskbar_metric.is_enabled() {
+                    inner.taskbar_metric.wait_tick(taskbar_metric::SNAPSHOT_INTERVAL);
+                    continue;
+                }
+                let foreground = reconcile_main_window_visibility(&app, &inner);
+                if prev_foreground != Some(foreground) {
+                    fallback.reset();
+                    prev_foreground = Some(foreground);
+                    if foreground {
+                        // 恢复前台时前端会由 window-shown 立即补一次 get_live_state：
+                        // 看门狗基线推到当前时刻，后台不抢算，只待命 7.5s 断流兜底
+                        inner.taskbar_metric.note_write_baseline_now();
+                    } else {
+                        // 刚离开前台：立即按后端口径写一帧并进入 2s 独立节奏
+                        next_bg_due = std::time::Instant::now();
+                    }
+                }
+                if !inner.taskbar_metric.is_enabled() {
+                    continue;
+                }
+
+                if !foreground {
+                    let now = std::time::Instant::now();
+                    if now >= next_bg_due {
+                        let (rate, concurrency) = inner.compute_background_taskbar_sample();
+                        inner.taskbar_metric.export(
+                            rate,
+                            concurrency,
+                            taskbar_metric::SNAPSHOT_INTERVAL,
+                            true,
+                        );
+                        next_bg_due = now + taskbar_metric::SNAPSHOT_INTERVAL;
+                    }
+                    let wait = next_bg_due
+                        .saturating_duration_since(std::time::Instant::now())
+                        .max(std::time::Duration::from_millis(20));
+                    inner.taskbar_metric.wait_tick(wait);
+                } else {
+                    let last = inner.taskbar_metric.last_write_instant();
+                    let seq = inner.taskbar_metric.write_seq();
+                    let now = std::time::Instant::now();
+                    if fallback.should_backend_write(now, last, seq) {
+                        let (rate, concurrency) = inner.compute_background_taskbar_sample();
+                        if inner.taskbar_metric.export(
+                            rate,
+                            concurrency,
+                            taskbar_metric::SNAPSHOT_INTERVAL,
+                            true,
+                        ) {
+                            let new_seq = inner.taskbar_metric.write_seq();
+                            fallback.mark_backend_wrote(std::time::Instant::now(), new_seq);
+                        }
+                    }
+                    inner.taskbar_metric.wait_tick(std::time::Duration::from_secs(1));
+                }
+            }
+        });
+}
+
+#[cfg(test)]
+mod taskbar_pref_tests {
+    use super::*;
+
+    #[test]
+    fn export_pref_explicit_bool_wins_and_missing_key_preserves_current() {
+        let on = serde_json::json!({ "taskbarMetricExport": true });
+        let off = serde_json::json!({ "taskbarMetricExport": false });
+        let unrelated = serde_json::json!({ "refreshSec": 30 });
+
+        assert!(taskbar_export_pref_from_value(&on, false));
+        assert!(!taskbar_export_pref_from_value(&off, true));
+        // 保存其他偏好但未带 taskbarMetricExport 键：必须保留当前开关，绝不能擅自重置为 true
+        assert!(!taskbar_export_pref_from_value(&unrelated, false));
+        assert!(taskbar_export_pref_from_value(&unrelated, true));
+    }
+
+    #[test]
+    fn load_pref_defaults_true_and_reads_explicit_false() {
+        let dir = std::env::temp_dir().join(format!(
+            "agents-dashboard-pref-test-{}-{}",
+            std::process::id(),
+            taskbar_metric::now_epoch_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(load_taskbar_metric_export_pref(&dir));
+
+        std::fs::write(
+            dir.join("ui-prefs.json"),
+            r#"{"taskbarMetricExport":false,"themeMode":"dark"}"#,
+        )
+        .unwrap();
+        assert!(!load_taskbar_metric_export_pref(&dir));
+
+        std::fs::write(dir.join("ui-prefs.json"), "{broken json").unwrap();
+        assert!(load_taskbar_metric_export_pref(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn foreground_state_covers_tray_hidden_minimize_cloak_and_visible_unfocused() {
+        assert!(!foreground_display_state(false, false, false)); // 关闭到托盘 / 隐藏
+        assert!(!foreground_display_state(true, true, false)); // 最小化（is_visible 仍为 true）
+        assert!(!foreground_display_state(true, false, true)); // 其他虚拟桌面 DWM cloaked
+        assert!(foreground_display_state(true, false, false)); // 正常可见（含副屏可见但未聚焦）
+    }
 }
 
 #[tauri::command]
@@ -1499,6 +1888,9 @@ fn open_main(app: &tauri::AppHandle) {
         let _ = w.set_focus();
         // 前端据此恢复刷新计时器并立即补一次查询（隐藏期间不做索引/刷新）
         let _ = app.emit("window-shown", ());
+        if let Some(state) = app.try_state::<AppState>() {
+            state.taskbar_metric.notify();
+        }
     }
 }
 
@@ -1724,11 +2116,22 @@ pub fn run() {
             }),
         )
         .on_window_event(|window, event| match event {
-            // 拖动或缩放主窗口时更新记忆坐标并做防抖落盘
+            // 拖动或缩放主窗口时更新记忆坐标并做防抖落盘；尺寸事件也覆盖最小化/还原
             tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
                 if window.label() == "main" {
                     if let Some(state) = window.app_handle().try_state::<AppState>() {
                         state.window_state.on_moved_or_resized(window);
+                        if matches!(event, tauri::WindowEvent::Resized(_)) {
+                            reconcile_main_window_visibility(window.app_handle(), &state);
+                        }
+                    }
+                }
+            }
+            // 切虚拟桌面/焦点切换可能影响 DWM 遮蔽状态，顺带校准前后台显示标记
+            tauri::WindowEvent::Focused(_) => {
+                if window.label() == "main" {
+                    if let Some(state) = window.app_handle().try_state::<AppState>() {
+                        reconcile_main_window_visibility(window.app_handle(), &state);
                     }
                 }
             }
@@ -1737,11 +2140,12 @@ pub fn run() {
                 api.prevent_close();
                 let state = window.app_handle().state::<AppState>();
                 state.window_state.capture_and_flush(window);
-                // 先停索引再隐藏：即使前端刷新计时器有漏网，也不会扫盘/写库
+                // 先停界面索引再隐藏：普通查询仍只读缓存统计；任务栏快照由后端轻量循环接管
                 state.visible.store(false, Ordering::Relaxed);
                 let _ = window.hide();
                 // 隐藏到托盘：前端暂停刷新与 DSH 索引，唤回时再补
                 let _ = window.app_handle().emit("window-hidden", ());
+                state.taskbar_metric.notify();
             }
             tauri::WindowEvent::Destroyed => {
                 if window.label() == "main" {
@@ -1795,6 +2199,8 @@ pub fn run() {
                 index_path.clone(),
             );
             let window_state = Arc::new(window_state::WindowStateManager::new(&config_dir));
+            let taskbar_metric_export = load_taskbar_metric_export_pref(&config_dir);
+            let taskbar_metric_path = config_dir.join(taskbar_metric::FILE_NAME);
             app.manage(AppState {
                 inner: Arc::new(Inner {
                     zcode_path,
@@ -1813,6 +2219,12 @@ pub fn run() {
                     delegations: Mutex::new(delegations),
                     analytics: Mutex::new(analytics::AnalyticsEngine::new()),
                     visible: AtomicBool::new(true),
+                    taskbar_metric: taskbar_metric::TaskbarMetricWriter::new(
+                        taskbar_metric_path,
+                        taskbar_metric_export,
+                    ),
+                    live_source_filter: Mutex::new(SourceFilter::All),
+                    metric_window_sec: AtomicI64::new(30),
                     pricing_path,
                     window_state: Arc::clone(&window_state),
                 }),
@@ -1821,7 +2233,10 @@ pub fn run() {
             // 恢复上次放置/关闭时的位置与尺寸后再显示窗口，避免默认位置首帧闪跳
             if let Some(main_win) = app.get_webview_window("main") {
                 window_state.restore_and_show(&main_win.as_ref().window());
+                reconcile_main_window_visibility(app.handle(), &app.state::<AppState>().inner);
             }
+            // 非前台（托盘/最小化/隐藏）时由后端轻量循环独立驱动任务栏快照；关闭开关时线程挂起
+            spawn_taskbar_metric_loop(app.handle().clone(), app.state::<AppState>().inner.clone());
 
             // 菜单栏托盘:主窗口关闭隐藏后的呼回入口与显式退出
             let show_main = MenuItem::with_id(app, "show_main", "打开主窗口", true, None::<&str>)?;

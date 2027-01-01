@@ -10,6 +10,7 @@
 use crate::delegations::{self, CrossAgentLink, DelegationSnapshot};
 use crate::error::AppError;
 use crate::pricing;
+use crate::queries::is_benchmark_session_id;
 use crate::sources::{SourceFilter, SourceId, SourceStatus};
 use crate::types::*;
 use chrono::{Datelike, Duration, Local, TimeZone, Timelike};
@@ -66,6 +67,33 @@ impl PartId {
     pub fn source_idx(self) -> usize {
         self.source().index()
     }
+}
+
+/// 任务栏快照并发的短桥接宽限期（毫秒）。
+/// 仅覆盖「刚结束一次模型调用、尚无新在途/工具/权威活跃信号」的短暂间隙（用于吸收 Read/Edit 等短工具间隔），
+/// 替代界面运行态的 25s L2 宽限期，避免对话结束后并发数拖尾十余个刷新周期。
+pub const TASKBAR_CONCURRENCY_GRACE_MS: i64 = 4_000;
+
+/// 任务栏快照纳入的原生对话分区：排除 ZCode 早期历史归档（无近窗口实时行）与外部调用 Others。
+fn is_taskbar_metric_part(part_id: PartId, filter: SourceFilter) -> bool {
+    matches!(
+        part_id,
+        PartId::ZcodeLive
+            | PartId::Codex
+            | PartId::Dsh
+            | PartId::Claude
+            | PartId::Antigravity
+            | PartId::Hermes
+            | PartId::Mimo
+    ) && filter.includes(part_id.source())
+}
+
+/// 任务栏快照纳入统计的原生对话分区列表（供后台构造定向同步的版本号列表）。
+pub fn taskbar_metric_part_ids(filter: SourceFilter) -> Vec<PartId> {
+    PartId::ALL
+        .into_iter()
+        .filter(|id| is_taskbar_metric_part(*id, filter))
+        .collect()
 }
 
 fn source_from_index(idx: usize) -> SourceId {
@@ -863,6 +891,444 @@ impl AnalyticsEngine {
         }
         // 数据变动后旧的仪表盘缓存自动因 versions 不等而失效
         Ok(())
+    }
+
+    /// 任务栏快照专用定向分区同步：只重载给定原生对话分区中版本号变化的项。
+    /// - 绝不改变 `loaded_scope`（不会因后台刷新触发全分区按新作用域重载）；
+    /// - 绝不加载未列出的分区（Others / ZcodeHistory / 非筛选源 / 未变化分区零 SQLite 读取）；
+    /// - 由调用方只传入原生索引器版本号，不混入 Bench 版本，因此 Bench 写入不会触发本同步重载。
+    pub fn sync_taskbar_partitions(
+        &mut self,
+        index_path: &Path,
+        versions: &[(PartId, u64)],
+    ) -> Result<(), AppError> {
+        let scope = self.loaded_scope;
+        let dirty_ids: Vec<PartId> = versions
+            .iter()
+            .filter(|(id, ver)| {
+                is_taskbar_metric_part(*id, SourceFilter::All)
+                    && self.partitions[*id as usize].loaded_version != *ver
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        if dirty_ids.is_empty() {
+            return Ok(());
+        }
+
+        if dirty_ids.contains(&PartId::ZcodeLive) {
+            let conn = open_index_ro(index_path)?;
+            self.zcode_sessions =
+                load_session_table(&conn, "zcode_live_session", "zc:", scope, Some("zcode"))?;
+        }
+
+        let zc_sess_ref = &self.zcode_sessions;
+        let ver_of = |id: PartId| -> u64 {
+            versions
+                .iter()
+                .find(|(pid, _)| *pid == id)
+                .map(|(_, v)| *v)
+                .unwrap_or(0)
+        };
+        let loaded: Vec<Result<PartitionData, AppError>> = if dirty_ids.len() == 1 {
+            let id = dirty_ids[0];
+            vec![load_partition(index_path, id, ver_of(id), zc_sess_ref, scope)]
+        } else {
+            std::thread::scope(|s| {
+                let handles: Vec<_> = dirty_ids
+                    .iter()
+                    .map(|&id| {
+                        let ver = ver_of(id);
+                        s.spawn(move || load_partition(index_path, id, ver, zc_sess_ref, scope))
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join()
+                            .map_err(|_| AppError::Task("分区加载线程异常退出".to_string()))?
+                    })
+                    .collect()
+            })
+        };
+
+        for res in loaded {
+            let part = res?;
+            let idx = part.part_id as usize;
+            self.partitions[idx] = part;
+        }
+        Ok(())
+    }
+
+    /// 任务栏快照指标：返回 `(实时 Token 速度 tok/s, 当前并发活跃线程数)`。
+    /// - `rate`：与顶栏 `liveTokensPerSec` 同一「窗口归属输出 ÷ 含在途忙碌墙钟并集」公式，
+    ///   但只统计所选原生对话源、排除 Bench 评测与外部调用分区；
+    /// - `concurrency`：当前活跃对话线程数（主对话 + 子智能体去重计数，整数），严格运行信号即时计入，
+    ///   L2 宽限只保留 `TASKBAR_CONCURRENCY_GRACE_MS` 短桥接，与窗口平均并行倍率完全解耦。
+    pub fn compute_taskbar_metrics(
+        &self,
+        filter: SourceFilter,
+        window_sec: i64,
+        now: i64,
+    ) -> (f64, i64) {
+        let rate = self.compute_taskbar_live_rate(filter, window_sec, now);
+        let concurrency =
+            self.count_taskbar_active_threads(filter, now, TASKBAR_CONCURRENCY_GRACE_MS);
+        (rate, concurrency)
+    }
+
+    fn compute_taskbar_live_rate(&self, filter: SourceFilter, window_sec: i64, now: i64) -> f64 {
+        const MAX_INFLIGHT_MS: i64 = 600_000;
+        const AG_AUTH_IDLE_RACE_MS: i64 = 5_000;
+        let window_sec = window_sec.clamp(1, 86_400);
+        let window_from = now - window_sec * 1000;
+        let lower = window_from - 600_000;
+
+        let ag_auth_available =
+            filter.includes(SourceId::Antigravity) && self.ag_live.available;
+        let ag_auth_ids: HashSet<String> = if ag_auth_available {
+            self.ag_live
+                .active
+                .iter()
+                .map(|s| format!("ag:{}", s.session_id))
+                .collect()
+        } else {
+            HashSet::new()
+        };
+
+        let mut output_total = 0.0f64;
+        let mut global_spans: Vec<(i64, i64)> = Vec::new();
+
+        for part in &self.partitions {
+            if !is_taskbar_metric_part(part.part_id, filter) {
+                continue;
+            }
+            let hi = part.rows.partition_point(|r| r.started_at < now);
+
+            let mut dsh_steps: Vec<(u32, &crate::dsh_live_stream::DshStreamStepSnap)> = Vec::new();
+            let mut dsh_covered: HashSet<(u32, i64)> = HashSet::new();
+            if part.part_id == PartId::Dsh {
+                if let Some(snap) = &self.dsh_stream {
+                    let mut raw_map: HashMap<&str, u32> = HashMap::with_capacity(part.raw_session_ids.len());
+                    for (i, sid) in part.raw_session_ids.iter().enumerate() {
+                        raw_map.insert(sid.as_str(), i as u32);
+                    }
+                    for step in &snap.steps {
+                        let full_id = format!("dsh:{}", step.session_id);
+                        if let Some(&ridx) = raw_map.get(full_id.as_str()) {
+                            dsh_covered.insert((ridx, step.start_ms));
+                            dsh_steps.push((ridx, step));
+                        }
+                    }
+                }
+            }
+
+            // A. 已完成原生行：解码段摊分（越界旧行先做窗口裁剪，避免无谓字符串查找）
+            let lo = part.rows.partition_point(|r| r.started_at < lower);
+            for r in &part.rows[lo..hi] {
+                if r.status != STATUS_COMPLETED || r.call_count != 1 {
+                    continue;
+                }
+                let duration = r.duration().unwrap_or(0);
+                let start = r.started_at;
+                let end = start + duration;
+                if end <= window_from {
+                    continue;
+                }
+                if part.part_id == PartId::Dsh
+                    && dsh_covered.contains(&(r.raw_session_idx, r.started_at))
+                {
+                    continue;
+                }
+                if let Some(raw_sid) = part.raw_session_ids.get(r.raw_session_idx as usize) {
+                    if is_benchmark_session_id(raw_sid) {
+                        continue;
+                    }
+                }
+                let ttft = r.ttft().unwrap_or(0);
+                if ttft > 0 && duration > ttft {
+                    let ov = overlap_ms(start + ttft, end, window_from, now);
+                    if ov > 0 {
+                        output_total += r.output_tokens as f64 * (ov as f64 / (duration - ttft) as f64);
+                    }
+                } else if duration > 0 {
+                    let ov = overlap_ms(start, end, window_from, now);
+                    if ov > 0 {
+                        output_total += r.output_tokens as f64 * (ov as f64 / duration as f64);
+                    }
+                } else if start >= window_from && start < now {
+                    output_total += r.output_tokens as f64;
+                }
+                let bs = start.max(window_from);
+                let be = end.min(now);
+                if be > bs {
+                    global_spans.push((bs, be));
+                }
+            }
+
+            // B. DSH tracker 覆盖步骤：按真实到达桶计算窗口内输出，区间按真实 [start, end] 计活跃
+            for (_ridx, step) in &dsh_steps {
+                let start = step.start_ms;
+                let end = step
+                    .end_ms
+                    .unwrap_or(now)
+                    .min(now)
+                    .min(start.saturating_add(600_000));
+                if end <= window_from || start >= now {
+                    continue;
+                }
+                let b_lo = step
+                    .buckets
+                    .partition_point(|&(b, _)| b + crate::dsh_live_stream::BUCKET_MS <= window_from);
+                for &(b, t) in &step.buckets[b_lo..] {
+                    if b >= now {
+                        break;
+                    }
+                    let ov = overlap_ms(b, b + crate::dsh_live_stream::BUCKET_MS, window_from, now);
+                    if ov > 0 {
+                        output_total += t * (ov as f64 / crate::dsh_live_stream::BUCKET_MS as f64);
+                    }
+                }
+                let bs = start.max(window_from);
+                let be = end.min(now);
+                if be > bs {
+                    global_spans.push((bs, be));
+                }
+            }
+
+            // C. 在途未落库行：补活跃区间（不加盲猜分子）；Bench 在途与 AG 已 IDLE 残留行不计入
+            for inf in &part.in_flight {
+                if inf.started_at <= 0
+                    || inf.started_at >= now
+                    || now - inf.started_at > MAX_INFLIGHT_MS
+                {
+                    continue;
+                }
+                let Some(raw_sid) = part.raw_session_ids.get(inf.raw_session_idx as usize) else {
+                    continue;
+                };
+                if raw_sid.is_empty() || is_benchmark_session_id(raw_sid) {
+                    continue;
+                }
+                if part.part_id == PartId::Antigravity
+                    && ag_auth_available
+                    && !ag_auth_ids.contains(raw_sid)
+                    && now - inf.started_at > AG_AUTH_IDLE_RACE_MS
+                {
+                    continue;
+                }
+                let lo_after = part.rows[..hi].partition_point(|r| r.started_at <= inf.started_at);
+                let superseded = part.rows[lo_after..hi]
+                    .iter()
+                    .any(|r| r.raw_session_idx == inf.raw_session_idx);
+                if superseded {
+                    continue;
+                }
+                if part.part_id == PartId::Dsh
+                    && dsh_covered.contains(&(inf.raw_session_idx, inf.started_at))
+                {
+                    continue;
+                }
+                let bs = inf.started_at.max(window_from);
+                if now > bs {
+                    global_spans.push((bs, now));
+                }
+            }
+        }
+
+        let active_ms = union_span_ms(&mut global_spans);
+        if active_ms > 0 {
+            let rate = output_total / (active_ms as f64 / 1000.0);
+            if rate.is_finite() && rate > 0.0 {
+                return rate;
+            }
+        }
+        0.0
+    }
+
+    /// 当前活跃对话线程计数（主对话 + 子智能体按会话去重），与界面 `totalActiveThreads` 同结构：
+    /// 严格信号（在途模型 `generating`、运行中工具 `tool`、AG/Hermes/ZCode 权威活跃 `thinking/tool`）直接计入；
+    /// 其余刚完成模型调用的线程仅保留 `grace_ms` 短宽限（界面传 25_000，任务栏传 4_000）。
+    pub fn count_taskbar_active_threads(
+        &self,
+        filter: SourceFilter,
+        now: i64,
+        grace_ms: i64,
+    ) -> i64 {
+        const MAX_INFLIGHT_MS: i64 = 10 * 60 * 1000;
+        const MAX_ACTIVE_TOOL_MS: i64 = 15 * 60 * 1000;
+        const AG_AUTH_IDLE_RACE_MS: i64 = 5 * 1000;
+
+        let ag_auth_available =
+            filter.includes(SourceId::Antigravity) && self.ag_live.available;
+        let zc_auth_available =
+            filter.includes(SourceId::Zcode) && self.zc_live.available;
+        let ag_auth_ids: HashSet<String> = if ag_auth_available {
+            self.ag_live
+                .active
+                .iter()
+                .map(|s| format!("ag:{}", s.session_id))
+                .collect()
+        } else {
+            HashSet::new()
+        };
+
+        let mut threads: HashSet<String> = HashSet::new();
+
+        // Step A: 有效吐字在途（generating）
+        for part in &self.partitions {
+            if !is_taskbar_metric_part(part.part_id, filter) || part.in_flight.is_empty() {
+                continue;
+            }
+            let hi_now = part.rows.partition_point(|r| r.started_at < now);
+            for inf in &part.in_flight {
+                if inf.started_at <= 0
+                    || inf.started_at >= now
+                    || now - inf.started_at > MAX_INFLIGHT_MS
+                {
+                    continue;
+                }
+                let Some(raw_sid) = part.raw_session_ids.get(inf.raw_session_idx as usize) else {
+                    continue;
+                };
+                if raw_sid.is_empty() || is_benchmark_session_id(raw_sid) {
+                    continue;
+                }
+                if part.part_id == PartId::Antigravity && ag_auth_available {
+                    if !ag_auth_ids.contains(raw_sid)
+                        && now - inf.started_at > AG_AUTH_IDLE_RACE_MS
+                    {
+                        continue;
+                    }
+                }
+                let lo_after = part.rows[..hi_now].partition_point(|r| r.started_at <= inf.started_at);
+                let superseded = part.rows[lo_after..hi_now]
+                    .iter()
+                    .any(|r| r.raw_session_idx == inf.raw_session_idx);
+                if superseded {
+                    continue;
+                }
+                threads.insert(raw_sid.clone());
+            }
+        }
+
+        // Step B: 运行中工具执行态（tool，跑工具超过宽限期也不会掉）
+        for part in &self.partitions {
+            if !is_taskbar_metric_part(part.part_id, filter) || part.active_tools.is_empty() {
+                continue;
+            }
+            let hi_now = part.rows.partition_point(|r| r.started_at <= now);
+            for tool in &part.active_tools {
+                if tool.started_at <= 0
+                    || tool.started_at > now
+                    || now - tool.started_at > MAX_ACTIVE_TOOL_MS
+                {
+                    continue;
+                }
+                let Some(raw_sid) = part.raw_session_ids.get(tool.raw_session_idx as usize) else {
+                    continue;
+                };
+                if raw_sid.is_empty() || is_benchmark_session_id(raw_sid) {
+                    continue;
+                }
+                if part.part_id == PartId::Antigravity
+                    && ag_auth_available
+                    && !ag_auth_ids.contains(raw_sid)
+                {
+                    continue;
+                }
+                let lo_after = part.rows[..hi_now]
+                    .partition_point(|r| r.started_at <= tool.started_at.saturating_add(1_500));
+                let superseded = part.rows[lo_after..hi_now]
+                    .iter()
+                    .any(|r| r.raw_session_idx == tool.raw_session_idx);
+                if superseded {
+                    continue;
+                }
+                threads.insert(raw_sid.clone());
+            }
+        }
+
+        // Step C: Antigravity 权威活跃运行态
+        if ag_auth_available {
+            for s in &self.ag_live.active {
+                if !s.session_id.is_empty() {
+                    threads.insert(format!("ag:{}", s.session_id));
+                }
+            }
+        }
+
+        // Step C2: Hermes 租约权威运行态（不受 L2 宽限影响）
+        if filter.includes(SourceId::Hermes) && self.hm_live.available {
+            for s in &self.hm_live.active {
+                if s.lease_expires_at_ms <= now || s.phase_started_at_ms <= 0 {
+                    continue;
+                }
+                if now.saturating_sub(s.phase_started_at_ms) > MAX_ACTIVE_TOOL_MS || s.session_id.is_empty() {
+                    continue;
+                }
+                threads.insert(format!("hm:{}", s.session_id));
+            }
+        }
+
+        // Step C3: ZCode 权威运行态（workflow 运行节点 + 主/子未完成 assistant 消息）
+        if zc_auth_available {
+            for s in self
+                .zc_live
+                .workflow_active
+                .iter()
+                .chain(self.zc_live.inflight_threads.iter())
+            {
+                if s.session_id.is_empty() || s.root_session_id.is_empty() {
+                    continue;
+                }
+                threads.insert(format!("zc:{}", s.session_id));
+            }
+        }
+
+        // Step D: 短桥接宽限期（仅覆盖尚无严格信号的线程；已在集合中的会话重复插入自动去重）
+        if grace_ms <= 0 {
+            return threads.len() as i64;
+        }
+        let grace_floor = now - grace_ms;
+        let scan_floor = now - MAX_INFLIGHT_MS;
+        for part in &self.partitions {
+            if !is_taskbar_metric_part(part.part_id, filter) || part.rows.is_empty() {
+                continue;
+            }
+            if part.part_id == PartId::Antigravity && ag_auth_available {
+                continue;
+            }
+            if part.part_id == PartId::Hermes {
+                continue;
+            }
+            let lo = part.rows.partition_point(|r| r.started_at < scan_floor);
+            let hi = part.rows.partition_point(|r| r.started_at <= now);
+            for r in &part.rows[lo..hi] {
+                if r.status != STATUS_COMPLETED || r.call_count != 1 || !r.has_session() {
+                    continue;
+                }
+                let end = r.started_at + r.duration().unwrap_or(0);
+                if end < grace_floor || end > now {
+                    continue;
+                }
+                let (Some(root_sid), Some(raw_sid)) = (
+                    part.root_session_ids.get(r.root_session_idx as usize),
+                    part.raw_session_ids.get(r.raw_session_idx as usize),
+                ) else {
+                    continue;
+                };
+                if is_benchmark_session_id(raw_sid) {
+                    continue;
+                }
+                let is_sub = raw_sid != root_sid;
+                if part.part_id == PartId::ZcodeLive && is_sub && zc_auth_available {
+                    continue;
+                }
+                threads.insert(raw_sid.clone());
+            }
+        }
+
+        threads.len() as i64
     }
 
     pub fn query_dashboard(
@@ -9203,6 +9669,244 @@ mod tests {
         let root_g = live.sessions.iter().find(|s| s.root_session_id == "ag:root-grace").unwrap();
         assert!(root_g.is_grace);
         assert_eq!(root_g.live_tps, 0.0);
+    }
+
+    #[test]
+    fn taskbar_concurrency_decoupled_from_window_average_multiplier() {
+        let mut engine = AnalyticsEngine::new();
+        let now = 50_000_000i64;
+        {
+            let dsh = &mut engine.partitions[PartId::Dsh as usize];
+            dsh.models.push("deepseek-v4".into());
+            dsh.root_session_ids = vec!["dsh:s1".into(), "dsh:s2".into()];
+            dsh.raw_session_ids = vec!["dsh:s1".into(), "dsh:s2".into()];
+
+            // 窗口内历史负载：s1 在 [now-28s, now-13s] 有一次已完成调用（结束于 13s 前，超出 4s 短宽限）
+            dsh.rows.push(make_row(now - 28_000, 15_000, Some(1_000), 600, 0, 0));
+            dsh.rows.sort_unstable_by_key(|r| r.started_at);
+        }
+
+        let tr = engine.compute_token_rate(SourceFilter::Dsh, 30, now);
+        assert!(tr.live_concurrency > 0.0, "窗口内仍有历史负载，平均倍率非零: {}", tr.live_concurrency);
+        assert!(tr.live_tokens_per_sec > 0.0);
+
+        let (task_rate, task_conc) = engine.compute_taskbar_metrics(SourceFilter::Dsh, 30, now);
+        assert_eq!(task_conc, 0, "当前无活跃线程时并发必须为 0，不受窗口历史倍率惯性影响");
+        assert!(task_rate > 0.0, "rate 仍为窗口实时吞吐，不随并发计数归零而强制清零");
+
+        // 同一对话内出现 2 个并行在途模型请求：在途请求数是 2，但当前并发对话线程数应是 1
+        {
+            let dsh = &mut engine.partitions[PartId::Dsh as usize];
+            dsh.in_flight.push(InFlightRow {
+                started_at: now - 5_000,
+                raw_session_idx: 0,
+                root_session_idx: 0,
+                model_idx: 0,
+                provider_idx: 0,
+                is_subagent: false,
+            });
+            dsh.in_flight.push(InFlightRow {
+                started_at: now - 2_000,
+                raw_session_idx: 0,
+                root_session_idx: 0,
+                model_idx: 0,
+                provider_idx: 0,
+                is_subagent: false,
+            });
+        }
+        let tr_same = engine.compute_token_rate(SourceFilter::Dsh, 30, now);
+        assert_eq!(tr_same.in_flight_requests, 2);
+        let (_, conc_one_conv) = engine.compute_taskbar_metrics(SourceFilter::Dsh, 30, now);
+        assert_eq!(conc_one_conv, 1, "同一对话的多个在途请求应归并为 1 个并发对话线程");
+
+        // 第二个对话加入在途 → 并发立即变为 2（与平均并行倍率的小数值不同）
+        {
+            let dsh = &mut engine.partitions[PartId::Dsh as usize];
+            dsh.in_flight.push(InFlightRow {
+                started_at: now - 1_000,
+                raw_session_idx: 1,
+                root_session_idx: 1,
+                model_idx: 0,
+                provider_idx: 0,
+                is_subagent: false,
+            });
+        }
+        let tr_two = engine.compute_token_rate(SourceFilter::Dsh, 30, now);
+        assert_ne!(tr_two.live_concurrency, 2.0, "测试夹具应使窗口平均倍率不是整数 2");
+        let (_, conc_two_conv) = engine.compute_taskbar_metrics(SourceFilter::Dsh, 30, now);
+        assert_eq!(conc_two_conv, 2, "2 个对话同时忙时并发计数精确为 2，不受窗口均值倍率影响");
+    }
+
+    #[test]
+    fn taskbar_concurrency_uses_short_grace_while_ui_keeps_25s() {
+        let mut engine = AnalyticsEngine::new();
+        let now = 20_000_000i64;
+        {
+            let cc = &mut engine.partitions[PartId::Claude as usize];
+            cc.models.push("claude-x".into());
+            cc.root_session_ids = vec!["cc:r-fast".into(), "cc:r-ended".into(), "cc:r-tool".into()];
+            cc.raw_session_ids = cc.root_session_ids.clone();
+
+            // r-fast：1.5s 前结束一步（处于 4s 短桥接内，模拟刚进入本地短工具执行）
+            cc.rows.push(make_row(now - 5_500, 4_000, Some(1_000), 200, 0, 0));
+            // r-ended：8s 前结束最后一步（超出 4s 短桥接，但在界面 25s 宽限内）
+            cc.rows.push(make_row(now - 12_000, 4_000, Some(1_000), 200, 0, 1));
+            cc.rows.sort_unstable_by_key(|r| r.started_at);
+
+            // r-tool：已跑 30s 的工具（严格 active_tools 信号，不受 4s 宽限限制）
+            cc.active_tools.push(ActiveToolRow {
+                started_at: now - 30_000,
+                raw_session_idx: 2,
+                root_session_idx: 2,
+                tool_name_idx: 0,
+                is_subagent: false,
+            });
+        }
+
+        let ui = engine.query_live_sessions(SourceFilter::Claude, now);
+        assert_eq!(ui.total_active_threads, 3, "界面 25s 宽限下 r-fast/r-ended/r-tool 都在运行中");
+
+        // 同算法传 25s 宽限时与界面 totalActiveThreads 完全一致（交叉验证计数结构无偏差）
+        assert_eq!(
+            engine.count_taskbar_active_threads(SourceFilter::Claude, now, 25_000),
+            ui.total_active_threads
+        );
+        // 快照 4s 短桥接：r-fast（间隙内）与 r-tool（运行工具中）保留，r-ended（已结束 8s）剔除
+        assert_eq!(engine.compute_taskbar_metrics(SourceFilter::Claude, 30, now).1, 2);
+        assert_eq!(
+            engine.count_taskbar_active_threads(SourceFilter::Claude, now + 3_000, TASKBAR_CONCURRENCY_GRACE_MS),
+            1,
+            "再过 3s 后 r-fast 间隙也超过 4s，只剩仍在运行工具的 r-tool"
+        );
+    }
+
+    #[test]
+    fn taskbar_authoritative_idle_drops_immediately_without_grace() {
+        let mut engine = AnalyticsEngine::new();
+        let now = 30_000_000i64;
+        {
+            let ag = &mut engine.partitions[PartId::Antigravity as usize];
+            ag.models.push("gemini".into());
+            ag.root_session_ids = vec!["ag:root-1".into()];
+            ag.raw_session_ids = vec!["ag:root-1".into()];
+            // 5s 前结束一行；AG 权威状态可用时，L2 宽限对 AG 本就不生效
+            ag.rows.push(make_row(now - 8_000, 3_000, Some(1_000), 100, 0, 0));
+        }
+        assert_eq!(engine.compute_taskbar_metrics(SourceFilter::Antigravity, 30, now).1, 0);
+
+        // 权威快照显示该会话正在活跃 → 立即计入（即便没有 in_flight / active_tools）
+        engine.ag_live.available = true;
+        engine.ag_live.active.push(crate::antigravity::AgLiveSession {
+            session_id: "root-1".into(),
+            root_session_id: "root-1".into(),
+            is_subagent: false,
+            agent: None,
+            last_activity_ms: now - 1_000,
+            background_task_count: 0,
+            root_idx: 0,
+        });
+        assert_eq!(engine.compute_taskbar_metrics(SourceFilter::Antigravity, 30, now).1, 1);
+
+        // 权威快照收口为 IDLE → 立即归零，无任何宽限拖尾
+        engine.ag_live.active.clear();
+        assert_eq!(engine.compute_taskbar_metrics(SourceFilter::Antigravity, 30, now).1, 0);
+    }
+
+    #[test]
+    fn taskbar_metrics_exclude_bench_rows_and_others_partition() {
+        let mut engine = AnalyticsEngine::new();
+        let now = 60_000_000i64;
+        {
+            let dsh = &mut engine.partitions[PartId::Dsh as usize];
+            dsh.models.push("m".into());
+            dsh.root_session_ids = vec!["dsh:native".into(), "dsh:bench:run:1".into()];
+            dsh.raw_session_ids = vec!["dsh:native".into(), "dsh:bench:run:1".into()];
+            dsh.rows.push(make_row(now - 20_000, 10_000, Some(2_000), 500, 0, 0));
+            dsh.rows.sort_unstable_by_key(|r| r.started_at);
+            dsh.in_flight.push(InFlightRow {
+                started_at: now - 3_000,
+                raw_session_idx: 0,
+                root_session_idx: 0,
+                model_idx: 0,
+                provider_idx: 0,
+                is_subagent: false,
+            });
+        }
+        let baseline = engine.compute_taskbar_metrics(SourceFilter::All, 30, now);
+
+        // 混入 Bench 会话行/在途/工具，以及外部调用 Others 分区的行/在途
+        {
+            let dsh = &mut engine.partitions[PartId::Dsh as usize];
+            dsh.rows.push(make_row(now - 18_000, 9_000, Some(2_000), 99_000, 0, 1));
+            dsh.rows.sort_unstable_by_key(|r| r.started_at);
+            dsh.in_flight.push(InFlightRow {
+                started_at: now - 2_000,
+                raw_session_idx: 1,
+                root_session_idx: 1,
+                model_idx: 0,
+                provider_idx: 0,
+                is_subagent: false,
+            });
+            dsh.active_tools.push(ActiveToolRow {
+                started_at: now - 2_000,
+                raw_session_idx: 1,
+                root_session_idx: 1,
+                tool_name_idx: 0,
+                is_subagent: false,
+            });
+
+            let ot = &mut engine.partitions[PartId::Others as usize];
+            ot.models.push("ext".into());
+            ot.root_session_ids = vec!["ot:workbuddy-1".into()];
+            ot.raw_session_ids = vec!["ot:workbuddy-1".into()];
+            ot.rows.push(make_row(now - 10_000, 5_000, Some(1_000), 50_000, 0, 0));
+            ot.rows.sort_unstable_by_key(|r| r.started_at);
+            ot.in_flight.push(InFlightRow {
+                started_at: now - 2_000,
+                raw_session_idx: 0,
+                root_session_idx: 0,
+                model_idx: 0,
+                provider_idx: 0,
+                is_subagent: false,
+            });
+        }
+
+        let after = engine.compute_taskbar_metrics(SourceFilter::All, 30, now);
+        assert_eq!(after, baseline, "Bench 与 Others 的行/在途/工具均不得影响任务栏 rate 与并发计数");
+        assert_eq!(after.1, 1);
+        assert!(!taskbar_metric_part_ids(SourceFilter::All)
+            .iter()
+            .any(|id| matches!(id, PartId::Others | PartId::ZcodeHistory)));
+    }
+
+    #[test]
+    fn sync_taskbar_partitions_only_loads_listed_live_parts_and_keeps_scope() {
+        let dir = temp_parity_dir("taskbar-subset");
+        let index_path = dir.0.join("dsh-index.sqlite");
+        init_parity_index_schema(&index_path);
+
+        let mut engine = AnalyticsEngine::new();
+        engine.loaded_scope = DataScope::Native;
+        // 即便调用方误传 Others / ZcodeHistory，定向同步也拒绝加载它们
+        engine
+            .sync_taskbar_partitions(
+                &index_path,
+                &[(PartId::Dsh, 7), (PartId::Others, 3), (PartId::ZcodeHistory, 5)],
+            )
+            .unwrap();
+
+        assert_eq!(engine.loaded_scope, DataScope::Native, "不得改变引擎 loaded_scope");
+        assert_eq!(engine.partitions[PartId::Dsh as usize].loaded_version, 7);
+        assert_eq!(engine.partitions[PartId::Others as usize].loaded_version, 0);
+        assert_eq!(engine.partitions[PartId::ZcodeHistory as usize].loaded_version, 0);
+        assert_eq!(engine.partitions[PartId::Claude as usize].loaded_version, 0);
+
+        // 再次传入相同版本号：零重载（loaded_version 与内存分区地址保持不变）
+        let ptr_before = engine.partitions[PartId::Dsh as usize].rows.as_ptr();
+        engine
+            .sync_taskbar_partitions(&index_path, &[(PartId::Dsh, 7)])
+            .unwrap();
+        assert_eq!(engine.partitions[PartId::Dsh as usize].rows.as_ptr(), ptr_before);
     }
 
     #[test]
