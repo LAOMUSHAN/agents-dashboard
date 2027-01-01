@@ -361,7 +361,7 @@ export function Sidebar({
           })
           .join(" · ");
   const dotTone = status.busy
-    ? "bg-clay animate-pulse"
+    ? "bg-clay dot-live"
     : missing.length > 0
       ? "bg-warn"
       : status.sources.length === 0
@@ -400,7 +400,7 @@ export function Sidebar({
       data-collapsed={collapsed ? "true" : "false"}
       className={cn(
         "relative flex shrink-0 flex-col bg-background",
-        "transition-[width] duration-200 ease-[cubic-bezier(0.16,1,0.3,1)]",
+        "transition-[width] duration-[var(--cds-dur-base)] ease-[var(--cds-ease-out-expo)]",
         collapsed ? "w-14" : "w-[200px]",
       )}
     >
@@ -482,7 +482,7 @@ export function Sidebar({
             {collapsed ? (
               gi > 0 && <div className="mx-auto mb-1.5 h-px w-5 bg-border/70" aria-hidden />
             ) : (
-              <div className="flex items-center gap-2 px-1 pb-1.5 pt-1.5 text-[10.5px] font-medium tracking-[0.08em] text-muted-foreground">
+              <div className="flex items-center gap-2 px-1 pb-1.5 pt-1.5 text-[10.5px] font-medium tracking-[0.06em] text-muted-foreground">
                 <span>{group.label}</span>
                 <span className="nav-rule" aria-hidden />
               </div>
@@ -533,7 +533,7 @@ export function Sidebar({
                         className={cn(
                           "ml-auto shrink-0 font-mono text-[9.5px] tabular-nums transition-colors",
                           item.metricAccent
-                            ? "font-medium text-clay"
+                            ? "font-medium text-accent-text"
                             : selected
                               ? "text-muted-foreground"
                               : "text-muted-foreground/55",
@@ -605,7 +605,7 @@ export function Sidebar({
                   data-collapsed-datascope-menu
                   className="cds-pop-side absolute bottom-0 left-full z-50 ml-2 w-[196px] rounded-panel bg-popover p-2 shadow-popover"
                 >
-                  <div className="px-2 pb-1.5 text-[10px] font-medium tracking-[0.08em] text-muted-foreground">
+                  <div className="px-2 pb-1.5 text-[10px] font-medium tracking-[0.06em] text-muted-foreground">
                     数据范围
                   </div>
                   <div className="space-y-0.5">
@@ -666,9 +666,9 @@ export function Sidebar({
                   data-collapsed-scope-menu
                   className="cds-pop-side absolute bottom-0 left-full z-50 ml-2 w-[216px] rounded-panel bg-popover p-2 shadow-popover"
                 >
-                  <div className="flex items-center justify-between px-2 pb-1.5 text-[10px] font-medium tracking-[0.08em] text-muted-foreground">
+                  <div className="flex items-center justify-between px-2 pb-1.5 text-[10px] font-medium tracking-[0.06em] text-muted-foreground">
                     <span>数据源</span>
-                    <span className="font-mono text-[9.5px] font-normal text-muted-foreground/60">TOKEN</span>
+                    <span className="font-mono text-[9.5px] font-normal text-muted-foreground/60">Token</span>
                   </div>
                   <ScopeList
                     rows={scopeRows}
@@ -694,7 +694,7 @@ export function Sidebar({
           </>
         ) : (
           <>
-            <div className="px-1 pb-1 pt-2 text-[10.5px] font-medium tracking-[0.08em] text-muted-foreground">
+            <div className="px-1 pb-1 pt-2 text-[10.5px] font-medium tracking-[0.06em] text-muted-foreground">
               数据范围
             </div>
             <div className="px-0.5 pb-1.5">
@@ -706,11 +706,11 @@ export function Sidebar({
                 onChange={onDataScopeChange}
               />
             </div>
-            <div className="flex items-center gap-2 px-1 pb-1 pt-2 text-[10.5px] font-medium tracking-[0.08em] text-muted-foreground">
+            <div className="flex items-center gap-2 px-1 pb-1 pt-2 text-[10.5px] font-medium tracking-[0.06em] text-muted-foreground">
               <span>数据源</span>
               <span className="nav-rule" aria-hidden />
               <span className="shrink-0 pr-1 font-mono text-[9.5px] font-normal tracking-[0.04em] text-muted-foreground/60">
-                TOKEN
+                Token
               </span>
             </div>
             <ScopeList

@@ -32,24 +32,29 @@ import { Panel } from "./ui/panel";
 import { Segmented } from "./ui/segmented";
 import { StatBadge } from "./ui/stat-badge";
 import { SourceDot, SourceDotStack } from "./SourceBadge";
-import { barScale, HitRatePill, MiniBar, StackBar, TtftPill } from "./ui/data-viz";
-import { Hint, HintText } from "./ui/hint";
+import { barScale, ErrorPill, HitRatePill, MiniBar, StackBar, TtftPill } from "./ui/data-viz";
+import { Hint, HintText, HINT_DELAY_DATA } from "./ui/hint";
 import { ModelPricingHintCard } from "./ModelPricingHintCard";
 import { BREAKDOWN_CARD_CLASS } from "./request-log/BreakdownCard";
 import {
   EmptyDash,
   HIT_RATE_HINT,
+  HOVER_DIM,
   SPEED_HINT,
   SortableTh,
   SplitCost,
+  SummaryStat,
   TABLE_BASE,
   TD_BASE,
+  TD_CODE,
   TD_NUM,
+  TD_TITLE,
   THEAD_STICKY,
   TH_BASE,
   TOKENS_HINT,
   TR_CHILD,
   TR_ROW,
+  TableEmpty,
 } from "./ui/data-table";
 import { cn } from "@/lib/utils";
 import type { RequestLogDrillFilter } from "./RequestLog";
@@ -152,15 +157,6 @@ function tokenSegments(r: Row) {
     { value: Math.max(r.input - r.cacheRead, 0), color: "var(--cds-gray-350)" },
     { value: r.output, color: "var(--cds-gray-500)" },
   ];
-}
-
-function Stat({ label, value }: { label: string; value: string }) {
-  return (
-    <div className="flex min-w-0 items-baseline gap-1.5">
-      <span className="text-[10px] tracking-[0.06em] text-muted-foreground">{label}</span>
-      <span className="truncate text-[15px] font-semibold tabular-nums">{value}</span>
-    </div>
-  );
 }
 
 /** 将一组带单币种标记的模型行折算为单币种或双币种费用字段 */
@@ -450,7 +446,7 @@ function TokenHoverContent({ row, isProject }: { row: Row; isProject: boolean })
             {row.label}
           </div>
           <div className="mt-1 flex items-baseline justify-between gap-2">
-            <span className="text-[19px] font-semibold leading-none tabular-nums text-foreground">
+            <span className="text-[20px] font-semibold leading-none tabular-nums text-foreground">
               {fmtTokens(row.total)}
             </span>
             <span className="font-mono text-[10px] tabular-nums text-muted-foreground">
@@ -532,7 +528,7 @@ function TokenHoverContent({ row, isProject }: { row: Row; isProject: boolean })
                         <Hint
                           side="right"
                           align="start"
-                          openDelay={140}
+                          openDelay={HINT_DELAY_DATA}
                           className="w-max min-w-[360px] max-w-[min(520px,calc(100vw-32px))]"
                           content={
                             <PreAggListCard
@@ -610,7 +606,7 @@ function TokenHoverContent({ row, isProject }: { row: Row; isProject: boolean })
           {row.label}
         </div>
         <div className="mt-1 flex items-baseline gap-1.5">
-          <span className="text-[18px] font-semibold leading-none tabular-nums text-foreground">
+          <span className="text-[20px] font-semibold leading-none tabular-nums text-foreground">
             {fmtTokens(row.total)}
           </span>
           <span className="text-[10.5px] text-muted-foreground">总 Token</span>
@@ -1149,10 +1145,10 @@ export function ProviderTable({
       }
     >
       <div className="flex flex-wrap items-baseline gap-x-6 gap-y-2 px-1 pb-3">
-        <Stat label="请求" value={fmtNumber(totals.requests)} />
-        <Stat label="会话" value={fmtNumber(totals.sessions)} />
-        <Stat label="Tokens" value={fmtTokens(totals.total)} />
-        <Stat label="错误" value={fmtNumber(totals.errors)} />
+        <SummaryStat label="请求" value={fmtNumber(totals.requests)} />
+        <SummaryStat label="会话" value={fmtNumber(totals.sessions)} />
+        <SummaryStat label="Tokens" value={fmtTokens(totals.total)} />
+        <SummaryStat label="报错" value={fmtNumber(totals.errors)} />
         <span className="ml-auto hidden text-[11px] text-muted-foreground md:inline">
           {hintSubtitle}
         </span>
@@ -1211,7 +1207,7 @@ export function ProviderTable({
                 速度
               </SortableTh>
               <SortableTh col="ttft" activeCol={sortCol} dir={sortDir} onSort={onSort} align="center">
-                首 tok
+                首字
               </SortableTh>
               <SortableTh col="cost" activeCol={sortCol} dir={sortDir} onSort={onSort}>
                 费用
@@ -1221,13 +1217,14 @@ export function ProviderTable({
                 activeCol={sortCol}
                 dir={sortDir}
                 onSort={onSort}
+                align="center"
                 hint={
-                  <HintText title="错误数">
+                  <HintText title="报错数">
                     包含模型请求失败与归属到该项的真实工具调用失败（不含预期非零退出），与请求日志报错数同口径。
                   </HintText>
                 }
               >
-                错误
+                报错
               </SortableTh>
             </tr>
           </thead>
@@ -1247,8 +1244,9 @@ export function ProviderTable({
                 <span className="group/agg inline-flex min-w-0 items-center gap-1.5">
                   <span
                     className={cn(
-                      "min-w-0 truncate font-medium",
-                      dim !== "project" && "font-mono text-[11.5px]",
+                      "min-w-0 truncate",
+                      dim === "project" ? TD_TITLE : cn(TD_CODE, "font-medium"),
+                      (hasMergedPreAgg || showRawChildBadge) && HOVER_DIM,
                     )}
                     title={dim === "model" || hasMergedPreAgg || showRawChildBadge ? undefined : r.title}
                   >
@@ -1274,7 +1272,7 @@ export function ProviderTable({
                   <Hint
                     side="bottom"
                     align="start"
-                    openDelay={150}
+                    openDelay={HINT_DELAY_DATA}
                     className={cn(BREAKDOWN_CARD_CLASS, "w-[400px]")}
                     content={
                       <ModelPricingHintCard
@@ -1285,13 +1283,13 @@ export function ProviderTable({
                       />
                     }
                   >
-                    <span className="min-w-0 truncate font-medium font-mono text-[11.5px]">{r.label}</span>
+                    <span className={cn("min-w-0 truncate font-medium", TD_CODE, HOVER_DIM)}>{r.label}</span>
                   </Hint>
                   {hasMergedPreAgg && r.preAggItems && (
                     <Hint
                       side="bottom"
                       align="start"
-                      openDelay={150}
+                      openDelay={HINT_DELAY_DATA}
                       className="w-max min-w-[380px] max-w-[min(560px,calc(100vw-32px))]"
                       content={
                         <PreAggListCard
@@ -1363,7 +1361,7 @@ export function ProviderTable({
                           <Hint
                             side="bottom"
                             align="start"
-                            openDelay={150}
+                            openDelay={HINT_DELAY_DATA}
                             className="w-max min-w-[380px] max-w-[min(560px,calc(100vw-32px))]"
                             content={
                               <PreAggListCard
@@ -1380,7 +1378,7 @@ export function ProviderTable({
                           <Hint
                             side="bottom"
                             align="start"
-                            openDelay={180}
+                            openDelay={HINT_DELAY_DATA}
                             className="w-max min-w-[360px] max-w-[min(520px,calc(100vw-32px))]"
                             content={<ProviderChildrenCard row={r} />}
                           >
@@ -1423,17 +1421,17 @@ export function ProviderTable({
                       <Hint
                         side="left"
                         align="center"
-                        openDelay={180}
+                        openDelay={HINT_DELAY_DATA}
                         className={
                           dim === "project"
-                            ? "w-max min-w-[380px] max-w-[min(540px,calc(100vw-32px))]"
+                            ? cn(BREAKDOWN_CARD_CLASS, "w-max min-w-[380px] max-w-[min(540px,calc(100vw-32px))]")
                             : r.preAggItems && r.preAggItems.length > 0
-                              ? "w-max min-w-[380px] max-w-[min(560px,calc(100vw-32px))]"
-                              : "w-[300px]"
+                              ? cn(BREAKDOWN_CARD_CLASS, "w-max min-w-[380px] max-w-[min(560px,calc(100vw-32px))]")
+                              : cn(BREAKDOWN_CARD_CLASS, "w-[300px]")
                         }
                         content={<TokenHoverContent row={r} isProject={dim === "project"} />}
                       >
-                        <div className="flex w-full cursor-default flex-col items-end gap-1 rounded px-0.5 py-0.5 transition-colors hover:bg-accent/50">
+                        <div className={cn("flex w-full cursor-default flex-col items-end gap-1", HOVER_DIM)}>
                           <span>{fmtTokens(r.total)}</span>
                           <StackBar
                             segments={tokenSegments(r)}
@@ -1461,7 +1459,7 @@ export function ProviderTable({
                         singleCurrency={r.singleCurrency}
                       />
                     </td>
-                    <td className={TD_NUM}>
+                    <td className={cn(TD_BASE, "text-center")}>
                       {r.errors > 0 ? (
                         onDrillToLog ? (
                           <button
@@ -1493,10 +1491,10 @@ export function ProviderTable({
                             }}
                             title="在请求日志中查看这些错误请求"
                           >
-                            <StatBadge tone="err">{fmtNumber(r.errors)}</StatBadge>
+                            <ErrorPill count={r.errors} className={HOVER_DIM} />
                           </button>
                         ) : (
-                          <StatBadge tone="err">{fmtNumber(r.errors)}</StatBadge>
+                          <ErrorPill count={r.errors} />
                         )
                       ) : (
                         <EmptyDash />
@@ -1517,7 +1515,7 @@ export function ProviderTable({
                           <Hint
                             side="bottom"
                             align="start"
-                            openDelay={150}
+                            openDelay={HINT_DELAY_DATA}
                             className={cn(BREAKDOWN_CARD_CLASS, "w-[400px]")}
                             content={
                               <ModelPricingHintCard
@@ -1528,7 +1526,7 @@ export function ProviderTable({
                               />
                             }
                           >
-                            <span className="min-w-0 truncate font-mono text-[11px] text-muted-foreground">
+                            <span className={cn("min-w-0 truncate font-mono text-[11px] text-muted-foreground", HOVER_DIM)}>
                               {c.label}
                             </span>
                           </Hint>
@@ -1536,7 +1534,7 @@ export function ProviderTable({
                             <Hint
                               side="bottom"
                               align="start"
-                              openDelay={150}
+                              openDelay={HINT_DELAY_DATA}
                               className="w-max min-w-[380px] max-w-[min(560px,calc(100vw-32px))]"
                               content={
                                 <PreAggListCard
@@ -1625,15 +1623,15 @@ export function ProviderTable({
                             <Hint
                               side="left"
                               align="center"
-                              openDelay={180}
+                              openDelay={HINT_DELAY_DATA}
                               className={
                                 childHasMerged
-                                  ? "w-max min-w-[380px] max-w-[min(560px,calc(100vw-32px))]"
-                                  : "w-[292px]"
+                                  ? cn(BREAKDOWN_CARD_CLASS, "w-max min-w-[380px] max-w-[min(560px,calc(100vw-32px))]")
+                                  : cn(BREAKDOWN_CARD_CLASS, "w-[292px]")
                               }
                               content={<TokenHoverContent row={c} isProject={false} />}
                             >
-                              <div className="flex w-full cursor-default flex-col items-end gap-1 rounded px-0.5 py-0.5 transition-colors hover:bg-accent/50">
+                              <div className={cn("flex w-full cursor-default flex-col items-end gap-1", HOVER_DIM)}>
                                 <span>{fmtTokens(c.total)}</span>
                                 <StackBar
                                   segments={tokenSegments(c)}
@@ -1661,8 +1659,8 @@ export function ProviderTable({
                               singleCurrency={c.singleCurrency}
                             />
                           </td>
-                          <td className={TD_NUM}>
-                            {c.errors > 0 ? <StatBadge tone="err">{fmtNumber(c.errors)}</StatBadge> : <EmptyDash />}
+                          <td className={cn(TD_BASE, "text-center")}>
+                            {c.errors > 0 ? <ErrorPill count={c.errors} /> : <EmptyDash />}
                           </td>
                         </tr>
                       );
@@ -1671,13 +1669,7 @@ export function ProviderTable({
               );
             })}
 
-            {rows.length === 0 && (
-              <tr>
-                <td colSpan={8} className="px-2 py-12 text-center text-[13px] text-muted-foreground">
-                  该时间范围内没有数据
-                </td>
-              </tr>
-            )}
+            {rows.length === 0 && <TableEmpty colSpan={8}>该时间范围内没有数据</TableEmpty>}
           </tbody>
         </table>
       </div>

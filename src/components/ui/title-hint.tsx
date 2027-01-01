@@ -182,7 +182,8 @@ export function TitleHintProvider() {
       }}
     >
       <div
-        className="heat-tip-in"
+        className="cds-tip-in"
+        data-side={pos?.placement ?? "bottom"}
         style={{ transformOrigin: pos?.placement === "top" ? "bottom center" : "top center" }}
       >
         <HintCard className="max-w-[340px] min-w-[140px]">

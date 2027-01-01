@@ -3,18 +3,31 @@ import type React from "react";
 import { HoverCard as HoverCardPrimitive } from "radix-ui";
 import { cn } from "@/lib/utils";
 
+/** 悬停弹窗延迟统一两档：数据明细卡 160ms、纯文字说明 260ms */
+export const HINT_DELAY_DATA = 160;
+export const HINT_DELAY_TEXT = 260;
+
 /**
  * 统一的小提示卡外观。
  *
- * 与活跃时段的悬停卡同一套壳：圆角、popover 背景、细边框、阴影、毛玻璃。
- * 需要富内容（模型用量等）时直接往里放；纯文字提示用 <Hint> 即可。
+ * 与活跃时段/下拉菜单共用圆角（rounded-panel = 10px）、popover 背景、细边框与阴影。
+ * 纯文字短提示默认用轻毛玻璃；密集数据卡设 surface="opaque" 避免底层文字透出。
  */
-export function HintCard({ children, className }: { children: ReactNode; className?: string }) {
+export function HintCard({
+  children,
+  surface = "glass",
+  className,
+}: {
+  children: ReactNode;
+  surface?: "glass" | "opaque";
+  className?: string;
+}) {
   return (
     <div
       data-hint-card
       className={cn(
-        "rounded-xl border border-border/70 bg-popover/95 p-3 text-popover-foreground shadow-popover backdrop-blur-md",
+        "rounded-panel border border-border/70 p-3 text-popover-foreground shadow-popover",
+        surface === "opaque" ? "bg-popover backdrop-blur-none" : "bg-popover/95 backdrop-blur-md",
         className,
       )}
     >
@@ -135,7 +148,8 @@ function HintRoot({
           className="z-[70] outline-none"
         >
           <div
-            className="heat-tip-in"
+            className="cds-tip-in"
+            data-side={side}
             style={{
               transformOrigin:
                 side === "top"

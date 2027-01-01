@@ -3524,7 +3524,7 @@ impl AnalyticsEngine {
                         }
                         None => 0.0,
                     };
-                    local_agg[ri].add_row(r, cost);
+                    local_agg[ri].add_row(r, cost, sort_key == RequestSortKey::Flow);
                 }
             }
 
@@ -3617,7 +3617,12 @@ impl AnalyticsEngine {
 
         let mut sorted: Vec<(String, bool, i64, ReqSortAgg)> = by_root
             .into_iter()
-            .map(|(id, (live, last, agg, _))| (id, live, last, agg))
+            .map(|(id, (live, last, mut agg, _))| {
+                if sort_key == RequestSortKey::Flow {
+                    agg.finalize_flow();
+                }
+                (id, live, last, agg)
+            })
             .collect();
         let since = |id: &str| self.live_since.get(id).map(|v| v.0).unwrap_or(i64::MAX);
         let dir = |o: std::cmp::Ordering| if sort_asc { o } else { o.reverse() };
@@ -4708,6 +4713,7 @@ enum RequestSortKey {
     Ttft,
     Hit,
     Speed,
+    Flow,
     Cost,
 }
 
@@ -4722,6 +4728,7 @@ impl RequestSortKey {
             Some("ttft") => Self::Ttft,
             Some("hit") => Self::Hit,
             Some("speed") => Self::Speed,
+            Some("flow") => Self::Flow,
             Some("cost") => Self::Cost,
             _ => Self::Default,
         }
@@ -4732,8 +4739,8 @@ impl RequestSortKey {
     }
 }
 
-/// 根会话排序聚合：口径与前端 groupStats 一致（速度/首字只计已完成请求）
-#[derive(Clone, Copy)]
+/// 根会话排序聚合：口径与前端 groupStats 一致（速度/流速/首字只计已完成请求）
+#[derive(Clone)]
 struct ReqSortAgg {
     calls: i64,
     errors: i64,
@@ -4743,6 +4750,8 @@ struct ReqSortAgg {
     write: i64,
     out_done: i64,
     dur_done: i64,
+    flow_intervals: Vec<(i64, i64)>,
+    flow_active_ms: i64,
     ttft_sum: i64,
     ttft_n: i64,
     first: i64,
@@ -4760,6 +4769,8 @@ impl ReqSortAgg {
             write: 0,
             out_done: 0,
             dur_done: 0,
+            flow_intervals: Vec::new(),
+            flow_active_ms: 0,
             ttft_sum: 0,
             ttft_n: 0,
             first: i64::MAX,
@@ -4768,7 +4779,7 @@ impl ReqSortAgg {
     }
 
     #[inline]
-    fn add_row(&mut self, r: &CompactModelRow, cost: f64) {
+    fn add_row(&mut self, r: &CompactModelRow, cost: f64, track_flow: bool) {
         let calls = (r.call_count as i64).max(1);
         self.calls += calls;
         if r.status == STATUS_ERROR {
@@ -4786,6 +4797,10 @@ impl ReqSortAgg {
             if r.flags & FLAG_HAS_DURATION != 0 && r.duration_ms > 0 {
                 self.out_done += r.output_tokens;
                 self.dur_done += r.duration_ms;
+                if track_flow {
+                    self.flow_intervals
+                        .push((r.started_at, r.started_at + r.duration_ms));
+                }
             }
             if r.flags & FLAG_HAS_TTFT != 0 {
                 self.ttft_sum += r.ttft_ms;
@@ -4803,10 +4818,17 @@ impl ReqSortAgg {
         self.write += o.write;
         self.out_done += o.out_done;
         self.dur_done += o.dur_done;
+        if !o.flow_intervals.is_empty() {
+            self.flow_intervals.extend_from_slice(&o.flow_intervals);
+        }
         self.ttft_sum += o.ttft_sum;
         self.ttft_n += o.ttft_n;
         self.first = self.first.min(o.first);
         self.cost += o.cost;
+    }
+
+    fn finalize_flow(&mut self) {
+        self.flow_active_ms = union_span_ms(&mut self.flow_intervals);
     }
 
     fn value(&self, key: RequestSortKey) -> Option<f64> {
@@ -4821,6 +4843,7 @@ impl ReqSortAgg {
                 (denom > 0).then(|| self.read as f64 / denom as f64)
             }
             RequestSortKey::Speed => (self.dur_done > 0).then(|| self.out_done as f64 / (self.dur_done as f64 / 1000.0)),
+            RequestSortKey::Flow => weighted_flow_tokens_per_sec(self.out_done, self.flow_active_ms),
             RequestSortKey::Cost => Some(self.cost),
             RequestSortKey::Default | RequestSortKey::Updated => None,
         }
@@ -6237,7 +6260,7 @@ fn overlap_ms(a: i64, b: i64, lo: i64, hi: i64) -> i64 {
     (b.min(hi) - a.max(lo)).max(0)
 }
 
-fn union_span_ms(spans: &mut [(i64, i64)]) -> i64 {
+pub(crate) fn union_span_ms(spans: &mut [(i64, i64)]) -> i64 {
     if spans.is_empty() {
         return 0;
     }
@@ -10125,5 +10148,137 @@ mod tests {
         assert_eq!(totals.sessions, 2);
         assert_eq!(totals.tokens, 1100);
         assert_eq!(totals.errors, 3);
+    }
+
+    #[test]
+    fn request_log_sort_by_flow_uses_union_active_ms_and_nulls_last() {
+        let dir = temp_parity_dir("flow-sort");
+        let index_path = dir.0.join("dsh-index.sqlite");
+        let pricing_path = dir.0.join("pricing.json");
+        write_parity_pricing(&pricing_path);
+        let init_conn = unified::open_index_query(&index_path, SourceFilter::All).unwrap();
+        drop(init_conn);
+
+        let conn = Connection::open(&index_path).unwrap();
+        let now = 1_800_000_000_000i64;
+        // s-single: 单路 1000 tok / 10s => 总速 100, 流速 100
+        // s-parallel: 双并发各 800 tok / 10s 重叠 => 总速 80, 流速 160（应高于 s-single）
+        // s-empty: 仅报错请求无已完成耗时 => 流速 None（升/降序均沉底）
+        for (id, title) in [
+            ("s-single", "flow-match single"),
+            ("s-parallel", "flow-match parallel"),
+            ("s-empty", "flow-match empty"),
+        ] {
+            conn.execute(
+                "INSERT INTO dsh_session(id, parent_id, directory, title, task_type, time_created, time_updated)
+                 VALUES(?1, NULL, 'C:\\work\\flow', ?2, 'main', ?3, ?3)",
+                params![id, title, now - 30_000],
+            )
+            .unwrap();
+        }
+        let ins_mu = "INSERT INTO dsh_model_usage(
+            id, session_id, turn, step, model_id, provider_id, agent, status, started_at,
+            duration_ms, time_to_first_token_ms, input_tokens, output_tokens, reasoning_tokens,
+            cache_read_input_tokens, cache_creation_input_tokens, retry_count,
+            cancelled_by_user, context_exceeded, error_type, error_code, error_message
+         ) VALUES(?1,?2,1,?7,'m1','p1','main',?3,?4,?5,100,100,?6,0,0,0,0,0,0,NULL,NULL,NULL)";
+        conn.execute(ins_mu, params!["m1", "s-single", "completed", now - 25_000, 10_000i64, 1000i64, 1i64]).unwrap();
+        conn.execute(ins_mu, params!["m2", "s-parallel", "completed", now - 20_000, 10_000i64, 800i64, 1i64]).unwrap();
+        conn.execute(ins_mu, params!["m3", "s-parallel", "completed", now - 20_000, 10_000i64, 800i64, 2i64]).unwrap();
+        conn.execute(ins_mu, params!["m4", "s-empty", "error", now - 5_000, Option::<i64>::None, 0i64, 1i64]).unwrap();
+        drop(conn);
+
+        let mut engine = AnalyticsEngine::new();
+        let versions = [1u64; PART_COUNT];
+        engine
+            .sync_partitions(&index_path, versions, DataScope::All)
+            .unwrap();
+        let range = Range {
+            from: Some(now - 60_000),
+            to: Some(now),
+        };
+        let live = LiveSessionsSummary {
+            sampled_at: now,
+            total_active_threads: 0,
+            active_conversations: 0,
+            main_active_count: 0,
+            subagent_active_count: 0,
+            sessions: vec![],
+        };
+
+        // 1) 内存引擎：降序 => parallel(160) > single(100) > empty(None)
+        let f_desc = RequestLogFilters {
+            sort: Some("flow".into()),
+            sort_dir: Some("desc".into()),
+            ..Default::default()
+        };
+        let (_, ids_desc, _) = engine
+            .query_request_log_page_ids(&range, SourceFilter::All, &f_desc, &live, 1, 10, now, None)
+            .unwrap();
+        assert_eq!(ids_desc, vec!["dsh:s-parallel", "dsh:s-single", "dsh:s-empty"]);
+
+        // 2) 内存引擎：升序 => single(100) < parallel(160), empty(None) 仍沉底
+        let f_asc = RequestLogFilters {
+            sort: Some("flow".into()),
+            sort_dir: Some("asc".into()),
+            ..Default::default()
+        };
+        let (_, ids_asc, _) = engine
+            .query_request_log_page_ids(&range, SourceFilter::All, &f_asc, &live, 1, 10, now, None)
+            .unwrap();
+        assert_eq!(ids_asc, vec!["dsh:s-single", "dsh:s-parallel", "dsh:s-empty"]);
+
+        // 3) 对比总速度降序：single(100) > parallel(80) > empty(None)，确认流速与总速度口径分离
+        let f_spd = RequestLogFilters {
+            sort: Some("speed".into()),
+            sort_dir: Some("desc".into()),
+            ..Default::default()
+        };
+        let (_, ids_spd, _) = engine
+            .query_request_log_page_ids(&range, SourceFilter::All, &f_spd, &live, 1, 10, now, None)
+            .unwrap();
+        assert_eq!(ids_spd, vec!["dsh:s-single", "dsh:s-parallel", "dsh:s-empty"]);
+
+        // 4) SQL 搜索回退路径同样精确支持流速降序与升序
+        let qconn = unified::open_index_query(&index_path, SourceFilter::All).unwrap();
+        let sql_desc = queries::get_request_log_filtered(
+            &qconn,
+            &range,
+            1,
+            10,
+            &pricing_path,
+            DataScope::All,
+            &RequestLogFilters {
+                search: Some("flow-match".into()),
+                sort: Some("flow".into()),
+                sort_dir: Some("desc".into()),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .unwrap();
+        let sql_desc_ids: Vec<&str> = sql_desc.groups.iter().map(|g| g.session_id.as_str()).collect();
+        assert_eq!(sql_desc_ids, vec!["dsh:s-parallel", "dsh:s-single", "dsh:s-empty"]);
+
+        let sql_asc = queries::get_request_log_filtered(
+            &qconn,
+            &range,
+            1,
+            10,
+            &pricing_path,
+            DataScope::All,
+            &RequestLogFilters {
+                search: Some("flow-match".into()),
+                sort: Some("flow".into()),
+                sort_dir: Some("asc".into()),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .unwrap();
+        let sql_asc_ids: Vec<&str> = sql_asc.groups.iter().map(|g| g.session_id.as_str()).collect();
+        assert_eq!(sql_asc_ids, vec!["dsh:s-single", "dsh:s-parallel", "dsh:s-empty"]);
     }
 }

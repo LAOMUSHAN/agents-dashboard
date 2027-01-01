@@ -239,8 +239,8 @@
     "Microsoft YaHei", sans-serif;
   --cds-font-mono: ui-monospace, "SFMono-Regular", "Cascadia Code", Consolas, monospace;
 
-  /* 12. 实时对话名称垂直细光柱扫光（浅色模式） */
-  --shimmer-base: #9c9a92;
+  /* 12. 实时对话名称垂直细光柱扫光（浅色模式：基底略高于次级灰，保证运行态不弱于静止态） */
+  --shimmer-base: #7a7870;
   --shimmer-peak-0: rgba(20, 20, 18, 0);
   --shimmer-peak-mid: rgba(20, 20, 18, 0.36);
   --shimmer-peak: #141412;
@@ -416,8 +416,8 @@
   --cds-shadow-color: rgba(0, 0, 0, 0.4);
   --cds-shadow-sm: 0 1px 2px 0 rgba(0, 0, 0, 0.4), 0 2px 8px 0 var(--cds-shadow-color);
 
-  /* 实时对话名称垂直细光柱扫光（深色模式） */
-  --shimmer-base: #767570;
+  /* 实时对话名称垂直细光柱扫光（深色模式：提亮基底避免运行态比静止历史行更暗） */
+  --shimmer-base: #98968f;
   --shimmer-peak-0: rgba(246, 245, 240, 0);
   --shimmer-peak-mid: rgba(246, 245, 240, 0.38);
   --shimmer-peak: #f6f5f0;

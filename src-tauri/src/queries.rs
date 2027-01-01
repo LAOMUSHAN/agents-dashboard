@@ -2309,44 +2309,110 @@ pub fn get_request_log_filtered(
         order_vals.push(SqlVal::Integer((page - 1) * page_size));
 
         // 列头排序（全文搜索 / sessionId 精确查走此 SQL 路径；常规浏览由内存引擎排序）
-        let dir = if filters.sort_dir.as_deref() == Some("asc") { "ASC" } else { "DESC" };
-        let order_clause = match filters.sort.as_deref().map(str::trim) {
-            Some("updated") => format!("lastActive {dir}"),
-            Some("started") => format!("MIN(mu.started_at) {dir}, lastActive DESC"),
-            Some("calls") => format!("COUNT(*) {dir}, lastActive DESC"),
-            Some("errors") => format!(
-                "SUM(CASE WHEN mu.status = 'error' THEN 1 ELSE 0 END) = 0, \
-                 SUM(CASE WHEN mu.status = 'error' THEN 1 ELSE 0 END) {dir}, lastActive DESC"
-            ),
-            Some("tokens") => format!("SUM(mu.input_tokens + mu.output_tokens) {dir}, lastActive DESC"),
-            Some("ttft") => format!(
-                "AVG(CASE WHEN mu.status = 'completed' THEN mu.time_to_first_token_ms END) IS NULL, \
-                 AVG(CASE WHEN mu.status = 'completed' THEN mu.time_to_first_token_ms END) {dir}, lastActive DESC"
-            ),
-            Some("hit") => format!(
-                "CAST(SUM(mu.cache_read_input_tokens) AS REAL) / NULLIF(SUM(mu.input_tokens + COALESCE(mu.cache_creation_input_tokens, 0)), 0) IS NULL, \
-                 CAST(SUM(mu.cache_read_input_tokens) AS REAL) / NULLIF(SUM(mu.input_tokens + COALESCE(mu.cache_creation_input_tokens, 0)), 0) {dir}, lastActive DESC"
-            ),
-            Some("speed") => format!(
-                "SUM(CASE WHEN mu.status = 'completed' AND mu.duration_ms > 0 THEN mu.duration_ms END) IS NULL, \
-                 CAST(SUM(CASE WHEN mu.status = 'completed' AND mu.duration_ms > 0 THEN mu.output_tokens END) AS REAL) \
-                 / NULLIF(SUM(CASE WHEN mu.status = 'completed' AND mu.duration_ms > 0 THEN mu.duration_ms END), 0) {dir}, lastActive DESC"
-            ),
-            // 费用需逐模型计价，SQL 路径退回默认顺序
-            _ => "isLive DESC, lastActive DESC".to_string(),
+        let sort_key_raw = filters.sort.as_deref().map(str::trim);
+        let sort_asc = filters.sort_dir.as_deref() == Some("asc");
+        let root_ids: Vec<String> = if sort_key_raw == Some("flow") {
+            // 流速 = Σ输出 ÷ 请求活跃墙钟并集：SQL 难以直接算每组区间并集，改拉精简列在 Rust 精确排序
+            let mut flow_stmt = conn.prepare(&format!(
+                "SELECT {SESSION_KEY} AS rootId,
+                        mu.started_at,
+                        mu.duration_ms,
+                        mu.output_tokens,
+                        mu.status
+                 {FROM_CLAUSE} {root_where}"
+            ))?;
+            let mut flow_map: HashMap<String, (i64, i64, Vec<(i64, i64)>)> = HashMap::new();
+            let mut flow_rows = flow_stmt.query(params_from_iter(root_vals.iter()))?;
+            while let Some(row) = flow_rows.next()? {
+                let rid: String = row.get(0)?;
+                let started_at: i64 = row.get(1)?;
+                let duration_ms: Option<i64> = row.get(2)?;
+                let output_tokens: i64 = row.get(3)?;
+                let status: String = row.get(4)?;
+                let entry = flow_map.entry(rid).or_insert((i64::MIN, 0, Vec::new()));
+                if started_at > entry.0 {
+                    entry.0 = started_at;
+                }
+                if status == "completed" {
+                    if let Some(d) = duration_ms {
+                        if d > 0 {
+                            entry.1 += output_tokens;
+                            entry.2.push((started_at, started_at + d));
+                        }
+                    }
+                }
+            }
+            let mut ranked: Vec<(String, i64, Option<f64>)> = flow_map
+                .into_iter()
+                .map(|(rid, (last_active, out_done, mut spans))| {
+                    let active_ms = crate::analytics::union_span_ms(&mut spans);
+                    let flow = crate::types::weighted_flow_tokens_per_sec(out_done, active_ms);
+                    (rid, last_active, flow)
+                })
+                .collect();
+            ranked.sort_by(|a, b| {
+                let primary = match (a.2, b.2) {
+                    (Some(x), Some(y)) => {
+                        let o = x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal);
+                        if sort_asc { o } else { o.reverse() }
+                    }
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => std::cmp::Ordering::Equal,
+                };
+                primary
+                    .then_with(|| b.1.cmp(&a.1))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            let offset = ((page - 1).max(0) * page_size) as usize;
+            let limit = page_size.max(1) as usize;
+            ranked
+                .into_iter()
+                .skip(offset)
+                .take(limit)
+                .map(|(rid, _, _)| rid)
+                .collect()
+        } else {
+            let dir = if sort_asc { "ASC" } else { "DESC" };
+            let order_clause = match sort_key_raw {
+                Some("updated") => format!("lastActive {dir}"),
+                Some("started") => format!("MIN(mu.started_at) {dir}, lastActive DESC"),
+                Some("calls") => format!("COUNT(*) {dir}, lastActive DESC"),
+                Some("errors") => format!(
+                    "SUM(CASE WHEN mu.status = 'error' THEN 1 ELSE 0 END) = 0, \
+                     SUM(CASE WHEN mu.status = 'error' THEN 1 ELSE 0 END) {dir}, lastActive DESC"
+                ),
+                Some("tokens") => format!("SUM(mu.input_tokens + mu.output_tokens) {dir}, lastActive DESC"),
+                Some("ttft") => format!(
+                    "AVG(CASE WHEN mu.status = 'completed' THEN mu.time_to_first_token_ms END) IS NULL, \
+                     AVG(CASE WHEN mu.status = 'completed' THEN mu.time_to_first_token_ms END) {dir}, lastActive DESC"
+                ),
+                Some("hit") => format!(
+                    "CAST(SUM(mu.cache_read_input_tokens) AS REAL) / NULLIF(SUM(mu.input_tokens + COALESCE(mu.cache_creation_input_tokens, 0)), 0) IS NULL, \
+                     CAST(SUM(mu.cache_read_input_tokens) AS REAL) / NULLIF(SUM(mu.input_tokens + COALESCE(mu.cache_creation_input_tokens, 0)), 0) {dir}, lastActive DESC"
+                ),
+                Some("speed") => format!(
+                    "SUM(CASE WHEN mu.status = 'completed' AND mu.duration_ms > 0 THEN mu.duration_ms END) IS NULL, \
+                     CAST(SUM(CASE WHEN mu.status = 'completed' AND mu.duration_ms > 0 THEN mu.output_tokens END) AS REAL) \
+                     / NULLIF(SUM(CASE WHEN mu.status = 'completed' AND mu.duration_ms > 0 THEN mu.duration_ms END), 0) {dir}, lastActive DESC"
+                ),
+                // 费用需逐模型计价，SQL 路径退回默认顺序
+                _ => "isLive DESC, lastActive DESC".to_string(),
+            };
+            let mut page_stmt = conn.prepare(&format!(
+                "SELECT {SESSION_KEY} AS rootId,
+                        {live_order_expr} AS isLive,
+                        MAX(mu.started_at) AS lastActive
+                 {FROM_CLAUSE} {root_where}
+                 GROUP BY {SESSION_KEY}
+                 ORDER BY {order_clause}
+                 LIMIT ? OFFSET ?"
+            ))?;
+            let ids: Vec<String> = page_stmt
+                .query_map(params_from_iter(order_vals.iter()), |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            ids
         };
-        let mut page_stmt = conn.prepare(&format!(
-            "SELECT {SESSION_KEY} AS rootId,
-                    {live_order_expr} AS isLive,
-                    MAX(mu.started_at) AS lastActive
-             {FROM_CLAUSE} {root_where}
-             GROUP BY {SESSION_KEY}
-             ORDER BY {order_clause}
-             LIMIT ? OFFSET ?"
-        ))?;
-        let root_ids: Vec<String> = page_stmt
-            .query_map(params_from_iter(order_vals.iter()), |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
         (total, root_ids, totals)
     };
 

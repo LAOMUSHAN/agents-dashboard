@@ -637,7 +637,7 @@ pub struct RequestLogFilters {
     #[serde(default)]
     pub collab_only: Option<bool>,
     /// 排序键：缺省 = 运行中置顶（按进入运行态先后）+ 其余按最近活动倒序；
-    /// "updated" | "started" | "calls" | "tokens" | "ttft" | "hit" | "speed" | "cost"
+    /// "updated" | "started" | "calls" | "errors" | "tokens" | "ttft" | "hit" | "speed" | "flow" | "cost"
     #[serde(default)]
     pub sort: Option<String>,
     /// "asc" | "desc"（缺省 desc）

@@ -242,7 +242,7 @@ export function OdometerTokens({
         void s.reel.offsetHeight;
         const dur = Math.min(760, 420 + steps * 44);
         const delay = order * 34;
-        s.reel.style.transition = `transform ${dur}ms cubic-bezier(0.22, 1, 0.36, 1) ${delay}ms`;
+        s.reel.style.transition = `transform ${dur}ms var(--cds-ease-out-expo) ${delay}ms`;
         s.reel.style.transform = `translate3d(0, ${-targetIdx * 1.25}em, 0)`;
         s.ch = String(newD);
         if (s.timer) clearTimeout(s.timer);

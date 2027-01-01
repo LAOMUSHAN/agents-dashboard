@@ -23,17 +23,60 @@ export const TH_NUM = cn(TH_BASE, "text-right");
 export const TD_BASE = "px-2 py-1.5 text-[12px] whitespace-nowrap align-middle";
 export const TD_NUM = cn(TD_BASE, "text-right tabular-nums");
 
+/** 表格首列自然语言标题（对话名、波次名、项目名）：12px + 500（Windows 中文稳在 400 不跳 700 粗体）+ 90% 柔和亮度与右侧数字等重 */
+export const TD_TITLE = "text-[12px] font-medium text-foreground/90";
+/** 表格首列代码/标识名（模型、供应商、工具、代理、错误类型）：统一 11.5px 等宽 */
+export const TD_CODE = "font-mono text-[11.5px]";
+
 /** 表格内文字/数值/药丸悬停统一微暗反馈（跨深浅主题与全数据源保持一致，不窜色、不加下划线） */
-export const HOVER_DIM = "transition-opacity duration-150 hover:opacity-65";
+export const HOVER_DIM = "transition-opacity duration-[var(--cds-dur-fast)] hover:opacity-65";
 
 export const TR_ROW =
   "group transition-colors [&>td]:border-b [&>td]:border-border/45 last:[&>td]:border-b-0 hover:bg-accent/40 hover:[&>td:first-child]:shadow-[inset_2px_0_0_var(--accent-brand)]";
 export const TR_CHILD =
   "transition-colors [&>td]:border-b [&>td]:border-border/35 last:[&>td]:border-b-0 hover:bg-accent/35 hover:[&>td:first-child]:shadow-[inset_2px_0_0_var(--accent-brand)]";
 
-/** 统一空值占位 */
+/** 统一空值占位（全站表格、药丸、统计列唯一空值横线，禁止再叠额外 opacity） */
 export function EmptyDash({ className }: { className?: string }) {
   return <span className={cn("text-muted-foreground/50", className)}>—</span>;
+}
+
+/** 表格统一空态行：全站一致的 12px 字号与 py-10 垂直留白 */
+export function TableEmpty({
+  colSpan,
+  icon,
+  children,
+}: {
+  colSpan: number;
+  icon?: ReactNode;
+  children: ReactNode;
+}) {
+  return (
+    <tr>
+      <td colSpan={colSpan} className="px-2 py-10 text-center text-[12px] text-muted-foreground">
+        {icon ? (
+          <div className="flex flex-col items-center gap-2">
+            <span className="flex size-8 items-center justify-center rounded-full bg-accent text-muted-foreground">
+              {icon}
+            </span>
+            <span>{children}</span>
+          </div>
+        ) : (
+          children
+        )}
+      </td>
+    </tr>
+  );
+}
+
+/** 面板顶部摘要指标项（用量明细 / 请求日志共用） */
+export function SummaryStat({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="flex min-w-0 items-baseline gap-1.5">
+      <span className="text-[10.5px] tracking-[0.04em] text-muted-foreground">{label}</span>
+      <span className="truncate text-[15px] font-semibold tabular-nums">{value}</span>
+    </div>
+  );
 }
 
 /**

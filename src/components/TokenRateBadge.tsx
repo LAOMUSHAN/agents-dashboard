@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import type { DataScope, RateWindowMode, SourceFilter, SourceStatus, TokenRate } from "../../shared/types";
 import { fmtSpeed, fmtTimestamp, fmtTokens } from "../format";
 import { SOURCE_ORDER, SOURCE_REGISTRY } from "@/lib/sourceRegistry";
-import { Hint } from "./ui/hint";
+import { Hint, HINT_DELAY_DATA } from "./ui/hint";
 import { Segmented } from "./ui/segmented";
 import { cn } from "@/lib/utils";
 
@@ -191,7 +191,8 @@ export function TokenRateBadge({
   return (
     // 大卡片用不透明底：HintCard 默认的半透明 + 毛玻璃会让底下的图表文字透出来
     <Hint
-      className={cn(popupWidth, "bg-popover p-4")}
+      openDelay={HINT_DELAY_DATA}
+      className={cn(popupWidth, "bg-popover backdrop-blur-none")}
       content={
         <div className="text-popover-foreground">
           {/* 标题行：名称 +（多活跃源时）迷你构成条 + 采样状态 */}
@@ -240,7 +241,7 @@ export function TokenRateBadge({
                 className={cn(
                   "size-[5px] rounded-full",
                   active ? "bg-[var(--cds-clay)]" : "bg-muted-foreground/40",
-                  generatingOnly && "animate-pulse",
+                  generatingOnly && "dot-live",
                 )}
               />
               {stateLabel}
@@ -252,7 +253,7 @@ export function TokenRateBadge({
             <div className="flex items-baseline gap-1.5">
               <span
                 className={cn(
-                  "text-[32px] leading-[0.9] font-medium tracking-[-0.03em] tabular-nums",
+                  "text-[32px] leading-[0.9] font-semibold tracking-[-0.03em] tabular-nums",
                   active ? "text-foreground" : "text-muted-foreground",
                 )}
               >
@@ -357,7 +358,7 @@ export function TokenRateBadge({
               )}
 
               {/* 采样信息与心跳节奏（与面板定时刷新解耦） */}
-              <div className="mt-2.5 flex items-baseline justify-between gap-2 border-t border-border/50 pt-2 text-[10px] text-muted-foreground/80">
+              <div className="mt-2.5 flex items-baseline justify-between gap-2 border-t border-border/50 pt-2 text-[10px] text-muted-foreground">
                 <span className="truncate">
                   采样 {fmtTimestamp(displayRate.sampledAt)} · 每 {rateIntervalSec} 秒刷新
                   {rateIntervalSec !== 2 ? "（空闲）" : ""}
@@ -367,7 +368,7 @@ export function TokenRateBadge({
                 </span>
               </div>
 
-              <p className="mt-1.5 text-[10px] leading-relaxed text-muted-foreground/80">
+              <p className="mt-1.5 text-[10px] leading-relaxed text-muted-foreground">
                 分项之和 = 主数字（含在途，输出 ÷ 忙碌并集）；输入不计入。
                 {dataScope === "benchmark"
                   ? " 仅 benchmark 调用。"
@@ -399,7 +400,7 @@ export function TokenRateBadge({
       >
         {generatingOnly ? (
           <span className="inline-flex items-center gap-1.5 px-0.5 text-[11px] leading-none font-medium text-foreground">
-            <span className="size-[5px] animate-pulse rounded-full bg-[var(--cds-clay)]" />
+            <span className="dot-live size-[5px] rounded-full bg-[var(--cds-clay)]" />
             <span>生成中</span>
             <span className="tabular-nums text-[10px] text-muted-foreground">
               {inFlightRequests}

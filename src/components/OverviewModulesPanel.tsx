@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { DragEvent as ReactDragEvent } from "react";
 import { Eye, EyeOff, GripVertical, RotateCcw } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { Hint, HintText } from "./ui/hint";
+import { Hint, HintText, HINT_DELAY_TEXT } from "./ui/hint";
 import {
   OVERVIEW_MODULE_MAP,
   defaultOverviewLayout,
@@ -22,7 +22,7 @@ function SectionHeader({ section, count }: { section: Section; count: number }) 
   const visible = section === "visible";
   const Icon = visible ? Eye : EyeOff;
   return (
-    <div className="flex items-center gap-1.5 px-2 pb-1 text-[10px] font-medium tracking-[0.08em] text-muted-foreground uppercase">
+    <div className="flex items-center gap-1.5 px-2 pb-1 text-[10px] font-medium tracking-[0.06em] text-muted-foreground">
       <Icon size={11} strokeWidth={1.8} />
       <span>{visible ? "展示" : "隐藏"}</span>
       <span className="tabular-nums text-muted-foreground/65">{count}</span>
@@ -85,7 +85,7 @@ function ModuleRow({
 
   return (
     <Hint
-      openDelay={350}
+      openDelay={HINT_DELAY_TEXT}
       className="w-[240px]"
       content={
         <HintText title="拖动调整顺序">

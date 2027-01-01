@@ -26,7 +26,7 @@ export function Panel({
       )}
     >
       <div className="flex items-center justify-between gap-3 px-4 pt-3.5 pb-2">
-        <div className="min-w-0 text-[13px] font-semibold tracking-wide text-foreground">
+        <div className="min-w-0 text-[13px] font-semibold tracking-[-0.01em] text-foreground">
           {title}
           {sub != null && (
             <span className="ml-2 font-normal text-muted-foreground">{sub}</span>

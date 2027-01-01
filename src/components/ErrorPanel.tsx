@@ -8,11 +8,13 @@ import {
   EmptyDash,
   TABLE_BASE,
   TD_BASE,
+  TD_CODE,
   TD_NUM,
   THEAD_PLAIN,
   TH_BASE,
   TH_NUM,
   TR_ROW,
+  TableEmpty,
 } from "./ui/data-table";
 import { cn } from "@/lib/utils";
 
@@ -48,7 +50,7 @@ function Chip({
   return (
     <div className="min-w-28 flex-1 rounded-lg bg-accent/40 px-3 py-2">
       <div className="text-[11px] font-medium text-muted-foreground">{label}</div>
-      <div className={"mt-0.5 text-lg font-semibold tabular-nums " + (danger ? "text-danger" : "")}>
+      <div className={cn("mt-0.5 text-[18px] font-semibold tabular-nums", danger && "text-danger")}>
         {value}
         {hint && <span className="ml-1.5 text-[11px] font-normal text-muted-foreground">{hint}</span>}
       </div>
@@ -94,13 +96,13 @@ export function ErrorPanel({ stats }: { stats: ErrorStats | null }) {
                       <div className="flex items-center gap-1.5">
                         <span className="inline-flex w-3 shrink-0 text-muted-foreground">
                           {g.sampleMessage ? (
-                            open ? <ChevronDown size={11} /> : <ChevronRight size={11} />
+                            open ? <ChevronDown size={12} /> : <ChevronRight size={12} />
                           ) : null}
                         </span>
                         {sources.slice(0, 3).map((src) => (
                           <SourceDot key={src} source={src} active className="shrink-0" />
                         ))}
-                        <span className="min-w-0 truncate font-mono text-[11px]" title={labelText}>
+                        <span className={cn("min-w-0 truncate", TD_CODE)} title={labelText}>
                           {labelText}
                         </span>
                       </div>
@@ -142,14 +144,12 @@ export function ErrorPanel({ stats }: { stats: ErrorStats | null }) {
               );
             })}
             {s.groups.length === 0 && (
-              <tr>
-                <td colSpan={3} className="px-2 py-8 text-center text-[13px] text-muted-foreground">
-                  <span className="inline-flex items-center gap-1.5">
-                    <PartyPopper size={14} />
-                    没有错误记录
-                  </span>
-                </td>
-              </tr>
+              <TableEmpty colSpan={3}>
+                <span className="inline-flex items-center gap-1.5">
+                  <PartyPopper size={14} />
+                  没有错误记录
+                </span>
+              </TableEmpty>
             )}
           </tbody>
         </table>

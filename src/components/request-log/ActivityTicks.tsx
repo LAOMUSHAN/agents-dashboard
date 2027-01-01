@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { OthersClientTicks } from "../../../shared/types";
 import { fmtNumber } from "@/format";
 import { cn } from "@/lib/utils";
-import { Hint } from "../ui/hint";
+import { Hint, HINT_DELAY_DATA } from "../ui/hint";
 
 const EMPTY_TICKS = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
@@ -154,7 +154,7 @@ export function OthersPulsePill({
   return (
     <Hint
       className="w-auto"
-      openDelay={180}
+      openDelay={HINT_DELAY_DATA}
       content={
         <ActivityTicksHint
           ticks={ticks}
@@ -230,7 +230,7 @@ export function ActivityTicksHint({
       <div className="flex items-center justify-between gap-2 text-[10px] font-medium tracking-[0.04em] text-muted-foreground">
         <span>外部调用 · 近 60 分钟脉冲</span>
         {ago && (
-          <span className="font-mono text-foreground/80 tabular-nums">
+          <span className="font-mono text-text-secondary tabular-nums">
             {lastClient ? `${lastClient} · ${ago}` : ago}
           </span>
         )}
@@ -276,7 +276,7 @@ export function ActivityTicksHint({
         <div className="mt-2.5 space-y-1 border-t border-border/50 pt-2">
           {clients.map((c) => (
             <div key={c.client} className="flex items-center justify-between gap-2 text-[11px]">
-              <span className="font-medium text-foreground/85">{c.client}</span>
+              <span className="font-medium text-foreground/90">{c.client}</span>
               <span className="ml-auto flex items-center gap-2">
                 <ActivityTicks ticks={c.ticks60m} compact highlightRecent />
                 <span className="w-[34px] text-right font-mono text-[10.5px] text-muted-foreground tabular-nums">

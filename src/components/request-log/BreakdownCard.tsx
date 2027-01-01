@@ -390,7 +390,7 @@ function Matrix({
             opts.model ? "py-0.5 text-[10.5px]" : "py-1 text-[11px]",
             on
               ? cn("text-foreground", BAND_BODY, opts.first && "band-top", opts.model ? "font-medium" : "font-semibold")
-              : "text-foreground/55",
+              : "text-muted-foreground",
           )}
         >
           {value(c.key, s, opts.ttftThresholds)}
@@ -444,8 +444,8 @@ function Matrix({
           <Swatch tier={r.tier} source={r.source} color={r.color} opacity={modelOpacity(r.index ?? 0, r.other)} />
           <span
             className={cn(
-              "min-w-0 truncate text-[10.5px] text-foreground/75",
-              r.other ? "text-muted-foreground" : "font-mono",
+              "min-w-0 truncate text-[10.5px]",
+              r.other ? "text-muted-foreground" : "font-mono text-text-secondary",
             )}
             title={r.title}
           >
@@ -542,7 +542,7 @@ function Matrix({
           </Fragment>
         ))}
         <tr>
-          <td className="border-t border-border/50 pt-1.5 text-[11px] font-medium text-foreground/70">合计</td>
+          <td className="border-t border-border/50 pt-1.5 text-[11px] font-medium text-text-secondary">合计</td>
           {COLS.map((c, i) => {
             const on = c.key === focus;
             return (
@@ -551,7 +551,7 @@ function Matrix({
                 className={cn(
                   "border-t border-border/50 pb-1.5 pt-1.5 text-center text-[11px] tabular-nums",
                   cellPad(i),
-                  on ? cn("font-bold text-foreground", BAND_BODY, "band-bottom") : "font-medium text-foreground/70",
+                  on ? cn("font-semibold text-foreground", BAND_BODY, "band-bottom") : "font-medium text-text-secondary",
                 )}
               >
                 {value(c.key, total, ttftThresholds)}
@@ -1032,7 +1032,7 @@ export function BreakdownCard({
             <div className="mt-1.5 flex h-[22px] items-center gap-1.5">
               <span className="text-[22px] font-semibold leading-none tabular-nums">{hero}</span>
               {heroUnit && <span className="text-[11px] text-muted-foreground tabular-nums">{heroUnit}</span>}
-              {heroAux && <span className="ml-auto text-[11px] text-foreground/75 tabular-nums">{heroAux}</span>}
+              {heroAux && <span className="ml-auto text-[11px] text-text-secondary tabular-nums">{heroAux}</span>}
             </div>
             <div className="relative mt-2.5 h-1.5">
               <span className="absolute inset-x-0 bottom-0 h-px bg-foreground/10" aria-hidden />
@@ -1057,11 +1057,11 @@ export function BreakdownCard({
           <div className="mt-1.5 flex items-center gap-1.5">
             {heroIsPill ? hero : <span className="text-[22px] font-semibold leading-none tabular-nums">{hero}</span>}
             {heroUnit && <span className="text-[11px] text-muted-foreground tabular-nums">{heroUnit}</span>}
-            {heroAux && <span className="ml-auto text-[11px] text-foreground/75 tabular-nums">{heroAux}</span>}
+            {heroAux && <span className="ml-auto text-[11px] text-text-secondary tabular-nums">{heroAux}</span>}
           </div>
 
           {live && (
-            <div className="mt-2 flex items-center justify-between gap-2 rounded-md bg-clay/12 px-2 py-1 text-[10.5px] text-clay">
+            <div className="mt-2 flex items-center justify-between gap-2 rounded-md bg-clay/12 px-2 py-1 text-[10.5px] text-accent-text">
               <span className="min-w-0 truncate">{live.label}</span>
               <span className="shrink-0 font-mono font-semibold tabular-nums">{live.value}</span>
             </div>

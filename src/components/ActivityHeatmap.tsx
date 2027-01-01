@@ -270,7 +270,7 @@ function HeatTip({
   const canDrill = Boolean(expanded && onDrill && tip.drillRange && tip.tokens > 0);
   const isEmptyDrillable = Boolean(expanded && tip.drillRange === null && tip.tokens <= 0);
   return (
-    <HintCard className={cn("relative", expanded ? "w-[238px]" : "w-[214px]")}>
+    <HintCard surface="opaque" className={cn("relative", expanded ? "w-[238px]" : "w-[214px]")}>
       {expanded && (
         <button
           type="button"
@@ -404,7 +404,8 @@ function TipLayer({
     >
       <div
         data-heat-card={expanded ? "" : undefined}
-        className="heat-tip-in"
+        className="cds-tip-in"
+        data-side={tip.placement}
         key={expanded ? tip.cellKey : "hover"}
         style={{ transformOrigin: origin }}
       >
@@ -454,7 +455,7 @@ function HeatCellButton({
       aria-label={`${base.label} ${base.time}，${fmtTokens(base.tokens)} Token`}
       aria-pressed={pinned}
       className={cn(
-        "heat-cell heat-cell-in relative w-full overflow-hidden rounded-[3px] outline-none transition-transform duration-150 hover:z-10 hover:scale-[1.12] focus-visible:z-10 focus-visible:ring-2 focus-visible:ring-clay/50",
+        "heat-cell heat-cell-in relative w-full overflow-hidden rounded-[3px] outline-none hover:z-10 hover:scale-[1.12] focus-visible:z-10 focus-visible:ring-2 focus-visible:ring-clay/50",
         !bg && !pureOthers && LEVELS[levelIdx],
         pinned && "ring-2 ring-clay/70",
       )}
@@ -1297,7 +1298,7 @@ export function ActivityHeatmap({
                             <span
                               className={cn(
                                 "text-[9.5px]",
-                                isToday ? "font-medium text-clay" : "text-muted-foreground",
+                                isToday ? "font-medium text-accent-text" : "text-muted-foreground",
                               )}
                             >
                               {isToday ? "今天" : isYesterday ? "昨天" : weekday(key)}

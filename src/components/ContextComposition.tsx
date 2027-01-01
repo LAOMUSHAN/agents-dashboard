@@ -96,7 +96,7 @@ function PieTip({
   if (!active || !payload?.length) return null;
   const p = payload[0].payload ?? { name: "", value: 0 };
   return (
-    <HintCard className="min-w-[140px] text-xs">
+    <HintCard className="min-w-[140px] text-[12px]">
       <div className="font-semibold">{p.name}</div>
       <div className="mt-0.5 tabular-nums text-muted-foreground">
         {unit === "tokens" ? fmtTokens(p.value) : fmtNumber(p.value)} {unit}

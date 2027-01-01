@@ -118,7 +118,7 @@ function WinButton({
       aria-label={label}
       onClick={onClick}
       className={cn(
-        "inline-flex size-[30px] items-center justify-center rounded-[7px] text-muted-foreground transition-colors",
+        "inline-flex size-[30px] items-center justify-center rounded-md text-muted-foreground transition-colors",
         danger
           ? "hover:bg-danger/15 hover:text-danger"
           : "hover:bg-[var(--cds-alpha-1)] hover:text-foreground",

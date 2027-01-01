@@ -1,6 +1,7 @@
-import { fmtSeconds } from "@/format";
+import { fmtNumber, fmtSeconds } from "@/format";
 import { TTFT_THRESHOLDS_DEFAULT, ttftTone, type TtftThresholds } from "@/lib/ttftScale";
 import { cn } from "@/lib/utils";
+import { EmptyDash } from "./data-table";
 
 export { TTFT_THRESHOLDS_ANTIGRAVITY, TTFT_THRESHOLDS_DEFAULT, ttftTone } from "@/lib/ttftScale";
 export type { TtftThresholds } from "@/lib/ttftScale";
@@ -214,7 +215,7 @@ export function HitRatePill({
   size?: PillSize;
 }) {
   const total = input + Math.max(write, 0);
-  if (total <= 0) return <span className="text-[11px] text-muted-foreground">—</span>;
+  if (total <= 0) return <EmptyDash />;
   const pct = fmtHitPct(read / total);
   const tone = TONE_CLASS[hitTone(Number(pct) / 100)];
   return (
@@ -250,7 +251,7 @@ export function TtftPill({
   thresholds?: TtftThresholds;
 }) {
   if (ms == null || !Number.isFinite(ms)) {
-    return <span className="text-[11px] text-muted-foreground">—</span>;
+    return <EmptyDash />;
   }
   return (
     <span
@@ -262,6 +263,33 @@ export function TtftPill({
       )}
     >
       {label ?? fmtSeconds(ms)}
+    </span>
+  );
+}
+
+/**
+ * 报错计数药丸：与命中率/首字药丸共用无边框全圆角语义胶囊基因，全站所有表格「报错」列统一使用。
+ */
+export function ErrorPill({
+  count,
+  label,
+  title,
+  className,
+}: {
+  count?: number;
+  label?: string;
+  title?: string;
+  className?: string;
+}) {
+  return (
+    <span
+      title={title}
+      className={cn(
+        "inline-flex items-center justify-center rounded-full bg-danger/10 px-2 py-px text-[11px] font-medium tabular-nums text-danger",
+        className,
+      )}
+    >
+      {label ?? (count != null ? fmtNumber(count) : "")}
     </span>
   );
 }

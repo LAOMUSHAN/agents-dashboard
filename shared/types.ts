@@ -425,6 +425,7 @@ export type RequestLogSortKey =
   | "ttft"
   | "hit"
   | "speed"
+  | "flow"
   | "cost";
 
 /** 单源子视图中跨源被派发会话的派发源信息 */

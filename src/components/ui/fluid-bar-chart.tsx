@@ -491,7 +491,7 @@ export function FluidBarChart({
           className={cn("absolute z-30", isTipPinned ? "pointer-events-auto" : "pointer-events-none")}
           style={{ left: tipLeft, top: tipTop }}
         >
-          <div className="heat-tip-in">{tipNode}</div>
+          <div className="cds-tip-in" data-side="bottom">{tipNode}</div>
         </div>
       )}
     </div>

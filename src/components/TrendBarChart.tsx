@@ -35,7 +35,7 @@ import { ChartMetric, ChartMetricsStrip } from "./ui/chart-metrics";
 import { ChartTip } from "./ui/chart-tip";
 import { barScale } from "./ui/data-viz";
 import { FluidBarChart, type FluidBarItem, type FluidBarSegment } from "./ui/fluid-bar-chart";
-import { Hint, HintCard } from "./ui/hint";
+import { Hint, HintCard, HINT_DELAY_DATA } from "./ui/hint";
 import { Panel } from "./ui/panel";
 import { Segmented } from "./ui/segmented";
 import { cn } from "@/lib/utils";
@@ -716,9 +716,9 @@ export function TrendBarChart({
       }
     >
       {series.length === 0 ? (
-        <div className="px-2 py-12 text-center text-[13px] text-muted-foreground">暂无数据</div>
+        <div className="px-2 py-10 text-center text-[12px] text-muted-foreground">暂无数据</div>
       ) : !isBar && !hasLinePoints ? (
-        <div className="px-2 py-12 text-center text-[13px] text-muted-foreground">
+        <div className="px-2 py-10 text-center text-[12px] text-muted-foreground">
           {metric === "flow"
             ? "该时间范围内暂无流速数据"
             : metric === "decodeSpeed"
@@ -806,7 +806,7 @@ export function TrendBarChart({
                     ? info.rows.find((r) => r.id === ctx.activeSegmentId) ?? null
                     : null;
                   return (
-                    <HintCard className="relative w-[268px]">
+                    <HintCard surface="opaque" className="relative w-[268px]">
                       {ctx.pinned && (
                         <button
                           type="button"
@@ -821,7 +821,7 @@ export function TrendBarChart({
                         {info.tipLabel}
                       </div>
                       <div className="mt-1 flex items-baseline gap-1.5">
-                        <span className="text-[19px] font-semibold leading-none tabular-nums text-foreground">
+                        <span className="text-[20px] font-semibold leading-none tabular-nums text-foreground">
                           {fmtV(info.total)}
                         </span>
                         <span className="text-[10.5px] text-muted-foreground">
@@ -1073,7 +1073,7 @@ export function TrendBarChart({
                         strokeWidth={hoveredSeries === name ? 2.4 : 1.6}
                         strokeOpacity={opacity}
                         dot={isolatedDotOf(color, name, opacity, hoveredSeries === name ? 3.5 : 3)}
-                        activeDot={{ r: 3.5, fill: color, stroke: "var(--cds-bg-surface)", strokeWidth: 1.5 }}
+                        activeDot={{ r: 3.5, fill: color, stroke: "var(--card)", strokeWidth: 1.5 }}
                         isAnimationActive={false}
                       />
                     );
@@ -1114,8 +1114,8 @@ export function TrendBarChart({
                       className="pointer-events-auto absolute z-30"
                       style={{ left, top }}
                     >
-                      <div className="heat-tip-in">
-                        <HintCard className="relative w-[264px]">
+                      <div className="cds-tip-in" data-side="bottom">
+                        <HintCard surface="opaque" className="relative w-[264px]">
                           <button
                             type="button"
                             onClick={() => setPinnedLine(null)}
@@ -1256,7 +1256,8 @@ export function TrendBarChart({
                         className="z-[70] outline-none"
                       >
                         <div
-                          className="heat-tip-in"
+                          className="cds-tip-in"
+                          data-side={otherPlacement.side}
                           style={{
                             transformOrigin:
                               otherPlacement.side === "left"
@@ -1268,7 +1269,10 @@ export function TrendBarChart({
                                     : "top left",
                           }}
                         >
-                          <HintCard className="relative w-max min-w-[380px] max-w-[min(540px,calc(100vw-32px))] bg-popover p-3.5">
+                          <HintCard
+                            surface="opaque"
+                            className="relative w-max min-w-[380px] max-w-[min(540px,calc(100vw-32px))]"
+                          >
                             <button
                               type="button"
                               onClick={() => setOtherOpen(false)}
@@ -1418,8 +1422,8 @@ export function TrendBarChart({
                     key={name}
                     side={placement.side}
                     align={placement.align}
-                    openDelay={220}
-                    className="w-max min-w-[360px] max-w-[min(540px,calc(100vw-32px))]"
+                    openDelay={HINT_DELAY_DATA}
+                    className="w-max min-w-[360px] max-w-[min(540px,calc(100vw-32px))] bg-popover backdrop-blur-none"
                     content={
                       <div>
                         <div className="text-[10px] font-medium text-muted-foreground">

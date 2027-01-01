@@ -4,7 +4,7 @@ import type { ModelStat, ProviderStat, Summary } from "../../shared/types";
 import { fmtCostSplit, fmtNumber, fmtPercent, fmtSpeed, fmtTokens } from "../format";
 import { sourceLabel } from "@/lib/source";
 import { StatBadge } from "./ui/stat-badge";
-import { Hint, HintText } from "./ui/hint";
+import { Hint, HintText, HINT_DELAY_TEXT } from "./ui/hint";
 import { cn } from "@/lib/utils";
 
 type Insight = { text: string; tone?: "warn" | "info" };
@@ -59,19 +59,19 @@ export function InsightCard({
     const top = [...models].sort((a, b) => b.outputTokens - a.outputTokens)[0];
     if (top && top.outputTokens > 0) {
       list.push({
-        text: `区间内最活跃模型是 ${top.modelId},输出 ${fmtTokens(top.outputTokens)} tokens,占全部输出的 ${fmtPercent(top.outputTokens, summary.outputTokens)}。`,
+        text: `区间内最活跃模型是 ${top.modelId}，输出 ${fmtTokens(top.outputTokens)} Token，占全部输出的 ${fmtPercent(top.outputTokens, summary.outputTokens)}。`,
       });
     }
 
     // 缓存命中率提醒
     if (hit != null && hit < 0.7 && promptTotal > 0) {
       list.push({
-        text: `缓存命中率 ${fmtPercent(summary.cacheReadTokens, promptTotal)},低于 70%。命中部分按缓存读价计费,请检查提示词前缀是否稳定。`,
+        text: `缓存命中率 ${fmtPercent(summary.cacheReadTokens, promptTotal)}，低于 70%。命中部分按缓存读价计费，请检查提示词前缀是否稳定。`,
         tone: "warn",
       });
     } else if (hit != null) {
       list.push({
-        text: `缓存命中率 ${fmtPercent(summary.cacheReadTokens, promptTotal)},命中部分按缓存读价计费,重复上下文的请求成本大幅降低。`,
+        text: `缓存命中率 ${fmtPercent(summary.cacheReadTokens, promptTotal)}，命中部分按缓存读价计费，重复上下文的请求成本大幅降低。`,
       });
     }
 
@@ -79,7 +79,7 @@ export function InsightCard({
     if (summary.cost > 0) {
       const n = summary.requests;
       list.push({
-        text: `区间估算费用 ${fmtCostSplit(summary.costUsd, summary.costCny)},共 ${fmtNumber(n)} 次请求,平均单次 ${fmtCostSplit(
+        text: `区间估算费用 ${fmtCostSplit(summary.costUsd, summary.costCny)}，共 ${fmtNumber(n)} 次请求，平均单次 ${fmtCostSplit(
           n > 0 ? summary.costUsd / n : 0,
           n > 0 ? summary.costCny / n : 0,
         )}。`,
@@ -92,7 +92,7 @@ export function InsightCard({
       .sort((a, b) => (b.decodeTokensPerSec ?? 0) - (a.decodeTokensPerSec ?? 0))[0];
     if (fastest) {
       list.push({
-        text: `解码速度最快的是 ${fastest.modelId},${fmtSpeed(fastest.decodeTokensPerSec)} tok/s(总速度 ${fmtSpeed(fastest.tokensPerSec)})。`,
+        text: `解码速度最快的是 ${fastest.modelId}，${fmtSpeed(fastest.decodeTokensPerSec)} tok/s（总速度 ${fmtSpeed(fastest.tokensPerSec)}）。`,
       });
     }
 
@@ -100,7 +100,7 @@ export function InsightCard({
     if (providers.length > 1) {
       const top2 = [...providers].sort((a, b) => b.outputTokens - a.outputTokens);
       list.push({
-        text: `使用了 ${providers.length} 个供应商,输出最多的是 ${top2[0].name}(${fmtTokens(top2[0].outputTokens)} tokens)。`,
+        text: `使用了 ${providers.length} 个供应商，输出最多的是 ${top2[0].name}（${fmtTokens(top2[0].outputTokens)} Token）。`,
       });
     }
     return list;
@@ -132,14 +132,14 @@ export function InsightCard({
           <span className="tabular-nums">{fmtNumber(summary.sessions)} 个会话</span>
           {(summary.collabSessions ?? 0) > 0 && (
             <Hint
-              openDelay={180}
+              openDelay={HINT_DELAY_TEXT}
               className="w-[260px]"
               content={
                 <HintText title="多 Agent 协作会话归并">
                   跨源外挂子会话已归并入主控根对话计数（避免重复虚高）。共含{" "}
                   {fmtNumber(summary.collabSessions ?? 0)} 场协作，外挂承接{" "}
                   {fmtNumber(summary.collabOffloadedRequests ?? 0)} 次调用 /{" "}
-                  {fmtTokens(summary.collabOffloadedTokens ?? 0)} tokens。
+                  {fmtTokens(summary.collabOffloadedTokens ?? 0)} Token。
                 </HintText>
               }
             >
@@ -147,7 +147,7 @@ export function InsightCard({
                 <button
                   type="button"
                   onClick={onDrillCollab}
-                  className="text-clay underline-offset-2 hover:underline tabular-nums"
+                  className="text-accent-text underline-offset-2 hover:underline tabular-nums"
                 >
                   含 {fmtNumber(summary.collabSessions ?? 0)} 场协作
                 </button>

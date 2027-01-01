@@ -18,7 +18,7 @@ export function ChartMetric({
 }) {
   return (
     <span className="inline-flex items-baseline gap-1.5 whitespace-nowrap">
-      <span className="text-[10.5px] tracking-[0.03em] text-muted-foreground">{label}</span>
+      <span className="text-[10.5px] tracking-[0.04em] text-muted-foreground">{label}</span>
       <span className={cn("text-[12.5px] font-semibold tabular-nums text-foreground", valueClassName)}>
         {value}
       </span>

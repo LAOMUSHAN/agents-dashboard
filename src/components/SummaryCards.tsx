@@ -4,7 +4,7 @@ import type { SourceFilter, Summary, TrendPoint } from "../../shared/types";
 import { costSplitCandidates, fmtCnyTotalPlain, fmtHitRate, fmtSpeed, fmtTokens } from "../format";
 import { sourcePartialNote } from "@/lib/sourceRegistry";
 import { Delta, Sparkline } from "./ui/data-viz";
-import { Hint, HintText } from "./ui/hint";
+import { Hint, HintText, HINT_DELAY_TEXT } from "./ui/hint";
 import { cn } from "@/lib/utils";
 
 type Kpi = {
@@ -142,13 +142,13 @@ function KpiCard({ item }: { item: Kpi }) {
       className="group relative overflow-hidden rounded-panel bg-card px-4 pt-3 pb-2.5 shadow-panel transition-shadow hover:shadow-panel-hover"
     >
       <div className="flex items-start justify-between gap-2">
-        <div className="text-[10.5px] font-medium tracking-[0.09em] text-muted-foreground uppercase">
+        <div className="text-[10.5px] font-medium tracking-[0.06em] text-muted-foreground">
           {item.label}
         </div>
         {hasRealDelta && (
           <Hint
             align="end"
-            openDelay={180}
+            openDelay={HINT_DELAY_TEXT}
             className="w-[220px]"
             content={
               <HintText title="环比口径">
@@ -187,7 +187,7 @@ function KpiCard({ item }: { item: Kpi }) {
             onClick={item.onHintClick}
             className={cn(
               "min-w-0 truncate text-left text-[11px] tabular-nums underline-offset-2 hover:underline",
-              item.warn ? "font-medium text-warn" : "text-muted-foreground/85",
+              item.warn ? "font-medium text-warn" : "text-muted-foreground",
             )}
           >
             {item.hint}
@@ -196,7 +196,7 @@ function KpiCard({ item }: { item: Kpi }) {
           <span
             className={cn(
               "min-w-0 truncate text-[11px] tabular-nums",
-              item.warn ? "font-medium text-warn" : "text-muted-foreground/85",
+              item.warn ? "font-medium text-warn" : "text-muted-foreground",
             )}
           >
             {item.hint}
@@ -269,7 +269,7 @@ export function SummaryCards({
   const all: Kpi[] = summary
     ? [
         {
-          label: "总 tokens",
+          label: "总 Token",
           value: fmtTokens(summary.inputTokens + summary.outputTokens),
           hint: `缓存读 ${fmtTokens(summary.cacheReadTokens)}`,
           series: series.tokens,
@@ -325,7 +325,7 @@ export function SummaryCards({
           mode: "pct",
         },
         {
-          label: "输入 tokens",
+          label: "输入 Token",
           value: fmtTokens(summary.inputTokens),
           hint: `含推理 ${fmtTokens(summary.reasoningTokens)}${partialReasoning ? partialNote : ""}`,
           series: series.input,
@@ -334,7 +334,7 @@ export function SummaryCards({
           mode: "pct",
         },
         {
-          label: "输出 tokens",
+          label: "输出 Token",
           value: fmtTokens(summary.outputTokens),
           hint: "含推理与工具调用",
           series: series.output,

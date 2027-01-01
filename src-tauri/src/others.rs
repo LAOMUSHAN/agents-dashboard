@@ -17,9 +17,10 @@
 use crate::error::AppError;
 use crate::sources::SourceId;
 use crate::types::DataScope;
-use rusqlite::{params, Connection, OptionalExtension};
+use flate2::read::MultiGzDecoder;
+use rusqlite::{params, Connection, OptionalExtension, Statement};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -37,7 +38,8 @@ const DEFAULT_KEYS: &[(&str, &str)] = &[
 /// 此前 GameHot 的调用已在 receipts 种子里，不再从 usage.jsonl 重复收录。
 const GAMEHOT_KEY_EPOCH_MS: i64 = 1_797_884_239_000;
 
-/// 默认 usage 共享路径候选（NAS `/volume2/yuting/wb-usage/usage.jsonl` 硬链接，SSD 卷）。
+/// 默认 usage 共享路径候选（NAS `/volume2/yuting/wb-usage` 是 wb-proxy 活动 usage 目录的
+/// bind mount，`usage.jsonl` 与 `usage.jsonl.segments/` 都直接可见，SSD 卷）。
 const DEFAULT_USAGE_PATHS: &[&str] = &[
     r"Z:\wb-usage\usage.jsonl",
     r"\\10.254.254.2\yuting\wb-usage\usage.jsonl",
@@ -379,9 +381,9 @@ impl OthersIndexer {
             }
         }
 
-        // 2) NAS usage.jsonl 增量（只收配置里的 key）
+        // 2) NAS usage 日志（活动文件 + 轮转归档段，只收配置里的 key）
         if let Some(path) = cfg.usage_path.clone() {
-            if path.exists() {
+            if path.exists() || usage_segments_dir(&path).exists() {
                 match import_usage(&mut conn, &path, &cfg.keys) {
                     Ok(added) => {
                         if added > 0 {
@@ -525,114 +527,270 @@ fn open_usage_fresh(path: &Path) -> std::io::Result<fs::File> {
     fs::File::open(path)
 }
 
-/// NAS wb-proxy usage.jsonl 增量读取：从上次字节 offset 续读，只处理完整行，
-/// 只收配置里三把 key 的行。文件变短（被截断/轮转）时清空 `u:` 行从头再来。
-fn import_usage(
-    conn: &mut Connection,
-    path: &Path,
-    keys: &HashMap<String, String>,
-) -> Result<i64, AppError> {
-    let mut file = open_usage_fresh(path)
-        .map_err(|e| AppError::Unavailable(format!("打开 {} 失败: {e}", path.display())))?;
-    let size = file.metadata().map(|m| m.len()).unwrap_or(0);
-    let mut offset: u64 = OthersIndexer::meta_get(conn, "usage_offset")
-        .and_then(|s| s.parse::<u64>().ok())
+/// 归档段目录：`usage.jsonl` → `usage.jsonl.segments/`（wb-proxy 的固定布局）。
+fn usage_segments_dir(path: &Path) -> PathBuf {
+    let mut name = path
+        .file_name()
+        .map(|s| s.to_os_string())
+        .unwrap_or_default();
+    name.push(".segments");
+    path.with_file_name(name)
+}
+
+/// wb-proxy 轮转封存的只读归档段：文件名 `<start>.<dev>.<ino>.<size>.jsonl.gz`，
+/// `start` 是该段在整条逻辑流里的起始字节偏移，`size` 是解压后的原始字节数。
+struct SealedSegment {
+    name: String,
+    start: u64,
+    size: u64,
+    path: PathBuf,
+}
+
+fn list_sealed_segments(dir: &Path) -> Vec<SealedSegment> {
+    let mut out = Vec::new();
+    let Ok(rd) = fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let Some(stem) = name.strip_suffix(".jsonl.gz") else {
+            continue;
+        };
+        let parts: Vec<&str> = stem.split('.').collect();
+        if parts.len() != 4 {
+            continue;
+        }
+        let (Ok(start), Ok(size)) = (parts[0].parse::<u64>(), parts[3].parse::<u64>()) else {
+            continue;
+        };
+        out.push(SealedSegment {
+            name,
+            start,
+            size,
+            path: entry.path(),
+        });
+    }
+    out.sort_by_key(|s| s.start);
+    out
+}
+
+/// 活动文件身份：用于识别「同一路径背后换了一份文件」（轮转后新文件的创建时间不同）。
+fn active_file_ident(meta: &fs::Metadata) -> String {
+    let created_ms = meta
+        .created()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
-    if size < offset {
-        conn.execute("DELETE FROM others_model_usage WHERE id LIKE 'u:%'", [])?;
-        offset = 0;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        format!("{}:{}:{}", created_ms, meta.dev(), meta.ino())
     }
-    if size <= offset {
-        return Ok(0);
+    #[cfg(not(unix))]
+    {
+        format!("{created_ms}")
     }
-    file.seek(SeekFrom::Start(offset))
-        .map_err(|e| AppError::Unavailable(format!("seek usage 失败: {e}")))?;
-    let mut reader = BufReader::new(file);
-    let mut pos = offset;
-    let mut buf: Vec<u8> = Vec::new();
-    let mut added = 0i64;
-    let tx = conn.transaction()?;
-    let mut stmt = tx.prepare(
-        "INSERT OR REPLACE INTO others_model_usage(
+}
+
+const INSERT_USAGE_SQL: &str = "INSERT OR REPLACE INTO others_model_usage(
             id, session_id, turn, step, model_id, provider_id, agent, status,
             started_at, completed_at, duration_ms, time_to_first_token_ms,
             input_tokens, output_tokens, reasoning_tokens,
             cache_read_input_tokens, cache_creation_input_tokens,
             retry_count, cancelled_by_user, context_exceeded,
             error_type, error_code, error_message
-         ) VALUES(?1,?2,1,1,?3,'workbuddy',?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,0,0,0,0,?14,?15,?16)",
-    )?;
-    loop {
-        buf.clear();
-        let n = reader
-            .read_until(b'\n', &mut buf)
-            .map_err(|e| AppError::Unavailable(format!("读取 usage 失败: {e}")))?;
-        if n == 0 {
-            break;
-        }
-        if buf.last() != Some(&b'\n') {
-            // 尾部半行：留给下次刷新
-            break;
-        }
-        let line_start = pos;
-        pos += n as u64;
-        let v: Value = match serde_json::from_slice(&buf) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-        let key_id = match v.get("key").and_then(Value::as_str) {
-            Some(k) => k,
-            None => continue,
-        };
-        let client = match keys.get(key_id) {
-            Some(c) => c.as_str(),
-            None => continue,
-        };
-        let at_ms = (v.get("at").and_then(Value::as_f64).unwrap_or(0.0) * 1000.0) as i64;
-        if client == "gamehot" && at_ms < GAMEHOT_KEY_EPOCH_MS {
-            continue;
-        }
-        let elapsed = v.get("elapsed_ms").and_then(Value::as_i64);
-        let started_at = at_ms - elapsed.unwrap_or(0);
-        let outcome = v.get("outcome").and_then(Value::as_str).unwrap_or("completed");
-        let status = match outcome {
-            "completed" => "completed",
-            "client_aborted" => "cancelled",
-            _ => "error",
-        };
-        let (error_type, error_code, error_message) = if status == "error" {
-            (
-                Some(outcome.to_string()),
-                v.get("status").and_then(Value::as_i64).map(|s| s.to_string()),
-                v.get("message").and_then(Value::as_str).map(|s| s.to_string()),
-            )
-        } else {
-            (None, None, None)
-        };
-        stmt.execute(params![
-            format!("u:{line_start}"),
-            client,
-            v.get("model").and_then(Value::as_str).unwrap_or("unknown"),
-            "Others",
-            status,
-            started_at,
-            at_ms,
-            elapsed,
-            v.get("ttft_ms").and_then(Value::as_i64),
-            v.get("prompt_tokens").and_then(Value::as_i64).unwrap_or(0),
-            v.get("completion_tokens").and_then(Value::as_i64).unwrap_or(0),
-            v.get("reasoning_tokens").and_then(Value::as_i64).unwrap_or(0),
-            v.get("cached_tokens").and_then(Value::as_i64).unwrap_or(0),
-            error_type,
-            error_code,
-            error_message,
-        ])?;
-        added += 1;
+         ) VALUES(?1,?2,1,1,?3,'workbuddy',?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,0,0,0,0,?14,?15,?16)";
+
+/// 写入一行 usage 记录（只收配置里的三把 key）。`logical_start` 是这行在逻辑流里的
+/// 起始字节偏移，作为稳定主键 `u:<offset>`；未收录/解析失败的行返回 Ok(false)。
+fn insert_usage_line(
+    stmt: &mut Statement,
+    raw: &[u8],
+    logical_start: u64,
+    keys: &HashMap<String, String>,
+) -> Result<bool, AppError> {
+    let v: Value = match serde_json::from_slice(raw) {
+        Ok(v) => v,
+        Err(_) => return Ok(false),
+    };
+    let key_id = match v.get("key").and_then(Value::as_str) {
+        Some(k) => k,
+        None => return Ok(false),
+    };
+    let client = match keys.get(key_id) {
+        Some(c) => c.as_str(),
+        None => return Ok(false),
+    };
+    let at_ms = (v.get("at").and_then(Value::as_f64).unwrap_or(0.0) * 1000.0) as i64;
+    if client == "gamehot" && at_ms < GAMEHOT_KEY_EPOCH_MS {
+        return Ok(false);
     }
-    drop(stmt);
+    let elapsed = v.get("elapsed_ms").and_then(Value::as_i64);
+    let started_at = at_ms - elapsed.unwrap_or(0);
+    let outcome = v.get("outcome").and_then(Value::as_str).unwrap_or("completed");
+    let status = match outcome {
+        "completed" => "completed",
+        "client_aborted" => "cancelled",
+        _ => "error",
+    };
+    let (error_type, error_code, error_message) = if status == "error" {
+        (
+            Some(outcome.to_string()),
+            v.get("status").and_then(Value::as_i64).map(|s| s.to_string()),
+            v.get("message").and_then(Value::as_str).map(|s| s.to_string()),
+        )
+    } else {
+        (None, None, None)
+    };
+    stmt.execute(params![
+        format!("u:{logical_start}"),
+        client,
+        v.get("model").and_then(Value::as_str).unwrap_or("unknown"),
+        "Others",
+        status,
+        started_at,
+        at_ms,
+        elapsed,
+        v.get("ttft_ms").and_then(Value::as_i64),
+        v.get("prompt_tokens").and_then(Value::as_i64).unwrap_or(0),
+        v.get("completion_tokens").and_then(Value::as_i64).unwrap_or(0),
+        v.get("reasoning_tokens").and_then(Value::as_i64).unwrap_or(0),
+        v.get("cached_tokens").and_then(Value::as_i64).unwrap_or(0),
+        error_type,
+        error_code,
+        error_message,
+    ])?;
+    Ok(true)
+}
+
+/// NAS wb-proxy usage 日志导入（旋转感知）。
+///
+/// wb-proxy 在 `usage.jsonl` 达到 `WB_USAGE_ROTATE_BYTES`（默认 8MiB）时轮转：旧文件被
+/// 封进 `<usage>.segments/<start>.<dev>.<ino>.<size>.jsonl.gz`，新建 `usage.jsonl` 从 0
+/// 继续写。这里把「归档段（按 start 排序）+ 活动文件」当作一条连续逻辑流：行主键统一用
+/// 逻辑字节偏移 `u:<sealed_total + offset>`，同一行轮转前后主键不变，重读只是
+/// INSERT OR REPLACE 覆盖——不丢历史、不重复，也不再因文件变短清空已导入的 `u:` 行。
+fn import_usage(
+    conn: &mut Connection,
+    path: &Path,
+    keys: &HashMap<String, String>,
+) -> Result<i64, AppError> {
+    let segments = list_sealed_segments(&usage_segments_dir(path));
+    let sealed_total = segments
+        .iter()
+        .map(|s| s.start + s.size)
+        .max()
+        .unwrap_or(0);
+
+    // 已导入的归档段名单；首次运行（旧版只有 usage_offset）按旧偏移迁移：
+    // 旧版读的是轮转前的单体文件，结束位置不超过旧 usage_offset 的段视为已覆盖。
+    let mut done: Vec<String> = match OthersIndexer::meta_get(conn, "usage_seg_done") {
+        Some(raw) => serde_json::from_str(&raw).unwrap_or_default(),
+        None => {
+            let legacy_end: u64 = OthersIndexer::meta_get(conn, "usage_offset")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            segments
+                .iter()
+                .filter(|s| s.start + s.size <= legacy_end)
+                .map(|s| s.name.clone())
+                .collect()
+        }
+    };
+    let existing: HashSet<&str> = segments.iter().map(|s| s.name.as_str()).collect();
+    done.retain(|n| existing.contains(n.as_str()));
+
+    let mut added = 0i64;
+    let tx = conn.transaction()?;
+    {
+        let mut stmt = tx.prepare(INSERT_USAGE_SQL)?;
+
+        // 1) 尚未导入的归档段（gzip 流，解压后按原始字节偏移计逻辑位置）
+        for seg in &segments {
+            if done.iter().any(|n| n == &seg.name) {
+                continue;
+            }
+            let file = fs::File::open(&seg.path).map_err(|e| {
+                AppError::Unavailable(format!("打开 {} 失败: {e}", seg.path.display()))
+            })?;
+            // 归档段是分块追加写出的多成员（multi-member）gzip，必须用 MultiGzDecoder 才能读全
+            let mut reader = BufReader::new(MultiGzDecoder::new(BufReader::new(file)));
+            let mut buf: Vec<u8> = Vec::new();
+            let mut pos: u64 = 0;
+            loop {
+                buf.clear();
+                let n = reader.read_until(b'\n', &mut buf).map_err(|e| {
+                    AppError::Unavailable(format!("读取归档段 {} 失败: {e}", seg.name))
+                })?;
+                if n == 0 || buf.last() != Some(&b'\n') {
+                    break;
+                }
+                let line_start = pos;
+                pos += n as u64;
+                if insert_usage_line(&mut stmt, &buf, seg.start + line_start, keys)? {
+                    added += 1;
+                }
+            }
+            done.push(seg.name.clone());
+        }
+
+        // 2) 活动文件：按文件身份/变短识别轮转（换文件则从 0 重读，同主键覆盖）
+        if path.exists() {
+            let mut file = open_usage_fresh(path)
+                .map_err(|e| AppError::Unavailable(format!("打开 {} 失败: {e}", path.display())))?;
+            let meta = file
+                .metadata()
+                .map_err(|e| AppError::Unavailable(format!("读取 usage 元数据失败: {e}")))?;
+            let size = meta.len();
+            let ident = active_file_ident(&meta);
+            let stored_ident = OthersIndexer::meta_get(&tx, "usage_active_ident");
+            let mut offset: u64 = OthersIndexer::meta_get(&tx, "usage_active_offset")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            if stored_ident.as_deref() != Some(ident.as_str()) || size < offset {
+                offset = 0;
+            }
+            if size > offset {
+                file.seek(SeekFrom::Start(offset))
+                    .map_err(|e| AppError::Unavailable(format!("seek usage 失败: {e}")))?;
+                let mut reader = BufReader::new(file);
+                let mut pos = offset;
+                let mut buf: Vec<u8> = Vec::new();
+                loop {
+                    buf.clear();
+                    let n = reader.read_until(b'\n', &mut buf).map_err(|e| {
+                        AppError::Unavailable(format!("读取 usage 失败: {e}"))
+                    })?;
+                    if n == 0 {
+                        break;
+                    }
+                    if buf.last() != Some(&b'\n') {
+                        // 尾部半行：留给下次刷新
+                        break;
+                    }
+                    let line_start = pos;
+                    pos += n as u64;
+                    if insert_usage_line(&mut stmt, &buf, sealed_total + line_start, keys)? {
+                        added += 1;
+                    }
+                }
+                offset = pos;
+            }
+            OthersIndexer::meta_set(&tx, "usage_active_ident", &ident)?;
+            OthersIndexer::meta_set(&tx, "usage_active_offset", &offset.to_string())?;
+            OthersIndexer::meta_set(&tx, "usage_offset", &(sealed_total + offset).to_string())?;
+            OthersIndexer::meta_set(&tx, "usage_size", &size.to_string())?;
+        } else {
+            OthersIndexer::meta_set(&tx, "usage_offset", &sealed_total.to_string())?;
+        }
+    }
     tx.commit()?;
-    OthersIndexer::meta_set(conn, "usage_offset", &pos.to_string())?;
-    OthersIndexer::meta_set(conn, "usage_size", &size.to_string())?;
+    OthersIndexer::meta_set(
+        conn,
+        "usage_seg_done",
+        &serde_json::to_string(&done).unwrap_or_else(|_| "[]".into()),
+    )?;
     Ok(added)
 }
 
@@ -1979,7 +2137,22 @@ pub fn query_others_bursts(
                 b.avg_ttft_ms.map(|v| v as f64),
             ),
             "hit" => cmp_opt_f64(a.cache_hit_rate, b.cache_hit_rate),
-            "speed" => cmp_opt_f64(a.tokens_per_sec, b.tokens_per_sec),
+            "speed" => cmp_opt_f64(
+                (a.unknown_calls < a.calls && a.running < a.calls)
+                    .then_some(a.tokens_per_sec)
+                    .flatten(),
+                (b.unknown_calls < b.calls && b.running < b.calls)
+                    .then_some(b.tokens_per_sec)
+                    .flatten(),
+            ),
+            "flow" => cmp_opt_f64(
+                (a.unknown_calls < a.calls && a.running < a.calls)
+                    .then_some(a.flow_tokens_per_sec)
+                    .flatten(),
+                (b.unknown_calls < b.calls && b.running < b.calls)
+                    .then_some(b.flow_tokens_per_sec)
+                    .flatten(),
+            ),
             "cost" => cmp_f64(a.cost, b.cost),
             _ => b.ended_at.cmp(&a.ended_at),
         };
@@ -2451,6 +2624,147 @@ mod tests {
         assert!(calls[0].tokens_unknown);
         assert_eq!(calls[1].status, "running");
         assert_eq!(calls[1].completed_at, None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn usage_rotation_keeps_history_and_backfills_segments() {
+        use std::io::Write;
+        let dir = temp_dir("rotation");
+        let index = dir.join("index.sqlite");
+        let usage = dir.join("usage.jsonl");
+        let seg_dir = usage_segments_dir(&usage);
+        fs::create_dir_all(&seg_dir).unwrap();
+        let line = |at: f64, prompt: i64| {
+            format!(
+                r#"{{"at":{at},"model":"deepseek-v4.1-flash","outcome":"completed","elapsed_ms":1000,"prompt_tokens":{prompt},"completion_tokens":10,"key":"ee4731cdb5dd"}}"#
+            ) + "\n"
+        };
+        let l1 = line(1797884000.0, 100);
+        let l2 = line(1797884100.0, 200);
+        let l3 = line(1797884200.0, 300);
+        let l4 = line(1797884300.0, 400);
+        fs::write(&usage, format!("{l1}{l2}")).unwrap();
+        fs::write(
+            dir.join("others.json"),
+            serde_json::json!({
+                "usagePath": usage.to_string_lossy(),
+                "sayitSessionsRoot": dir.join("sessions-sayit").to_string_lossy(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut idx = OthersIndexer::new(dir.clone(), index.clone());
+        let stats = idx.ensure_fresh(true).unwrap();
+        assert_eq!(stats.requests, 2, "err={:?}", idx.last_error);
+
+        // 模拟轮转：旧活动文件（含未读到的 l3）封进归档段，新活动文件从 0 重写。
+        // 归档段是多成员 gzip（wb-proxy 分块追加写），这里按两个成员拼出来。
+        let sealed = format!("{l1}{l2}{l3}");
+        let tail = format!("{l2}{l3}");
+        let seg_name = format!("00000000000000000000.1.2.{}.jsonl.gz", sealed.len());
+        let mut gz = Vec::new();
+        for chunk in [l1.as_str(), tail.as_str()] {
+            let mut enc =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            enc.write_all(chunk.as_bytes()).unwrap();
+            gz.extend(enc.finish().unwrap());
+        }
+        fs::write(seg_dir.join(&seg_name), gz).unwrap();
+        fs::write(&usage, &l4).unwrap();
+
+        let stats = idx.force_refresh().unwrap();
+        // 旧 2 行主键不变（覆盖）+ 归档段补 1 行 + 新活动文件 1 行 = 4
+        assert_eq!(stats.requests, 4, "err={:?}", idx.last_error);
+        let stats = idx.force_refresh().unwrap();
+        assert_eq!(stats.requests, 4, "重复刷新应幂等");
+
+        let conn = Connection::open(&index).unwrap();
+        let (n, sum): (i64, i64) = conn
+            .query_row(
+                "SELECT COUNT(*), SUM(input_tokens) FROM others_model_usage WHERE id LIKE 'u:%'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((n, sum), (4, 1000));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn others_bursts_sort_by_flow_handles_concurrency_and_nulls_last() {
+        let dir = temp_dir("others_flow_sort");
+        let index = dir.join("index.sqlite");
+        let pricing_path = dir.join("pricing.json");
+        let conn = Connection::open(&index).unwrap();
+        ensure_tables(&conn).unwrap();
+
+        let base = 1_800_000_000_000i64;
+        for (sid, client) in [
+            ("sayit:1", "SayIt"),
+            ("folia:1", "Folia"),
+            ("gamehot:1", "GameHot"),
+        ] {
+            conn.execute(
+                "INSERT INTO others_session(id, parent_id, directory, title, task_type, agent, time_created, time_updated)
+                 VALUES(?1, NULL, ?2, ?2, 'burst', 'Others', ?3, ?3)",
+                params![sid, client, base],
+            )
+            .unwrap();
+        }
+        // SayIt: 单请求 1000 tok / 10s => 流速 100
+        // Folia: 双并发各 800 tok / 10s 重叠 => 总速 80，流速 160
+        // GameHot: error_code='tokens_unknown' => 排序时沉底
+        let ins = "INSERT INTO others_model_usage(
+            id, session_id, turn, step, model_id, provider_id, agent, status, started_at, completed_at,
+            duration_ms, time_to_first_token_ms, input_tokens, output_tokens, reasoning_tokens,
+            cache_read_input_tokens, cache_creation_input_tokens, retry_count, cancelled_by_user,
+            context_exceeded, error_type, error_code, error_message
+        ) VALUES(?1, ?2, 1, ?3, 'm1', 'p1', 'Others', 'completed', ?4, ?5, ?6, 100, 100, ?7, 0, 0, 0, 0, 0, 0, NULL, ?8, NULL)";
+        conn.execute(ins, params!["o1", "sayit:1", 1i64, base, base + 10_000, 10_000i64, 1000i64, Option::<&str>::None]).unwrap();
+        conn.execute(ins, params!["o2", "folia:1", 1i64, base + 20_000, base + 30_000, 10_000i64, 800i64, Option::<&str>::None]).unwrap();
+        conn.execute(ins, params!["o3", "folia:1", 2i64, base + 20_000, base + 30_000, 10_000i64, 800i64, Option::<&str>::None]).unwrap();
+        conn.execute(ins, params!["o4", "gamehot:1", 1i64, base + 40_000, base + 50_000, 10_000i64, 0i64, Some("tokens_unknown")]).unwrap();
+
+        let range = crate::types::Range {
+            from: Some(base - 1_000),
+            to: Some(base + 100_000),
+        };
+        let desc = query_others_bursts(
+            &conn,
+            &range,
+            1,
+            20,
+            Some(&OthersBurstFilters {
+                sort: Some("flow".into()),
+                sort_dir: Some("desc".into()),
+                ..Default::default()
+            }),
+            &pricing_path,
+            DataScope::All,
+        )
+        .unwrap();
+        let clients_desc: Vec<&str> = desc.bursts.iter().map(|b| b.client.as_str()).collect();
+        assert_eq!(clients_desc, vec!["Folia", "SayIt", "GameHot"]);
+
+        let asc = query_others_bursts(
+            &conn,
+            &range,
+            1,
+            20,
+            Some(&OthersBurstFilters {
+                sort: Some("flow".into()),
+                sort_dir: Some("asc".into()),
+                ..Default::default()
+            }),
+            &pricing_path,
+            DataScope::All,
+        )
+        .unwrap();
+        let clients_asc: Vec<&str> = asc.bursts.iter().map(|b| b.client.as_str()).collect();
+        assert_eq!(clients_asc, vec!["SayIt", "Folia", "GameHot"]);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

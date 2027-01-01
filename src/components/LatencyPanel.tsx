@@ -3,14 +3,16 @@ import type { LatencyStat } from "../../shared/types";
 import { fmtDuration, fmtNumber, fmtSpeed } from "../format";
 import { Panel } from "./ui/panel";
 import { TtftPill } from "./ui/data-viz";
-import { Hint, HintText } from "./ui/hint";
+import { Hint, HintText, HINT_DELAY_DATA } from "./ui/hint";
 import { SearchInput } from "./ui/search-input";
 import { SourceDot } from "./SourceBadge";
 import {
   EmptyDash,
+  HOVER_DIM,
   SortableTh,
   TABLE_BASE,
   TD_BASE,
+  TD_CODE,
   TD_NUM,
   THEAD_PLAIN,
   TH_BASE,
@@ -82,7 +84,7 @@ export function LatencyPanel({
   return (
     <Panel title="模型延迟" sub={subParts.join(" · ")} actions={actions}>
       {filtered.length === 0 ? (
-        <div className="px-2 py-10 text-center text-[13px] text-muted-foreground">
+        <div className="px-2 py-10 text-center text-[12px] text-muted-foreground">
           {search ? "没有匹配的模型" : "该时间范围内没有数据"}
         </div>
       ) : (
@@ -101,7 +103,7 @@ export function LatencyPanel({
                   <SortableTh col="p95Ms" activeCol={sortKey} dir={sortDir} onSort={toggleSort}>
                     P95
                   </SortableTh>
-                  <SortableTh col="ttftP50Ms" activeCol={sortKey} dir={sortDir} onSort={toggleSort}>
+                  <SortableTh col="ttftP50Ms" activeCol={sortKey} dir={sortDir} onSort={toggleSort} align="center">
                     首字 P50
                   </SortableTh>
                   <SortableTh
@@ -120,7 +122,7 @@ export function LatencyPanel({
                     <td className={cn(TD_BASE, "max-w-[200px]")}>
                       <div className="flex min-w-0 items-center gap-1.5">
                         <SourceDot source={m.source} active className="shrink-0" />
-                        <span className="min-w-0 truncate font-mono text-[11px]" title={m.modelId}>
+                        <span className={cn("min-w-0 truncate", TD_CODE)} title={m.modelId}>
                           {m.modelId}
                         </span>
                       </div>
@@ -129,26 +131,26 @@ export function LatencyPanel({
                     <td className={TD_NUM}>
                       <Hint
                         align="end"
-                        openDelay={180}
+                        openDelay={HINT_DELAY_DATA}
                         className="w-[180px]"
                         content={<HintText title="端到端均值">平均耗时 {fmtDuration(m.avgMs)}</HintText>}
                       >
-                        <span className="block w-full text-right">{fmtDuration(m.p50Ms)}</span>
+                        <span className={cn("block w-full text-right", HOVER_DIM)}>{fmtDuration(m.p50Ms)}</span>
                       </Hint>
                     </td>
                     <td className={cn(TD_NUM, "text-muted-foreground")}>{fmtDuration(m.p95Ms)}</td>
-                    <td className={cn(TD_NUM, "text-muted-foreground")}>
+                    <td className={cn(TD_BASE, "text-center")}>
                       {m.ttftP50Ms != null ? (
                         m.ttftP95Ms != null ? (
                           <Hint
                             align="end"
-                            openDelay={180}
+                            openDelay={HINT_DELAY_DATA}
                             className="w-[180px]"
                             content={
                               <HintText title="首字 P95">首字 P95：{fmtDuration(m.ttftP95Ms)}</HintText>
                             }
                           >
-                            <span className="flex w-full justify-end">
+                            <span className={cn("flex w-full justify-center", HOVER_DIM)}>
                               <TtftPill ms={m.ttftP50Ms} label={fmtDuration(m.ttftP50Ms)} />
                             </span>
                           </Hint>
@@ -164,7 +166,7 @@ export function LatencyPanel({
                         m.tokensPerSec != null ? (
                           <Hint
                             align="end"
-                            openDelay={180}
+                            openDelay={HINT_DELAY_DATA}
                             className="w-[190px]"
                             content={
                               <HintText title="总速度">
@@ -172,7 +174,7 @@ export function LatencyPanel({
                               </HintText>
                             }
                           >
-                            <span className="block w-full text-right">
+                            <span className={cn("block w-full text-right", HOVER_DIM)}>
                               {fmtSpeed(m.decodeTokensPerSec)}
                             </span>
                           </Hint>

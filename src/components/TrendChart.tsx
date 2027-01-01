@@ -481,7 +481,7 @@ export function TrendChart({
     >
       {!isBar ? (
         speedSources.length === 0 ? (
-          <div className="px-2 py-12 text-center text-[13px] text-muted-foreground">
+          <div className="px-2 py-10 text-center text-[12px] text-muted-foreground">
             {view === "flow"
               ? "该时间范围内暂无流速数据"
               : view === "decodeSpeed"
@@ -608,7 +608,7 @@ export function TrendChart({
                         strokeWidth={hoveredSource === id ? 2.4 : 1.75}
                         strokeOpacity={opacity}
                         dot={isolatedDotOf(color, id, opacity, hoveredSource === id ? 3.5 : 3)}
-                        activeDot={{ r: 3.5, fill: color, stroke: "var(--cds-bg-surface)", strokeWidth: 1.5 }}
+                        activeDot={{ r: 3.5, fill: color, stroke: "var(--card)", strokeWidth: 1.5 }}
                         isAnimationActive={false}
                       />
                     );
@@ -640,8 +640,8 @@ export function TrendChart({
                       className="pointer-events-auto absolute z-30"
                       style={{ left, top }}
                     >
-                      <div className="heat-tip-in">
-                        <HintCard className="relative w-[240px]">
+                      <div className="cds-tip-in" data-side="bottom">
+                        <HintCard surface="opaque" className="relative w-[240px]">
                           <button
                             type="button"
                             onClick={() => setPinnedLine(null)}
@@ -735,9 +735,9 @@ export function TrendChart({
           </>
         )
       ) : fluidItems.length === 0 ? (
-        <div className="px-2 py-12 text-center text-[13px] text-muted-foreground">该时间范围内没有数据</div>
+        <div className="px-2 py-10 text-center text-[12px] text-muted-foreground">该时间范围内没有数据</div>
       ) : view === "cost" && grandTotal <= 0 ? (
-        <div className="px-2 py-12 text-center text-[13px] text-muted-foreground">
+        <div className="px-2 py-10 text-center text-[12px] text-muted-foreground">
           {hasAnyTokens
             ? "该时间范围内暂无费用数据（可在设置中配置模型单价）"
             : "该时间范围内没有数据"}
@@ -807,7 +807,7 @@ export function TrendChart({
                   canDrill && request?.source === "all" && sortedShares.length > 1,
                 );
                 return (
-                  <HintCard className="relative w-[244px]">
+                  <HintCard surface="opaque" className="relative w-[244px]">
                     {ctx.pinned && (
                       <button
                         type="button"
@@ -832,7 +832,7 @@ export function TrendChart({
                       )}
                     </div>
                     <div className="mt-1 flex items-baseline gap-1.5">
-                      <span className="text-[19px] font-semibold leading-none tabular-nums text-foreground">
+                      <span className="text-[20px] font-semibold leading-none tabular-nums text-foreground">
                         {view === "cost" ? fmtCostRaw(row.cost) : fmtTokens(bucketTokens)}
                       </span>
                       <span className="text-[10.5px] text-muted-foreground">
@@ -962,7 +962,7 @@ export function TrendChart({
                   onMouseLeave={() => setHoveredSource(null)}
                   className={cn(
                     "inline-flex items-center gap-1.5 rounded px-1 py-0.5 transition-opacity hover:text-foreground",
-                    dimmed && "opacity-45",
+                    dimmed && "opacity-40",
                     active && "text-foreground",
                   )}
                 >

@@ -9,11 +9,14 @@ import {
   EmptyDash,
   TABLE_BASE,
   TD_BASE,
+  TD_CODE,
   TD_NUM,
+  TD_TITLE,
   THEAD_PLAIN,
   TH_BASE,
   TH_NUM,
   TR_ROW,
+  TableEmpty,
 } from "./ui/data-table";
 
 type Dim = "project" | "model" | "provider";
@@ -186,7 +189,10 @@ export function WasteRankPanel({
                     }
                   }}
                 >
-                  <td className={cn(TD_BASE, "max-w-52 truncate font-mono text-[11.5px]")} title={r.name}>
+                  <td
+                    className={cn(TD_BASE, "max-w-52 truncate", dim === "project" ? TD_TITLE : TD_CODE)}
+                    title={r.name}
+                  >
                     {r.name}
                   </td>
                   <td className={TD_BASE}>
@@ -204,7 +210,7 @@ export function WasteRankPanel({
                           style={{ width: `${max ? (r.uncachedTokens / max) * 100 : 0}%` }}
                         />
                       </div>
-                      <span className="w-16 text-right text-[12px] font-medium tabular-nums">
+                      <span className="w-16 text-right text-[12px] tabular-nums">
                         {fmtTokens(r.uncachedTokens)}
                       </span>
                     </div>
@@ -226,13 +232,7 @@ export function WasteRankPanel({
                 </tr>
               );
             })}
-            {rows.length === 0 && (
-              <tr>
-                <td colSpan={6} className="px-2 py-8 text-center text-[13px] text-muted-foreground">
-                  该时间范围内没有数据
-                </td>
-              </tr>
-            )}
+            {rows.length === 0 && <TableEmpty colSpan={6}>该时间范围内没有数据</TableEmpty>}
           </tbody>
         </table>
       </div>

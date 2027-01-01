@@ -5,18 +5,20 @@ import { Panel } from "./ui/panel";
 import { Hint, HintText } from "./ui/hint";
 import { Segmented } from "./ui/segmented";
 import { FilterToggle, SearchInput } from "./ui/search-input";
-import { StatBadge } from "./ui/stat-badge";
+import { ErrorPill } from "./ui/data-viz";
 import { SourceBadge, SourceDot } from "./SourceBadge";
 import {
   EmptyDash,
   SortableTh,
   TABLE_BASE,
   TD_BASE,
+  TD_CODE,
   TD_NUM,
   THEAD_PLAIN,
   TH_BASE,
   TH_NUM,
   TR_ROW,
+  TableEmpty,
 } from "./ui/data-table";
 import { cn } from "@/lib/utils";
 
@@ -193,11 +195,11 @@ export function ToolStatsPanel({
                 调用
               </SortableTh>
               <th className={TH_NUM}>取消</th>
-              <SortableTh col="errors" activeCol={sortKey} dir={sortDir} onSort={toggleSort}>
-                错误
+              <SortableTh col="errors" activeCol={sortKey} dir={sortDir} onSort={toggleSort} align="center">
+                报错
               </SortableTh>
               <SortableTh col="errRate" activeCol={sortKey} dir={sortDir} onSort={toggleSort}>
-                错误率
+                报错率
               </SortableTh>
               <SortableTh col="avgMs" activeCol={sortKey} dir={sortDir} onSort={toggleSort}>
                 平均耗时
@@ -221,7 +223,7 @@ export function ToolStatsPanel({
                       style={{ width: `${(t.calls / maxCalls) * 92}%` }}
                     />
                     <span className="relative inline-flex items-center gap-1.5">
-                      <span className="font-mono text-[11px]">{t.toolName}</span>
+                      <span className={TD_CODE}>{t.toolName}</span>
                       {t.sources.length === 1 ? (
                         <SourceBadge source={t.sources[0]} />
                       ) : (
@@ -240,7 +242,7 @@ export function ToolStatsPanel({
                         className="w-[220px]"
                         content={<HintText>该来源日志不记录工具取消状态</HintText>}
                       >
-                        <span className="cursor-default">—</span>
+                        <EmptyDash className="cursor-default" />
                       </Hint>
                     ) : t.cancelled ? (
                       fmtNumber(t.cancelled)
@@ -248,8 +250,8 @@ export function ToolStatsPanel({
                       <EmptyDash />
                     )}
                   </td>
-                  <td className={TD_NUM}>
-                    {t.errors ? <StatBadge tone="err">{fmtNumber(t.errors)}</StatBadge> : <EmptyDash />}
+                  <td className={cn(TD_BASE, "text-center")}>
+                    {t.errors ? <ErrorPill count={t.errors} /> : <EmptyDash />}
                   </td>
                   <td className={cn(TD_NUM, "text-muted-foreground")}>
                     {t.errors ? fmtPercent(t.errors, t.calls) : <EmptyDash />}
@@ -260,11 +262,9 @@ export function ToolStatsPanel({
               );
             })}
             {rows.length === 0 && (
-              <tr>
-                <td colSpan={7} className="px-2 py-8 text-center text-[13px] text-muted-foreground">
-                  {search || onlyErrors ? "没有匹配当前筛选条件的工具" : "该时间范围内没有数据"}
-                </td>
-              </tr>
+              <TableEmpty colSpan={7}>
+                {search || onlyErrors ? "没有匹配当前筛选条件的工具" : "该时间范围内没有数据"}
+              </TableEmpty>
             )}
           </tbody>
         </table>

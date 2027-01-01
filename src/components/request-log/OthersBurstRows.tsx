@@ -20,11 +20,11 @@ import {
 } from "@/format";
 import { cn } from "@/lib/utils";
 import { normalizeModelKey, pickCanonicalModelLabel } from "@/lib/modelNormalize";
-import { Hint } from "../ui/hint";
-import { HitRatePill, StackBar, TtftPill } from "../ui/data-viz";
+import { Hint, HINT_DELAY_DATA } from "../ui/hint";
+import { ErrorPill, HitRatePill, StackBar, TtftPill } from "../ui/data-viz";
 import { OdometerTokens, fmtDeltaTokens } from "../ui/odometer";
 import { StatusDot, type StatusKind } from "../ui/status-dot";
-import { EmptyDash, HOVER_DIM, SplitCost, TD_BASE, TD_NUM, TR_CHILD, TR_ROW } from "../ui/data-table";
+import { EmptyDash, HOVER_DIM, SplitCost, TD_BASE, TD_NUM, TD_TITLE, TR_CHILD, TR_ROW } from "../ui/data-table";
 import { SourceDot } from "../SourceBadge";
 import { BenchmarkTag } from "../ui/benchmark-tag";
 import { ActivityTicks, fmtRelativeAgo } from "./ActivityTicks";
@@ -661,7 +661,7 @@ export function OthersFilterStrip({
         {clients.length > 0 ? (
           <Hint
             className={BREAKDOWN_CARD_CLASS}
-            openDelay={260}
+            openDelay={HINT_DELAY_DATA}
             content={<ClientsBreakdown clients={clients} />}
           >
             {allAppsBtn}
@@ -676,7 +676,7 @@ export function OthersFilterStrip({
             <Hint
               key={c.client}
               className={BREAKDOWN_CARD_CLASS}
-              openDelay={260}
+              openDelay={HINT_DELAY_DATA}
               content={<ClientsBreakdown clients={clients} focusClient={c} />}
             >
               <button
@@ -708,7 +708,7 @@ export function OthersFilterStrip({
 
         {runningCount > 0 && (
           <span
-            className="inline-flex h-6 items-center gap-1.5 rounded-full border border-clay/30 bg-clay/10 px-2.5 text-[11px] font-medium text-clay"
+            className="inline-flex h-6 items-center gap-1.5 rounded-full border border-clay/30 bg-clay/10 px-2.5 text-[11px] font-medium text-accent-text"
             title="当前筛选范围内正在运行的外部调用"
           >
             <StatusDot kind="running" />
@@ -962,7 +962,7 @@ function OthersBurstSteps({
                 {c.tools && c.tools.length > 0 ? (
                   <Hint
                     className="w-[240px]"
-                    openDelay={200}
+                    openDelay={HINT_DELAY_DATA}
                     content={
                       <div>
                         <div className="text-[10px] font-medium text-muted-foreground">本步工具调用</div>
@@ -991,7 +991,7 @@ function OthersBurstSteps({
                       </div>
                     }
                   >
-                    <span className={cn("min-w-0 flex-1 truncate font-mono text-[11px] text-foreground/75", HOVER_DIM)}>
+                    <span className={cn("min-w-0 flex-1 truncate font-mono text-[11.5px] text-text-secondary", HOVER_DIM)}>
                       {action.primary}
                     </span>
                   </Hint>
@@ -1005,7 +1005,7 @@ function OthersBurstSteps({
                         : c.status === "cancelled"
                           ? "text-warn"
                           : isRunning
-                            ? "text-clay"
+                            ? "text-accent-text"
                             : "text-muted-foreground",
                     )}
                     title={c.errorMessage ?? action.primary}
@@ -1025,11 +1025,11 @@ function OthersBurstSteps({
                 <Hint
                   content={<CallBreakdown call={c} metric="model" maxMs={maxDur} />}
                   className={BREAKDOWN_CARD_CLASS}
-                  openDelay={200}
+                  openDelay={HINT_DELAY_DATA}
                 >
                   <span
                     className={cn(
-                      "inline-block max-w-full truncate rounded bg-accent/70 px-1.5 py-0.5 font-mono text-[10px] text-foreground/90",
+                      "inline-block max-w-full truncate rounded bg-accent/70 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground",
                       HOVER_DIM,
                     )}
                     title={c.model}
@@ -1060,7 +1060,7 @@ function OthersBurstSteps({
                 content={<CallBreakdown call={c} metric="ttft" maxMs={maxDur} />}
                 className={BREAKDOWN_CARD_CLASS}
                 align="end"
-                openDelay={180}
+                openDelay={HINT_DELAY_DATA}
               >
                 <span className={cn("flex w-full justify-center", HOVER_DIM)}>
                   <TtftPill ms={c.ttftMs} />
@@ -1072,7 +1072,7 @@ function OthersBurstSteps({
                 content={<CallBreakdown call={c} metric="hit" maxMs={maxDur} />}
                 className={BREAKDOWN_CARD_CLASS}
                 align="end"
-                openDelay={180}
+                openDelay={HINT_DELAY_DATA}
               >
                 <span className={cn("flex w-full justify-center", HOVER_DIM)}>
                   <HitRatePill
@@ -1095,9 +1095,9 @@ function OthersBurstSteps({
                   content={<CallBreakdown call={c} metric="tokens" maxMs={maxDur} />}
                   className={BREAKDOWN_CARD_CLASS}
                   align="end"
-                  openDelay={180}
+                  openDelay={HINT_DELAY_DATA}
                 >
-                  <span className={cn("inline-flex justify-end font-mono text-[11.5px] tabular-nums", HOVER_DIM)}>
+                  <span className={cn("inline-flex justify-end tabular-nums", HOVER_DIM)}>
                     {fmtTokens(totalTokens)}
                   </span>
                 </Hint>
@@ -1115,7 +1115,7 @@ function OthersBurstSteps({
                   content={<CallBreakdown call={c} metric="speed" maxMs={maxDur} />}
                   className={BREAKDOWN_CARD_CLASS}
                   align="end"
-                  openDelay={160}
+                  openDelay={HINT_DELAY_DATA}
                 >
                   <div className={cn("flex flex-col items-end leading-tight", HOVER_DIM)}>
                     <span>{fmtSpeed(c.tokensPerSec)}</span>
@@ -1141,7 +1141,7 @@ function OthersBurstSteps({
                   content={<CallBreakdown call={c} metric="cost" maxMs={maxDur} />}
                   className={BREAKDOWN_CARD_CLASS}
                   align="end"
-                  openDelay={180}
+                  openDelay={HINT_DELAY_DATA}
                 >
                   <span className={cn("inline-flex justify-end", HOVER_DIM)}>
                     <SplitCost singleCost={c.cost} singleCurrency={c.currency} />
@@ -1151,21 +1151,17 @@ function OthersBurstSteps({
             </td>
             <td className={cn(TD_BASE, "text-center")}>
               {stepErrCount > 0 ? (
-                <span
-                  className={cn(
-                    "inline-flex items-center justify-center rounded-full bg-danger/10 px-2 py-px text-[11px] font-medium tabular-nums text-danger",
-                    HOVER_DIM,
-                  )}
+                <ErrorPill
+                  count={stepErrCount}
+                  className={HOVER_DIM}
                   title={
                     c.status === "error"
                       ? c.errorMessage ?? "外部调用失败"
                       : `本步工具报错 ${fmtNumber(stepToolErrors)} 次`
                   }
-                >
-                  {fmtNumber(stepErrCount)}
-                </span>
+                />
               ) : (
-                <EmptyDash className="opacity-65" />
+                <EmptyDash />
               )}
             </td>
           </tr>
@@ -1236,7 +1232,7 @@ export function OthersBurstRow({
           <div className="flex min-w-0 flex-col gap-0.5 overflow-hidden">
             <div className="flex min-w-0 items-center gap-1.5 overflow-hidden">
               <span className="inline-flex w-3 shrink-0 items-center text-muted-foreground">
-                {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                {expanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
               </span>
               <SourceDot source="others" active shape="ring" showTitle={false} className="shrink-0" />
               <span
@@ -1246,7 +1242,7 @@ export function OthersBurstRow({
                 {clientName}
               </span>
               <span
-                className={cn("min-w-0 flex-1 truncate text-[12.5px] font-semibold text-foreground", HOVER_DIM)}
+                className={cn("min-w-0 flex-1 truncate", TD_TITLE, HOVER_DIM)}
                 title={`${burst.client} · ${burst.title}\n${span} · ${fmtNumber(burst.calls)} 次调用${
                   running > 0 ? `\n${fmtNumber(running)} 条调用正在运行` : ""
                 }${
@@ -1292,7 +1288,7 @@ export function OthersBurstRow({
             </div>
             {running > 0 && (
               <div
-                className="flex min-w-0 items-center gap-1.5 pl-[18px] text-[10px] leading-none text-clay"
+                className="flex min-w-0 items-center gap-1.5 pl-[18px] text-[10px] leading-none text-accent-text"
                 title={`${fmtNumber(running)} 条调用正在运行`}
               >
                 <StatusDot kind="running" />
@@ -1313,11 +1309,11 @@ export function OthersBurstRow({
           <div className="flex min-w-0 items-center gap-1 overflow-hidden">
             <Hint
               className={BREAKDOWN_CARD_CLASS}
-              openDelay={200}
+              openDelay={HINT_DELAY_DATA}
               content={<BurstBreakdown burst={burst} metric="model" />}
             >
               <span className={cn("flex min-w-0 items-center gap-1", HOVER_DIM)}>
-                <span className="inline-block max-w-full truncate rounded bg-accent/70 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                <span className="inline-block max-w-full truncate rounded bg-accent/70 px-1.5 py-0.5 font-mono text-[10px] text-foreground/80">
                   {shortModelId(primaryModel)}
                 </span>
                 {otherModelCount > 0 && (
@@ -1339,7 +1335,7 @@ export function OthersBurstRow({
               content={<BurstBreakdown burst={burst} metric="ttft" />}
               className={BREAKDOWN_CARD_CLASS}
               align="end"
-              openDelay={180}
+              openDelay={HINT_DELAY_DATA}
             >
               <span className={cn("flex w-full justify-center", HOVER_DIM)}>
                 <TtftPill ms={burst.avgTtftMs} />
@@ -1357,7 +1353,7 @@ export function OthersBurstRow({
               content={<BurstBreakdown burst={burst} metric="hit" />}
               className={BREAKDOWN_CARD_CLASS}
               align="end"
-              openDelay={180}
+              openDelay={HINT_DELAY_DATA}
             >
               <span className={cn("flex w-full justify-center", HOVER_DIM)}>
                 <HitRatePill
@@ -1381,7 +1377,7 @@ export function OthersBurstRow({
               content={<BurstBreakdown burst={burst} metric="tokens" />}
               className={BREAKDOWN_CARD_CLASS}
               align="end"
-              openDelay={160}
+              openDelay={HINT_DELAY_DATA}
             >
               <div className={cn("flex w-full flex-col items-end gap-1", HOVER_DIM)}>
                 <OdometerTokens
@@ -1483,7 +1479,7 @@ export function OthersBurstRow({
               content={<BurstBreakdown burst={burst} metric="cost" />}
               className={BREAKDOWN_CARD_CLASS}
               align="end"
-              openDelay={180}
+              openDelay={HINT_DELAY_DATA}
             >
               <span className={cn("inline-flex justify-end", HOVER_DIM)}>
                 <SplitCost usd={burst.costUsd} cny={burst.costCny} primary={primaryCur} />
@@ -1496,20 +1492,18 @@ export function OthersBurstRow({
             <Hint
               className={BREAKDOWN_CARD_CLASS}
               align="end"
-              openDelay={160}
+              openDelay={HINT_DELAY_DATA}
               content={<BurstBreakdown burst={burst} metric="calls" />}
             >
               <div
                 className={cn("flex min-h-[38px] w-full cursor-default items-center justify-center", HOVER_DIM)}
                 onClick={(e) => e.stopPropagation()}
               >
-                <span className="inline-flex items-center justify-center rounded-full bg-danger/10 px-2 py-px text-[11px] font-medium tabular-nums text-danger">
-                  {fmtNumber(burst.errors)}
-                </span>
+                <ErrorPill count={burst.errors} />
               </div>
             </Hint>
           ) : (
-            <EmptyDash className="opacity-65" />
+            <EmptyDash />
           )}
         </td>
       </tr>

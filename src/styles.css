@@ -115,14 +115,46 @@ body {
   box-shadow: inset 1px 0 0 var(--band-line), inset -1px 0 0 var(--band-line), inset 0 -1px 0 var(--band-line);
 }
 
-/* 活跃时段浮层弹入与热力图逐格显现 */
-@keyframes heat-tip-in {
+/* 悬停卡 / 气泡统一方向感知入场（向下弹微落、向上弹微浮、侧向弹出微滑） */
+@keyframes cds-tip-from-top {
+  from { opacity: 0; transform: translateY(-4px) scale(0.97); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes cds-tip-from-bottom {
   from { opacity: 0; transform: translateY(4px) scale(0.97); }
-  to { opacity: 1; transform: translateY(0) scale(1); }
+  to { opacity: 1; transform: none; }
 }
+@keyframes cds-tip-from-left {
+  from { opacity: 0; transform: translateX(-4px) scale(0.97); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes cds-tip-from-right {
+  from { opacity: 0; transform: translateX(4px) scale(0.97); }
+  to { opacity: 1; transform: none; }
+}
+.cds-tip-in,
+.cds-tip-in[data-side="bottom"] {
+  animation: cds-tip-from-top var(--cds-dur-fast) var(--cds-ease-overshoot) both;
+}
+.cds-tip-in[data-side="top"],
 .heat-tip-in {
-  animation: heat-tip-in 180ms var(--cds-ease-overshoot) both;
+  animation: cds-tip-from-bottom var(--cds-dur-fast) var(--cds-ease-overshoot) both;
 }
+.cds-tip-in[data-side="right"] {
+  animation: cds-tip-from-left var(--cds-dur-fast) var(--cds-ease-overshoot) both;
+}
+.cds-tip-in[data-side="left"] {
+  animation: cds-tip-from-right var(--cds-dur-fast) var(--cds-ease-overshoot) both;
+}
+
+/* 跨源子任务行底色与悬停：用同色微加深替代 filter brightness */
+.subtask-cross-row {
+  background: color-mix(in srgb, var(--sub-color) 6%, transparent);
+}
+.subtask-cross-row:hover {
+  background: color-mix(in srgb, var(--sub-color) 11%, transparent);
+}
+
 @keyframes heat-bar-in {
   from { transform: scaleY(0.06); }
   to { transform: scaleY(1); }
@@ -141,15 +173,15 @@ body {
 }
 .heat-cell {
   transition:
-    transform 150ms var(--cds-ease-out-expo),
-    box-shadow 150ms var(--cds-ease-out-expo);
+    transform var(--cds-dur-fast) var(--cds-ease-out-expo),
+    box-shadow var(--cds-dur-fast) var(--cds-ease-out-expo);
 }
 @keyframes heat-cell-in {
   from { opacity: 0; }
   to { opacity: 1; }
 }
 .heat-cell-in {
-  animation: heat-cell-in 240ms var(--cds-ease-out-expo) backwards;
+  animation: heat-cell-in var(--cds-dur-base) var(--cds-ease-out-expo) backwards;
 }
 
 /* ==========================================================================
@@ -242,7 +274,7 @@ header[data-scrolled="true"] .header-hairline {
   will-change: transform;
   transition:
     transform 320ms var(--cds-spring-press),
-    background-color 220ms var(--cds-ease-out-expo),
+    background-color var(--cds-dur-base) var(--cds-ease-out-expo),
     opacity var(--cds-dur-fast) var(--cds-ease-out-expo);
 }
 
@@ -270,8 +302,8 @@ header[data-scrolled="true"] .header-hairline {
 
 .nav-label {
   transition:
-    opacity 140ms var(--cds-ease-out-expo),
-    transform 140ms var(--cds-ease-out-expo);
+    opacity var(--cds-dur-snap) var(--cds-ease-out-expo),
+    transform var(--cds-dur-snap) var(--cds-ease-out-expo);
 }
 [data-collapsed="true"] .nav-label {
   position: absolute;
@@ -309,7 +341,7 @@ header[data-scrolled="true"] .header-hairline {
   }
 }
 .title-swap {
-  animation: title-swap 200ms var(--cds-ease-out-expo);
+  animation: title-swap var(--cds-dur-base) var(--cds-ease-out-expo);
 }
 
 /* 细滚动条 */
@@ -422,7 +454,7 @@ header[data-scrolled="true"] .header-hairline {
   pointer-events: none;
   white-space: nowrap;
   z-index: 30;
-  animation: fly-to-tokens 620ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  animation: fly-to-tokens 620ms var(--cds-ease-out-expo) forwards;
   will-change: transform, opacity;
 }
 
@@ -432,7 +464,7 @@ header[data-scrolled="true"] .header-hairline {
   line-height: 1.25;
   vertical-align: middle;
   font-variant-numeric: tabular-nums;
-  transition: color 360ms ease;
+  transition: color var(--cds-dur-slow) var(--cds-ease-out-expo);
 }
 
 .odo-slot {
@@ -495,11 +527,14 @@ header[data-scrolled="true"] .header-hairline {
     background-clip: border-box;
   }
   .dot-live,
-  .delta-fly {
+  .delta-fly,
+  .others-pill-pulse {
     animation: none;
   }
   .cds-pop,
-  .cds-pop-side {
+  .cds-pop-side,
+  .cds-tip-in,
+  .heat-tip-in {
     animation: none;
   }
   .header-busy::after {

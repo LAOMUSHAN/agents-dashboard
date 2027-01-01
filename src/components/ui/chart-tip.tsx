@@ -23,18 +23,20 @@ export function ChartTip({
   return (
     <HintCard className="min-w-[140px]">
       {label != null && (
-        <div className="mb-1 text-[11px] font-semibold text-foreground">{fmtBucket(String(label))}</div>
+        <div className="mb-1 text-[10.5px] font-medium tracking-[0.04em] text-muted-foreground">
+          {fmtBucket(String(label))}
+        </div>
       )}
       <div className="flex flex-col gap-1">
         {rows.map((r) => (
-          <div key={r.key} className="flex items-center gap-2 text-xs">
+          <div key={r.key} className="flex items-center gap-2 text-[11px]">
             <span className="inline-block size-2 shrink-0 rounded-full" style={{ background: r.color }} />
             <span className="text-muted-foreground">{r.name}</span>
             <span className="ml-auto pl-3 font-medium tabular-nums text-foreground">{r.value}</span>
           </div>
         ))}
         {total != null && (
-          <div className="mt-1 flex items-center gap-2 border-t border-border/60 pt-1 text-xs">
+          <div className="mt-1 flex items-center gap-2 border-t border-border/60 pt-1 text-[11px]">
             <span className="text-muted-foreground">{totalLabel}</span>
             <span className="ml-auto font-semibold tabular-nums">{total}</span>
           </div>

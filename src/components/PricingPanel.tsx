@@ -1,4 +1,5 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { ChevronDown, ChevronRight, X } from "lucide-react";
 import type { DataScope, ModelStat, PeakWindow, PriceEntry, PricingConfig } from "../../shared/types";
 import { api, type Range } from "../api";
 import { fmtCostIn, fmtCostSplit, isCnyCurrency, moneyRate, setUsdCnyRate } from "../format";
@@ -8,13 +9,16 @@ import { Segmented } from "./ui/segmented";
 import { FilterToggle, SearchInput } from "./ui/search-input";
 import { Dropdown, type DropdownOption } from "./Dropdown";
 import {
+  EmptyDash,
   TABLE_BASE,
   TD_BASE,
+  TD_CODE,
   TD_NUM,
   THEAD_PLAIN,
   TH_BASE,
   TH_NUM,
   TR_ROW,
+  TableEmpty,
 } from "./ui/data-table";
 import { cn } from "@/lib/utils";
 
@@ -114,15 +118,15 @@ const estKey = (r: Row) =>
 /** 四项价格输入框:去掉箭头后再多留一位数字,「100.25」这类四位带小数也能整串显示 */
 /** 汇率输入框:与价格输入框同规格(w-16 容纳 7.15 这类汇率) */
 const RATE_INPUT =
-  "w-16 rounded-md border border-border bg-background px-1.5 py-1 text-right text-xs tabular-nums transition-colors focus:border-ring focus:outline-none " +
+  "w-16 rounded-md border border-border bg-background px-1.5 py-1 text-right text-[12px] tabular-nums transition-colors focus:border-ring focus:outline-none " +
   NO_SPINNER;
 
 const PRICE_INPUT =
-  "w-16 rounded-md border border-border bg-background px-1.5 py-1 text-right text-xs tabular-nums transition-colors focus:border-ring focus:outline-none disabled:opacity-40 " +
+  "w-16 rounded-md border border-border bg-background px-1.5 py-1 text-right text-[12px] tabular-nums transition-colors focus:border-ring focus:outline-none disabled:opacity-40 " +
   NO_SPINNER;
 
 const TIME_INPUT =
-  "w-[86px] rounded-md border border-border bg-background px-1.5 py-1 text-center text-xs tabular-nums transition-colors focus:border-ring focus:outline-none disabled:opacity-40";
+  "w-[86px] rounded-md border border-border bg-background px-1.5 py-1 text-center text-[12px] tabular-nums transition-colors focus:border-ring focus:outline-none disabled:opacity-40";
 
 const CELL = TD_NUM;
 
@@ -252,7 +256,7 @@ function ToggleBtn({
         className={cn(
           "w-16 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors",
           active
-            ? "border-clay/40 bg-clay-soft text-clay"
+            ? "border-clay/40 bg-clay-soft text-accent-text"
             : "border-border bg-background text-muted-foreground hover:bg-muted hover:text-foreground",
           disabled && "cursor-not-allowed opacity-40 hover:bg-transparent",
         )}
@@ -577,7 +581,7 @@ export function PricingPanel({
       actions={
         <div className="flex flex-wrap items-center gap-2.5">
           <Segmented value={scopeMode} options={scopeOptions} onChange={setScopeMode} />
-          <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
+          <label className="flex items-center gap-1.5 text-[12px] text-muted-foreground">
             汇率 1$ =
             <Hint
               className="w-[250px]"
@@ -649,14 +653,18 @@ export function PricingPanel({
                     )}
                     onClick={() => toggleExpand(r.modelId)}
                   >
-                    <td className={cn(TD_BASE, "max-w-48 truncate font-mono text-[11.5px]")} title={r.modelId}>
-                      <Hint
-                        className="w-[250px]"
-                        content={<HintText>点击展开/收起该模型的峰谷与长上下文设置</HintText>}
-                      >
-                        <span className="mr-1.5 inline-block text-muted-foreground">{open ? "▾" : "▸"}</span>
-                      </Hint>
-                      {r.modelId}
+                    <td className={cn(TD_BASE, "max-w-48 truncate", TD_CODE)} title={r.modelId}>
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <Hint
+                          className="w-[250px]"
+                          content={<HintText>点击展开/收起该模型的峰谷与长上下文设置</HintText>}
+                        >
+                          <span className="inline-flex w-3 shrink-0 items-center text-muted-foreground">
+                            {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                          </span>
+                        </Hint>
+                        <span className="min-w-0 truncate">{r.modelId}</span>
+                      </div>
                     </td>
                     <td className={cn(TD_BASE, "text-center")}>
                       <ToggleBtn
@@ -759,14 +767,14 @@ export function PricingPanel({
                       }
                     >
                       <td className={cn(CELL, "text-muted-foreground")}>
-                        {!r.modelId.trim() || r.exempt ? "—" : r.est == null ? "…" : fmtCostIn(r.est, r.currency)}
+                        {!r.modelId.trim() || r.exempt ? <EmptyDash /> : r.est == null ? "…" : fmtCostIn(r.est, r.currency)}
                       </td>
                     </Hint>
                   </tr>
                   {open && (
                     <tr className="bg-muted/25 [&>td]:border-b [&>td]:border-border/40">
                       <td colSpan={10} className="px-2 py-2">
-                        <div className="flex flex-col gap-2 pl-6 text-xs">
+                        <div className="flex flex-col gap-2 pl-6 text-[12px]">
                           <div className={cn("flex flex-wrap items-center gap-2", (!r.peakEnabled || r.exempt) && "opacity-50")}>
                             <span className="w-16 font-medium text-foreground">峰谷定价</span>
                             <label className="flex items-center gap-1.5 text-muted-foreground">
@@ -806,11 +814,13 @@ export function PricingPanel({
                                 />
                                 <Hint className="w-[180px]" content={<HintText>删除该时段</HintText>}>
                                   <button
-                                    className="rounded px-1 py-0.5 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-50"
+                                    type="button"
+                                    aria-label="删除该时段"
+                                    className="inline-flex size-5 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-50"
                                     disabled={!r.peakEnabled || r.exempt}
                                     onClick={() => setWindows(i, r.peakWindows.filter((_, j) => j !== wi))}
                                   >
-                                    ✕
+                                    <X size={11} />
                                   </button>
                                 </Hint>
                               </span>
@@ -844,7 +854,7 @@ export function PricingPanel({
                                 onBlur={commitOnBlur}
                                 onKeyDown={commitOnEnter}
                               />
-                              tokens 时,全部单价 ×
+                              Token 时，全部单价 ×
                               <input
                                 className={PRICE_INPUT}
                                 type="number"
@@ -867,20 +877,18 @@ export function PricingPanel({
               );
             })}
             {visibleEntries.length === 0 && !error && (
-              <tr>
-                <td colSpan={10} className="px-2 py-8 text-center text-[13px] text-muted-foreground">
-                  {search || onlyUnpriced
-                    ? "没有匹配当前筛选条件的模型"
-                    : "当前时间范围内没有使用过模型"}
-                </td>
-              </tr>
+              <TableEmpty colSpan={10}>
+                {search || onlyUnpriced
+                  ? "没有匹配当前筛选条件的模型"
+                  : "当前时间范围内没有使用过模型"}
+              </TableEmpty>
             )}
           </tbody>
           {rows.length > 0 && (
             <tfoot>
-              <tr className="text-[13px] font-medium">
+              <tr className="text-[12px] font-medium">
                 <td className="px-2 py-2 text-muted-foreground" colSpan={9}>
-                  合计(当前时间范围,按编辑中的价格)
+                  合计（当前时间范围，按编辑中的价格）
                 </td>
                 <Hint
                   align="end"
@@ -900,14 +908,14 @@ export function PricingPanel({
       </div>
       <div className="flex items-center gap-2 px-2 pt-3">
         <input
-          className="h-[30px] w-56 rounded-md border border-border bg-background px-2.5 text-xs text-foreground placeholder:text-muted-foreground/70 transition-colors focus:border-ring focus:outline-none"
-          placeholder="新增模型 ID,如 glm-5.3"
+          className="h-[30px] w-56 rounded-md border border-border bg-background px-2.5 text-[12px] text-foreground placeholder:text-muted-foreground/70 transition-colors focus:border-ring focus:outline-none"
+          placeholder="新增模型 ID，如 glm-5.3"
           value={newModel}
           onChange={(e) => setNewModel(e.target.value)}
         />
         <button
           type="button"
-          className="h-[30px] rounded-md border border-border bg-card px-2.5 text-xs font-medium transition-colors hover:bg-muted"
+          className="h-[30px] rounded-md border border-border bg-card px-2.5 text-[12px] font-medium transition-colors hover:bg-muted"
           onClick={() => {
             if (newModel.trim() && !rows.some((r) => r.modelId === newModel.trim())) {
               setRows([...rows, toRow(newModel.trim())]);
@@ -920,11 +928,11 @@ export function PricingPanel({
           添加
         </button>
       </div>
-      {error && <p className="px-2 pt-2 text-xs text-danger">{error}</p>}
+      {error && <p className="px-2 pt-2 text-[12px] text-danger">{error}</p>}
       <div className="flex items-center justify-end gap-3 px-2 pt-3">
         {dirty && <span className="text-[11px] text-warn">有未保存的单价改动</span>}
         <button
-          className="rounded-lg bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-50"
+          className="rounded-lg bg-primary px-3 py-1.5 text-[12px] font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-50"
           disabled={saving}
           onClick={() => void save()}
         >

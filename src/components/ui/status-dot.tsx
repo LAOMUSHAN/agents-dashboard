@@ -6,7 +6,7 @@ const TONES: Record<StatusKind, string> = {
   completed: "bg-success",
   error: "bg-danger",
   cancelled: "bg-muted-foreground/60",
-  running: "bg-clay animate-pulse",
+  running: "bg-clay dot-live",
 };
 
 /** CDS 6px 状态灯：表格行、会话分组头、错误卡片共用 */

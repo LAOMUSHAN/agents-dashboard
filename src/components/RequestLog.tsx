@@ -45,7 +45,7 @@ import { resolveTtftThresholds } from "../lib/ttftScale";
 import type { DrillTimeRange } from "@/lib/trendGranularity";
 import { CalendarClock, ChevronDown, ChevronRight, GitBranch, ScrollText, X } from "lucide-react";
 import { Panel } from "./ui/panel";
-import { Hint, HintText } from "./ui/hint";
+import { Hint, HintText, HINT_DELAY_DATA, HINT_DELAY_TEXT } from "./ui/hint";
 import { Segmented, type SegmentedOption } from "./ui/segmented";
 import { SearchInput } from "./ui/search-input";
 import { SourceDot, SourceDotStack } from "./SourceBadge";
@@ -53,7 +53,7 @@ import { BenchmarkTag } from "./ui/benchmark-tag";
 import { OthersPulsePill } from "./request-log/ActivityTicks";
 import { OthersBurstRow, OthersFilterStrip, othersClientColor } from "./request-log/OthersBurstRows";
 import { StatusDot, type StatusKind } from "./ui/status-dot";
-import { HitRatePill, StackBar, TtftPill } from "./ui/data-viz";
+import { ErrorPill, HitRatePill, StackBar, TtftPill } from "./ui/data-viz";
 import {
   OdometerTokens,
   ShimmerTitle,
@@ -68,14 +68,17 @@ import {
   SPEED_HINT,
   SortableTh,
   SplitCost,
+  SummaryStat,
   TABLE_BASE,
   TD_BASE,
   TD_NUM,
+  TD_TITLE,
   THEAD_STICKY,
   TH_BASE,
   TOKENS_HINT,
   TR_CHILD,
   TR_ROW,
+  TableEmpty,
 } from "./ui/data-table";
 import { useDebouncedValue } from "../hooks/useDebouncedValue";
 import {
@@ -357,7 +360,7 @@ function SubagentsHintCard({ info }: { info: LiveSessionStatus }) {
         <span className="text-[20px] font-semibold leading-none tabular-nums">{info.activeSubagents}</span>
         <span className="text-[11px] text-muted-foreground">个运行中</span>
         {info.liveTps >= 1 && (
-          <span className="ml-auto font-mono text-[11px] font-semibold text-clay tabular-nums">
+          <span className="ml-auto font-mono text-[11px] font-semibold text-accent-text tabular-nums">
             {fmtSpeed(info.liveTps)} tok/s
           </span>
         )}
@@ -1337,7 +1340,7 @@ function ErrorAttributionHintCard({
               )}
             </div>
           </td>
-          <td className="px-1 py-1 text-center text-[10px] text-foreground/55">—</td>
+          <td className="px-1 py-1 text-center text-[10px] text-muted-foreground">—</td>
           <td
             className={cn(
               "band-col px-1 py-1 text-center text-[11px] font-semibold tabular-nums text-foreground",
@@ -1346,7 +1349,7 @@ function ErrorAttributionHintCard({
           >
             {fmtNumber(agentTotal)}
           </td>
-          <td className="px-1 py-1 text-center text-[11px] tabular-nums text-foreground/55">
+          <td className="px-1 py-1 text-center text-[11px] tabular-nums text-muted-foreground">
             {pctOfGrand(agentTotal)}
           </td>
         </tr>
@@ -1376,7 +1379,7 @@ function ErrorAttributionHintCard({
                     className={cn(
                       "min-w-0 truncate",
                       r.mono ? "font-mono text-[10px]" : "text-[10.5px]",
-                      r.other ? "text-muted-foreground" : "text-foreground/75",
+                      r.other ? "text-muted-foreground" : "text-text-secondary",
                     )}
                     title={r.mono ? `${r.label} 工具报错` : r.label}
                   >
@@ -1390,7 +1393,7 @@ function ErrorAttributionHintCard({
               <td className="band-col px-1 py-[2.5px] text-center text-[10.5px] font-medium tabular-nums text-foreground">
                 {fmtNumber(r.count)}
               </td>
-              <td className="px-1 py-[2.5px] text-center text-[10px] tabular-nums text-foreground/55">
+              <td className="px-1 py-[2.5px] text-center text-[10px] tabular-nums text-muted-foreground">
                 {pctOfGrand(r.count)}
               </td>
             </tr>
@@ -1429,7 +1432,7 @@ function ErrorAttributionHintCard({
           {fmtNumber(grandTotal)}
         </span>
         <span className="text-[11px] text-muted-foreground">次报错</span>
-        <span className="ml-auto truncate text-[11px] tabular-nums text-foreground/75">{heroAux}</span>
+        <span className="ml-auto truncate text-[11px] tabular-nums text-text-secondary">{heroAux}</span>
       </div>
 
       {barGroups.length > 0 && <CompositionBar groups={barGroups} />}
@@ -1485,14 +1488,14 @@ function ErrorAttributionHintCard({
                 false,
               )}
             <tr>
-              <td className="border-t border-border/50 pt-1.5 text-[11px] font-medium text-foreground/70">
+              <td className="border-t border-border/50 pt-1.5 text-[11px] font-medium text-text-secondary">
                 合计
               </td>
               <td className="border-t border-border/50 pt-1.5" />
-              <td className="band-col band-bottom border-t border-border/50 px-1 py-1.5 text-center text-[11px] font-bold tabular-nums text-foreground">
+              <td className="band-col band-bottom border-t border-border/50 px-1 py-1.5 text-center text-[11px] font-semibold tabular-nums text-foreground">
                 {fmtNumber(grandTotal)}
               </td>
-              <td className="border-t border-border/50 px-1 py-1.5 text-center text-[11px] font-medium tabular-nums text-foreground/70">
+              <td className="border-t border-border/50 px-1 py-1.5 text-center text-[11px] font-medium tabular-nums text-text-secondary">
                 {grandTotal > 0 ? "100%" : "—"}
               </td>
             </tr>
@@ -1661,15 +1664,6 @@ function buildGroupTimeline(
 
   items.sort((a, b) => a.sortTime - b.sortTime);
   return items;
-}
-
-function SummaryStat({ label, value }: { label: string; value: string }) {
-  return (
-    <div className="flex min-w-0 items-baseline gap-1.5">
-      <span className="text-[10px] tracking-[0.06em] text-muted-foreground">{label}</span>
-      <span className="truncate text-[15px] font-semibold tabular-nums">{value}</span>
-    </div>
-  );
 }
 
 export function RequestLog({
@@ -2643,14 +2637,9 @@ export function RequestLog({
   }, [drillFilter, updateDrill]);
 
   const emptyState = (text: string, icon = false) => (
-    <tr>
-      <td colSpan={showTime ? 10 : 9} className="px-2 py-14">
-        <div className="flex flex-col items-center gap-2 text-[13px] text-muted-foreground">
-          {icon && <ScrollText size={18} className="opacity-50" />}
-          {text}
-        </div>
-      </td>
-    </tr>
+    <TableEmpty colSpan={showTime ? 10 : 9} icon={icon ? <ScrollText size={16} /> : undefined}>
+      {text}
+    </TableEmpty>
   );
 
   const firstPageTotals = query.data?.pages[0]?.totals;
@@ -2714,7 +2703,7 @@ export function RequestLog({
       {!isOthersView && activeThreads > 0 && (
         <Hint
           className="w-[230px]"
-          openDelay={180}
+          openDelay={HINT_DELAY_TEXT}
           content={
             <HintText title="运行中对话">
               {rangeExcludesNow
@@ -2730,7 +2719,7 @@ export function RequestLog({
               "inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-colors",
               statusTab === "running"
                 ? "bg-clay text-[var(--accent-contrast)]"
-                : "bg-clay/14 text-clay hover:bg-clay/20",
+                : "bg-clay/14 text-accent-text hover:bg-clay/20",
             )}
           >
             <span
@@ -2749,7 +2738,7 @@ export function RequestLog({
       )}
       {isOthersView && othersRunning > 0 && (
         <span
-          className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-clay/14 px-2.5 py-0.5 text-[11px] font-medium text-clay"
+          className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-clay/14 px-2.5 py-0.5 text-[11px] font-medium text-accent-text"
           title="外部调用页签中正在运行的调用"
         >
           <StatusDot kind="running" />
@@ -2810,7 +2799,7 @@ export function RequestLog({
               key={chip.key}
               data-drill-chip={chip.key}
               title={chip.title}
-              className="inline-flex h-7 items-center gap-1.5 rounded-full border border-clay/30 bg-clay/10 px-2.5 text-[11px] text-clay"
+              className="inline-flex h-7 items-center gap-1.5 rounded-full border border-clay/30 bg-clay/10 px-2.5 text-[11px] text-accent-text"
             >
               {chip.icon === "time" && <CalendarClock size={11} className="shrink-0 opacity-85" />}
               {chip.icon === "source" && chip.sourceId && (
@@ -2861,7 +2850,7 @@ export function RequestLog({
         <SummaryStat label="请求" value={fmtNumber(summaryStats.requests)} />
         <SummaryStat label={summaryStats.sessionsLabel} value={fmtNumber(summaryStats.sessions)} />
         <SummaryStat label="Tokens" value={fmtTokens(summaryStats.tokens)} />
-        <SummaryStat label="错误" value={fmtNumber(summaryStats.errors)} />
+        <SummaryStat label="报错" value={fmtNumber(summaryStats.errors)} />
         <span className="ml-auto hidden text-[11px] text-muted-foreground md:inline">
           {summaryStats.hintSubtitle}
         </span>
@@ -2947,11 +2936,9 @@ export function RequestLog({
               <SortableTh col="speed" activeCol={sort.key ?? ("" as RequestLogSortKey)} dir={sort.dir} onSort={toggleSort} hint={SPEED_HINT}>
                 速度
               </SortableTh>
-              <th className={cn(TH_BASE, "text-right")}>
-                <Hint content={FLOW_HINT}>
-                  <span>流速</span>
-                </Hint>
-              </th>
+              <SortableTh col="flow" activeCol={sort.key ?? ("" as RequestLogSortKey)} dir={sort.dir} onSort={toggleSort} hint={FLOW_HINT}>
+                流速
+              </SortableTh>
               <SortableTh col="cost" activeCol={sort.key ?? ("" as RequestLogSortKey)} dir={sort.dir} onSort={toggleSort}>
                 费用
               </SortableTh>
@@ -3157,7 +3144,7 @@ export function RequestLog({
                           <ShimmerTitle
                             active
                             liveTps={childLiveTps}
-                            className={cn("text-[11.5px] font-medium", HOVER_DIM)}
+                            className={cn("text-[11.5px] font-normal", HOVER_DIM)}
                             title={action.primary}
                           >
                             {action.primary}
@@ -3165,7 +3152,7 @@ export function RequestLog({
                         ) : action.toolHint && action.toolHint.length > 0 ? (
                           <Hint
                             className="w-[240px]"
-                            openDelay={220}
+                            openDelay={HINT_DELAY_DATA}
                             content={
                               <div>
                                 <div className="text-[10px] font-medium text-muted-foreground">
@@ -3201,7 +3188,7 @@ export function RequestLog({
                           >
                             <span
                               className={cn(
-                                "min-w-0 flex-1 truncate text-[11px] text-foreground/75",
+                                "min-w-0 flex-1 truncate text-[11.5px] text-text-secondary",
                                 HOVER_DIM,
                                 action.isMono && "font-mono",
                               )}
@@ -3246,7 +3233,7 @@ export function RequestLog({
                     <td className={cn(TD_BASE, "max-w-0")}>
                       <div className={cn("flex min-w-0 items-center gap-1.5", HOVER_DIM)}>
                         <span
-                          className="inline-block max-w-full truncate rounded bg-accent/70 px-1.5 py-0.5 font-mono text-[10px] text-foreground/90"
+                          className="inline-block max-w-full truncate rounded bg-accent/70 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground/85"
                           title={r.modelId}
                         >
                           {shortModelId(r.modelId)}
@@ -3261,7 +3248,7 @@ export function RequestLog({
                                 : modelMeta.tone === "warn"
                                   ? "text-warn"
                                   : modelMeta.tone === "live"
-                                    ? "text-clay"
+                                    ? "text-accent-text"
                                     : "text-muted-foreground",
                             )}
                           >
@@ -3284,7 +3271,7 @@ export function RequestLog({
                         }
                         className={BREAKDOWN_CARD_CLASS}
                         align="end"
-                        openDelay={180}
+                        openDelay={HINT_DELAY_DATA}
                       >
                         <span className={cn("flex w-full justify-center", HOVER_DIM)}>
                           <TtftPill ms={r.timeToFirstTokenMs} />
@@ -3293,7 +3280,7 @@ export function RequestLog({
                     </td>
                     <td className={cn(TD_BASE, "text-center")}>
                       {rowRunning && r.inputTokens === 0 ? (
-                        <EmptyDash className="text-[11px]" />
+                        <EmptyDash />
                       ) : (
                         <Hint
                           content={
@@ -3301,7 +3288,7 @@ export function RequestLog({
                           }
                           className={BREAKDOWN_CARD_CLASS}
                           align="end"
-                          openDelay={180}
+                          openDelay={HINT_DELAY_DATA}
                         >
                           <span className={cn("flex w-full justify-center", HOVER_DIM)}>
                             <HitRatePill
@@ -3323,7 +3310,7 @@ export function RequestLog({
                           }
                           className={BREAKDOWN_CARD_CLASS}
                           align="end"
-                          openDelay={180}
+                          openDelay={HINT_DELAY_DATA}
                         >
                           <span className={cn("inline-flex justify-end", HOVER_DIM)}>
                             <OdometerTokens
@@ -3405,11 +3392,9 @@ export function RequestLog({
                     </td>
                     <td className={cn(TD_BASE, "text-center")}>
                       {stepErrCount > 0 ? (
-                        <span
-                          className={cn(
-                            "inline-flex items-center justify-center rounded-full bg-danger/10 px-2 py-px text-[11px] font-medium tabular-nums text-danger",
-                            HOVER_DIM,
-                          )}
+                        <ErrorPill
+                          count={stepErrCount}
+                          className={HOVER_DIM}
                           title={
                             r.status === "error" && stepToolErrors > 0
                               ? `模型失败 ${fmtNumber(stepCalls)} 次、工具报错 ${fmtNumber(stepToolErrors)} 次`
@@ -3417,11 +3402,9 @@ export function RequestLog({
                                 ? r.errorMessage ?? "模型请求失败"
                                 : `本步工具报错 ${fmtNumber(stepToolErrors)} 次`
                           }
-                        >
-                          {fmtNumber(stepErrCount)}
-                        </span>
+                        />
                       ) : (
-                        <EmptyDash className="opacity-65" />
+                        <EmptyDash />
                       )}
                     </td>
                   </tr>
@@ -3444,7 +3427,7 @@ export function RequestLog({
                     <td className={cn(TD_BASE, "max-w-0")} style={liveBorderStyle}>
                       <div className="flex min-w-0 items-center gap-1.5">
                         <span className="inline-flex w-3 shrink-0 items-center text-muted-foreground">
-                          {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                          {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
                         </span>
                         {(isMultiAgentRow || showSourceDot || isLive) && (
                           <SourceDotStack
@@ -3459,7 +3442,7 @@ export function RequestLog({
                         <ShimmerTitle
                           active={isLive}
                           liveTps={liveTps}
-                          className={cn("text-[12.5px] font-semibold", HOVER_DIM)}
+                          className={cn(TD_TITLE, HOVER_DIM)}
                           title={
                             g.title
                               ? `${g.title}${g.project ? `\n项目：${g.project}` : ""}${
@@ -3521,7 +3504,7 @@ export function RequestLog({
                         {subActiveCount > 0 && subLiveInfo && (
                           <Hint
                             className="w-[316px]"
-                            openDelay={140}
+                            openDelay={HINT_DELAY_DATA}
                             content={<SubagentsHintCard info={subLiveInfo} />}
                           >
                             <span
@@ -3530,7 +3513,7 @@ export function RequestLog({
                                 if (isSingleSourceScope) onSwitchToAllCollab?.(g.sessionId);
                               }}
                               className={cn(
-                                "inline-flex shrink-0 items-center gap-0.5 rounded-full bg-clay/14 px-1.5 py-px font-mono text-[10px] font-medium text-clay tabular-nums",
+                                "inline-flex shrink-0 items-center gap-0.5 rounded-full bg-clay/14 px-1.5 py-px font-mono text-[10px] font-medium text-accent-text tabular-nums",
                                 isSingleSourceScope && "cursor-pointer",
                               )}
                             >
@@ -3581,11 +3564,11 @@ export function RequestLog({
                         {primaryModel && (
                           <Hint
                             className={BREAKDOWN_CARD_CLASS}
-                            openDelay={200}
+                            openDelay={HINT_DELAY_DATA}
                             content={<GroupBreakdown g={g} metric="model" />}
                           >
                             <span className={cn("flex min-w-0 items-center gap-1", HOVER_DIM)}>
-                              <span className="inline-block max-w-full truncate rounded bg-accent/70 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                              <span className="inline-block max-w-full truncate rounded bg-accent/70 px-1.5 py-0.5 font-mono text-[10px] text-foreground/80">
                                 {shortModelId(primaryModel.modelId)}
                               </span>
                               {s.modelUsage.otherCount > 0 && (
@@ -3610,7 +3593,7 @@ export function RequestLog({
                         }
                         className={BREAKDOWN_CARD_CLASS}
                         align="end"
-                        openDelay={180}
+                        openDelay={HINT_DELAY_DATA}
                       >
                         <span className={cn("flex w-full justify-center", HOVER_DIM)}>
                           <TtftPill ms={s.ttft} thresholds={convTtftThresholds} />
@@ -3621,7 +3604,7 @@ export function RequestLog({
                       <Hint
                         className={BREAKDOWN_CARD_CLASS}
                         align="end"
-                        openDelay={180}
+                        openDelay={HINT_DELAY_DATA}
                         content={<GroupBreakdown g={g} metric="hit" />}
                       >
                         <span className={cn("flex w-full justify-center", HOVER_DIM)}>
@@ -3725,7 +3708,7 @@ export function RequestLog({
                       <Hint
                         className={BREAKDOWN_CARD_CLASS}
                         align="end"
-                        openDelay={180}
+                        openDelay={HINT_DELAY_DATA}
                         content={<GroupBreakdown g={g} metric="cost" />}
                       >
                         <span className={cn("inline-flex justify-end", HOVER_DIM)}>
@@ -3738,7 +3721,7 @@ export function RequestLog({
                         <Hint
                           className={cn(BREAKDOWN_CARD_CLASS, "w-[348px]")}
                           align="end"
-                          openDelay={120}
+                          openDelay={HINT_DELAY_DATA}
                           content={
                             <ErrorAttributionHintCard
                               mainSource={g.source}
@@ -3760,13 +3743,11 @@ export function RequestLog({
                             className={cn("flex min-h-[38px] w-full cursor-default items-center justify-center", HOVER_DIM)}
                             onClick={(e) => e.stopPropagation()}
                           >
-                            <span className="inline-flex items-center justify-center rounded-full bg-danger/10 px-2 py-px text-[11px] font-medium tabular-nums text-danger">
-                              {fmtNumber(rowErrorCount)}
-                            </span>
+                            <ErrorPill count={rowErrorCount} />
                           </div>
                         </Hint>
                       ) : (
-                        <EmptyDash className="opacity-65" />
+                        <EmptyDash />
                       )}
                     </td>
                   </tr>
@@ -3805,13 +3786,11 @@ export function RequestLog({
                             className={cn(
                               TR_CHILD,
                               canExpandSub && "cursor-pointer",
-                              item.isCrossSource ? "hover:brightness-105" : "bg-accent/15 hover:bg-accent/25",
+                              item.isCrossSource ? "subtask-cross-row" : "bg-accent/15 hover:bg-accent/25",
                             )}
                             style={
                               item.isCrossSource
-                                ? {
-                                    background: `color-mix(in srgb, ${subColor} 6%, transparent)`,
-                                  }
+                                ? ({ "--sub-color": subColor } as CSSProperties)
                                 : undefined
                             }
                             onClick={canExpandSub ? () => toggleSubtask(item.key) : undefined}
@@ -3899,14 +3878,14 @@ export function RequestLog({
                                   <ShimmerTitle
                                     active
                                     liveTps={subLiveTps}
-                                    className={cn("text-[11.5px] font-medium", HOVER_DIM)}
+                                    className={cn("text-[11.5px] font-medium text-foreground/80", HOVER_DIM)}
                                     title={item.title}
                                   >
                                     {item.title}
                                   </ShimmerTitle>
                                 ) : (
                                   <span
-                                    className={cn("min-w-0 flex-1 truncate text-[11.5px] text-foreground/85", HOVER_DIM)}
+                                    className={cn("min-w-0 flex-1 truncate text-[11.5px] font-medium text-foreground/80", HOVER_DIM)}
                                     title={item.title}
                                   >
                                     {item.title}
@@ -3917,7 +3896,7 @@ export function RequestLog({
                                     content={<SubtaskBreakdown rows={item.rows} source={item.source} metric="calls" />}
                                     className={BREAKDOWN_CARD_CLASS}
                                     align="end"
-                                    openDelay={180}
+                                    openDelay={HINT_DELAY_DATA}
                                   >
                                     <span
                                       style={
@@ -3954,10 +3933,10 @@ export function RequestLog({
                                 <Hint
                                   content={<SubtaskBreakdown rows={item.rows} source={item.source} metric="model" />}
                                   className={BREAKDOWN_CARD_CLASS}
-                                  openDelay={200}
+                                  openDelay={HINT_DELAY_DATA}
                                 >
                                   <div className={cn("flex min-w-0 items-center gap-1", HOVER_DIM)}>
-                                    <span className="inline-block max-w-full truncate rounded bg-accent/70 px-1.5 py-0.5 font-mono text-[10px] text-foreground/85">
+                                    <span className="inline-block max-w-full truncate rounded bg-accent/70 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
                                       {shortModelId(item.stats.modelUsage.primary.modelId)}
                                     </span>
                                     {item.stats.modelUsage.otherCount > 0 && (
@@ -3970,7 +3949,7 @@ export function RequestLog({
                               ) : subLivePhaseText ? (
                                 <span
                                   className={cn("font-mono text-[10px]", HOVER_DIM)}
-                                  style={{ color: subMeta?.textVar ?? "var(--cds-clay)" }}
+                                  style={{ color: subMeta?.textVar ?? "var(--accent-text)" }}
                                 >
                                   {subLivePhaseText}
                                 </span>
@@ -3991,7 +3970,7 @@ export function RequestLog({
                                   }
                                   className={BREAKDOWN_CARD_CLASS}
                                   align="end"
-                                  openDelay={180}
+                                  openDelay={HINT_DELAY_DATA}
                                 >
                                   <span className={cn("flex w-full justify-center", HOVER_DIM)}>
                                     <TtftPill ms={item.stats.ttft} />
@@ -4007,7 +3986,7 @@ export function RequestLog({
                                   content={<SubtaskBreakdown rows={item.rows} source={item.source} metric="hit" />}
                                   className={BREAKDOWN_CARD_CLASS}
                                   align="end"
-                                  openDelay={180}
+                                  openDelay={HINT_DELAY_DATA}
                                 >
                                   <span className={cn("flex w-full justify-center", HOVER_DIM)}>
                                     <HitRatePill
@@ -4018,7 +3997,7 @@ export function RequestLog({
                                   </span>
                                 </Hint>
                               ) : (
-                                <EmptyDash className="text-[11px]" />
+                                <EmptyDash />
                               )}
                             </td>
                             <td ref={setTokenCellRef(subCellKey)} className={TD_NUM}>
@@ -4027,7 +4006,7 @@ export function RequestLog({
                                   content={<SubtaskBreakdown rows={item.rows} source={item.source} metric="tokens" />}
                                   className={BREAKDOWN_CARD_CLASS}
                                   align="end"
-                                  openDelay={180}
+                                  openDelay={HINT_DELAY_DATA}
                                 >
                                   <span className={cn("inline-flex justify-end", HOVER_DIM)}>
                                     <OdometerTokens
@@ -4112,7 +4091,7 @@ export function RequestLog({
                                   content={<SubtaskBreakdown rows={item.rows} source={item.source} metric="cost" />}
                                   className={BREAKDOWN_CARD_CLASS}
                                   align="end"
-                                  openDelay={180}
+                                  openDelay={HINT_DELAY_DATA}
                                 >
                                   <span className={cn("inline-flex justify-end", HOVER_DIM)}>
                                     <SplitCost
@@ -4128,27 +4107,19 @@ export function RequestLog({
                             </td>
                             <td className={cn(TD_BASE, "text-center")}>
                               {item.stats.errors + item.toolErrors > 0 ? (
-                                <span
-                                  className={cn(
-                                    "inline-flex items-center justify-center rounded-full bg-danger/10 px-2 py-px text-[11px] font-medium tabular-nums text-danger",
-                                    HOVER_DIM,
-                                  )}
+                                <ErrorPill
+                                  count={item.stats.errors + item.toolErrors}
+                                  className={HOVER_DIM}
                                   title={`该子智能体内部失败模型请求 ${item.stats.errors} 条、失败工具调用 ${item.toolErrors} 次`}
-                                >
-                                  {fmtNumber(item.stats.errors + item.toolErrors)}
-                                </span>
+                                />
                               ) : subWorkerFailed && subOutcome ? (
-                                <span
-                                  className={cn(
-                                    "inline-flex items-center justify-center rounded-full bg-danger/10 px-2 py-px text-[10.5px] font-medium text-danger",
-                                    HOVER_DIM,
-                                  )}
+                                <ErrorPill
+                                  label="失败"
+                                  className={cn("text-[10.5px]", HOVER_DIM)}
                                   title={`Worker 失败：${workerFailureLabel(subOutcome)}`}
-                                >
-                                  失败
-                                </span>
+                                />
                               ) : (
-                                <EmptyDash className="opacity-65" />
+                                <EmptyDash />
                               )}
                             </td>
                           </tr>
@@ -4180,7 +4151,7 @@ export function RequestLog({
                                     <ShimmerTitle
                                       active
                                       liveTps={subLiveTps}
-                                      className="text-[11.5px] font-medium"
+                                      className="text-[11.5px] font-normal"
                                     >
                                       {item.liveSub.phase === "tool"
                                         ? item.liveSub.toolName
@@ -4196,13 +4167,13 @@ export function RequestLog({
                                 <td className={TD_BASE}>
                                   <span
                                     className="font-mono text-[10px]"
-                                    style={{ color: subMeta?.textVar ?? "var(--cds-clay)" }}
+                                    style={{ color: subMeta?.textVar ?? "var(--accent-text)" }}
                                   >
                                     {subLivePhaseText ?? "运行中"}
                                   </span>
                                 </td>
                                 <td className={cn(TD_BASE, "text-center")}><EmptyDash /></td>
-                                <td className={cn(TD_BASE, "text-center")}><EmptyDash className="text-[11px]" /></td>
+                                <td className={cn(TD_BASE, "text-center")}><EmptyDash /></td>
                                 <td className={TD_NUM}><EmptyDash /></td>
                                 <td className={TD_NUM}>
                                   <div className="flex flex-col items-end leading-tight">
@@ -4218,7 +4189,7 @@ export function RequestLog({
                                 </td>
                                 <td className={TD_NUM}><EmptyDash /></td>
                                 <td className={TD_NUM}><EmptyDash /></td>
-                                <td className={cn(TD_BASE, "text-center")}><EmptyDash className="opacity-65" /></td>
+                                <td className={cn(TD_BASE, "text-center")}><EmptyDash /></td>
                               </tr>
                             )}
                         </Fragment>
@@ -4248,7 +4219,7 @@ export function RequestLog({
                             <ShimmerTitle
                               active
                               liveTps={0}
-                              className="text-[11.5px] font-medium"
+                              className="text-[11.5px] font-normal"
                               title={
                                 liveInfo.mainPhase === "tool"
                                   ? liveInfo.mainToolName
@@ -4271,7 +4242,7 @@ export function RequestLog({
                           </td>
                         )}
                         <td className={TD_BASE}>
-                          <span className="font-mono text-[10px] text-clay">
+                          <span className="font-mono text-[10px] text-accent-text">
                             {liveInfo.mainPhase === "tool" ? "执行工具" : "思考等待"}
                           </span>
                         </td>
@@ -4279,7 +4250,7 @@ export function RequestLog({
                           <EmptyDash />
                         </td>
                         <td className={cn(TD_BASE, "text-center")}>
-                          <EmptyDash className="text-[11px]" />
+                          <EmptyDash />
                         </td>
                         <td className={TD_NUM}>
                           <EmptyDash />
@@ -4303,7 +4274,7 @@ export function RequestLog({
                           <EmptyDash />
                         </td>
                         <td className={cn(TD_BASE, "text-center")}>
-                          <EmptyDash className="opacity-65" />
+                          <EmptyDash />
                         </td>
                       </tr>
                     )}

@@ -163,13 +163,13 @@ export function ModelPricingHintCard({
 
     const priceRow = (label: string, vals: number[], base: boolean) => (
       <tr key={label}>
-        <td className="whitespace-nowrap py-1 pl-0 text-left text-[10.5px] text-foreground/75">{label}</td>
+        <td className="whitespace-nowrap py-1 pl-0 text-left text-[10.5px] text-text-secondary">{label}</td>
         {vals.map((v, i) => (
           <td
             key={i}
             className={cn(
               "py-1 text-center text-[12px] font-semibold tabular-nums",
-              base ? "text-foreground" : "text-foreground/85",
+              base ? "text-foreground" : "text-foreground/90",
             )}
           >
             {fmtPriceWithCcy(v, cny)}
@@ -421,7 +421,7 @@ export function ModelPricingHintCard({
               e.stopPropagation();
               onOpenPricing(editTargetId);
             }}
-            className="text-[10px] font-medium text-clay underline decoration-clay/40 underline-offset-2 transition-colors hover:text-clay-hover hover:underline"
+            className="text-[10px] font-medium text-accent-text underline decoration-clay/40 underline-offset-2 transition-colors hover:text-clay-hover hover:underline"
           >
             {primary.status === "unpriced" ? `去设置页为「${editTargetId}」配置单价 →` : "在设置页修改定价 →"}
           </button>

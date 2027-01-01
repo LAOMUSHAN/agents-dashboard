@@ -1,6 +1,6 @@
 import type { AgentStat } from "../../shared/types";
 import { fmtNumber, fmtSpeed, fmtTokens } from "../format";
-import { TtftPill } from "./ui/data-viz";
+import { ErrorPill, TtftPill } from "./ui/data-viz";
 import { Panel } from "./ui/panel";
 import { StatBadge } from "./ui/stat-badge";
 import { SourceBadge } from "./SourceBadge";
@@ -8,11 +8,13 @@ import {
   EmptyDash,
   TABLE_BASE,
   TD_BASE,
+  TD_CODE,
   TD_NUM,
   THEAD_PLAIN,
   TH_BASE,
   TH_NUM,
   TR_ROW,
+  TableEmpty,
 } from "./ui/data-table";
 import { cn } from "@/lib/utils";
 
@@ -46,8 +48,8 @@ export function AgentStatsPanel({ stats }: { stats: AgentStat[] }) {
               <th className={TH_NUM}>缓存读</th>
               <th className={TH_NUM}>总速度</th>
               <th className={TH_NUM}>解码速度</th>
-              <th className={TH_NUM}>首字</th>
-              <th className={TH_NUM}>错误</th>
+              <th className={cn(TH_BASE, "text-center")}>首字</th>
+              <th className={cn(TH_BASE, "text-center")}>报错</th>
             </tr>
           </thead>
           <tbody>
@@ -59,7 +61,7 @@ export function AgentStatsPanel({ stats }: { stats: AgentStat[] }) {
                     className="absolute inset-y-1 left-2 rounded-sm bg-clay-soft"
                     style={{ width: `${maxRequests ? (a.requests / maxRequests) * 92 : 0}%` }}
                   />
-                  <span className={cn("relative font-mono text-[11.5px]", isMain(a.agent) && "font-semibold")}>
+                  <span className={cn("relative", TD_CODE, isMain(a.agent) && "font-medium")}>
                     {agentLabel(a.agent)}
                   </span>
                   <SourceBadge source={a.source} className="relative ml-1.5" />
@@ -72,21 +74,15 @@ export function AgentStatsPanel({ stats }: { stats: AgentStat[] }) {
                 <td className={cn(TD_NUM, "text-muted-foreground")}>{fmtTokens(a.cacheReadTokens)}</td>
                 <td className={TD_NUM}>{fmtSpeed(a.tokensPerSec)}</td>
                 <td className={TD_NUM}>{fmtSpeed(a.decodeTokensPerSec)}</td>
-                <td className={TD_NUM}>
+                <td className={cn(TD_BASE, "text-center")}>
                   <TtftPill ms={a.avgTtftMs} />
                 </td>
-                <td className={TD_NUM}>
-                  {a.errors ? <StatBadge tone="err">{fmtNumber(a.errors)}</StatBadge> : <EmptyDash />}
+                <td className={cn(TD_BASE, "text-center")}>
+                  {a.errors ? <ErrorPill count={a.errors} /> : <EmptyDash />}
                 </td>
               </tr>
             ))}
-            {stats.length === 0 && (
-              <tr>
-                <td colSpan={10} className="px-2 py-8 text-center text-[13px] text-muted-foreground">
-                  该时间范围内没有数据
-                </td>
-              </tr>
-            )}
+            {stats.length === 0 && <TableEmpty colSpan={10}>该时间范围内没有数据</TableEmpty>}
           </tbody>
         </table>
       </div>
