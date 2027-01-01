@@ -2,12 +2,12 @@ import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type 
 import { fmtTokens } from "@/format";
 import { cn } from "@/lib/utils";
 
-/** 28px 垂直细光柱 + 左右各 24px 静默缓冲 = 76px 额外行程 */
-const SHIMMER_EXTRA_PX = 76;
+/** 柔光带一次完整扫过行程：裁剪盒 translateX(-50%) → translateX(125%) = 1.75 × 文字宽 */
+const SHIMMER_TRAVEL_MULT = 1.75;
 
 /**
- * 实时吞吐（tok/s）→ 垂直细光柱物理流速（px/s）：
- * - 思考 / 首字等待 / L2 宽限期（≤5 tok/s）：22 px/s 极缓扫过
+ * 实时吞吐（tok/s）→ 扫光物理流速（px/s）：
+ * - 思考 / 首字等待 / L2 宽限期（≤5 tok/s）：22 px/s 极缓
  * - 标准单路（110 tok/s）：~64 px/s
  * - 3 子智能体并发汇总（352 tok/s）：~112 px/s
  */
@@ -17,10 +17,10 @@ export function shimmerSpeedPxPerSec(tps: number): number {
   return Number((28 + norm * 96).toFixed(1));
 }
 
-export function shimmerDurationSec(tps: number, widthPx = 200): number {
-  const pxPerSec = shimmerSpeedPxPerSec(tps);
-  const w = Math.max(60, widthPx || 200);
-  return Number(((w + SHIMMER_EXTRA_PX) / pxPerSec).toFixed(2));
+/** 按文字实际宽度与实时吞吐换算扫光周期，保证不同长度标题在同一流速下扫光物理速度一致 */
+export function shimmerSweepDurationSec(tps: number, widthPx = 200): number {
+  const travel = Math.max(40, widthPx || 200) * SHIMMER_TRAVEL_MULT;
+  return Number((travel / shimmerSpeedPxPerSec(tps)).toFixed(2));
 }
 
 export function liveDotDurationSec(tps: number): number {
@@ -30,11 +30,11 @@ export function liveDotDurationSec(tps: number): number {
 }
 
 /**
- * 带垂直细光柱扫光的标题文本：
- * 内层 span 仅包裹文字自身宽度（inline-block max-w-full truncate），
- * 配合 ResizeObserver 实测文字像素宽度，确保：
- * 1. 所有对话光柱同宽（28px 垂直不倾斜）；
- * 2. 相同 tok/s 下，长短标题的光柱物理流速完全一致。
+ * 带柔光带扫光的标题文本（仿 Codex 思考扫光的柔光遮罩渲染）：
+ * - 基底文字走正常渲染，保留 ClearType 亚像素抗锯齿；
+ * - 叠加层是一份同文案的高亮文字，套在带渐变遮罩的裁剪盒里；
+ *   裁剪盒与高亮文字反向位移（合成后文字始终与基底重合），柔光带连续扫过；
+ * - 周期 = 行程（1.75 × 实测文字宽）÷ 实时吞吐换算的 px/s，短标题不会因此变慢。
  */
 export function ShimmerTitle({
   active,
@@ -67,19 +67,30 @@ export function ShimmerTitle({
   }, [active, children]);
 
   const style: CSSProperties | undefined = active
-    ? ({ "--shimmer-dur": `${shimmerDurationSec(liveTps, widthPx)}s` } as CSSProperties)
+    ? ({ "--shimmer-dur": `${shimmerSweepDurationSec(liveTps, widthPx)}s` } as CSSProperties)
     : undefined;
 
   return (
     <span className="flex min-w-0 flex-1 items-center">
-      <span
-        ref={spanRef}
-        data-req-title
-        title={title}
-        style={style}
-        className={cn("inline-block max-w-full truncate", active && "title-shimmer", className)}
-      >
-        {children}
+      <span style={style} className={cn("relative inline-block max-w-full min-w-0 align-top", className)}>
+        <span
+          ref={spanRef}
+          data-req-title
+          title={title}
+          className={cn("block max-w-full truncate", active && "title-live-base")}
+        >
+          {children}
+        </span>
+        {active && (
+          <span
+            aria-hidden
+            className="title-shimmer-sweep pointer-events-none absolute inset-y-0 left-0 w-full overflow-hidden select-none"
+          >
+            <span className="title-shimmer-highlight block w-full overflow-hidden truncate">
+              {children}
+            </span>
+          </span>
+        )}
       </span>
     </span>
   );

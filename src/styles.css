@@ -383,37 +383,58 @@ header[data-scrolled="true"] .header-hairline {
 
 /* ==========================================================================
    请求日志实时动效：
-   1) 垂直 28px 细光柱左→右扫光（不倾斜、全对话等宽、速度由实时吞吐驱动）
+   1) 运行中标题柔光带扫光（仿 Codex 柔光遮罩；速度按实时吞吐换算为像素/秒，与标题长短无关）
    2) 来源圆点纯透明度呼吸（不动尺寸、绝不晃动）
    3) 刷新增量 +Δtoken 从速度列向左淡出汇入 Tokens 列
    4) 密码锁式向下滚轮（9→0 自上而下排列，增加时向下滚位）
    ========================================================================== */
-@keyframes text-shimmer-ltr {
+/* 运行中标题基底：走正常文字渲染（保留 ClearType 亚像素抗锯齿），只负责显示文字 */
+.title-live-base {
+  color: var(--shimmer-base);
+}
+
+/* 扫光叠加层（仿 Codex thinkingShimmer 的柔光遮罩）：
+   - 裁剪盒与高亮文字反向位移（合成后高亮文字始终与基底文字重合），让柔光带扫过文字；
+   - 柔光带由裁剪盒上的渐变遮罩形成：0→20% 渐显、20%→30% 实心、30%→50% 渐隐，宽度随文字自适应；
+   - 动画时长由 --shimmer-dur 注入：扫过行程（1.75 × 文字宽）÷ 实时吞吐换算的 px/s，
+     保证同样流速下长短标题的扫光物理速度一致。 */
+.title-shimmer-sweep {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 100%;
+  overflow: hidden;
+  pointer-events: none;
+  transform: translateX(-50%);
+  -webkit-mask-image: linear-gradient(90deg, transparent 0%, #000 20% 30%, transparent 50% 100%);
+  mask-image: linear-gradient(90deg, transparent 0%, #000 20% 30%, transparent 50% 100%);
+  animation: title-shimmer-sweep var(--shimmer-dur, 4s) linear infinite;
+}
+
+.title-shimmer-highlight {
+  display: block;
+  width: 100%;
+  overflow: hidden;
+  color: var(--shimmer-highlight);
+  transform: translateX(50%);
+  animation: title-shimmer-highlight var(--shimmer-dur, 4s) linear infinite;
+}
+
+@keyframes title-shimmer-sweep {
   0% {
-    background-position: calc(0% - 52px) 0, 0 0;
+    transform: translateX(-50%);
   }
   100% {
-    background-position: calc(100% + 52px) 0, 0 0;
+    transform: translateX(125%);
   }
 }
 
-.title-shimmer {
-  background-image:
-    linear-gradient(
-      90deg,
-      var(--shimmer-peak-0) 0%,
-      var(--shimmer-peak-mid) 28%,
-      var(--shimmer-peak) 50%,
-      var(--shimmer-peak-mid) 72%,
-      var(--shimmer-peak-0) 100%
-    ),
-    linear-gradient(var(--shimmer-base), var(--shimmer-base));
-  background-size: 28px 100%, 100% 100%;
-  background-repeat: no-repeat, no-repeat;
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent !important;
-  animation: text-shimmer-ltr var(--shimmer-dur, 4s) linear infinite;
+@keyframes title-shimmer-highlight {
+  0% {
+    transform: translateX(50%);
+  }
+  100% {
+    transform: translateX(-125%);
+  }
 }
 
 @keyframes dot-breathe {
@@ -519,12 +540,8 @@ header[data-scrolled="true"] .header-hairline {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .title-shimmer {
-    animation: none;
-    background-image: none;
-    color: inherit !important;
-    -webkit-background-clip: border-box;
-    background-clip: border-box;
+  .title-shimmer-sweep {
+    display: none;
   }
   .dot-live,
   .delta-fly,

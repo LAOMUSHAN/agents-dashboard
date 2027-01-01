@@ -239,11 +239,9 @@
     "Microsoft YaHei", sans-serif;
   --cds-font-mono: ui-monospace, "SFMono-Regular", "Cascadia Code", Consolas, monospace;
 
-  /* 12. 实时对话名称垂直细光柱扫光（浅色模式：基底略高于次级灰，保证运行态不弱于静止态） */
+  /* 12. 运行中对话标题扫光（浅色模式：基底为次级灰、高光压向正文黑，柔光带扫过） */
   --shimmer-base: #7a7870;
-  --shimmer-peak-0: rgba(20, 20, 18, 0);
-  --shimmer-peak-mid: rgba(20, 20, 18, 0.36);
-  --shimmer-peak: #141412;
+  --shimmer-highlight: #141412;
 }
 
 /* ==========================================================================
@@ -416,11 +414,9 @@
   --cds-shadow-color: rgba(0, 0, 0, 0.4);
   --cds-shadow-sm: 0 1px 2px 0 rgba(0, 0, 0, 0.4), 0 2px 8px 0 var(--cds-shadow-color);
 
-  /* 实时对话名称垂直细光柱扫光（深色模式：提亮基底避免运行态比静止历史行更暗） */
+  /* 运行中对话标题扫光（深色模式：基底为次级灰、高光提向正文白，柔光带扫过） */
   --shimmer-base: #98968f;
-  --shimmer-peak-0: rgba(246, 245, 240, 0);
-  --shimmer-peak-mid: rgba(246, 245, 240, 0.38);
-  --shimmer-peak: #f6f5f0;
+  --shimmer-highlight: #f6f5f0;
   --cds-shadow-md: 0 2px 4px 0 rgba(0, 0, 0, 0.4), 0 6px 16px 0 var(--cds-shadow-color);
   --cds-shadow-lg: 0 4px 8px 0 rgba(0, 0, 0, 0.5), 0 16px 36px -2px var(--cds-shadow-color);
   --cds-shadow-popover:
