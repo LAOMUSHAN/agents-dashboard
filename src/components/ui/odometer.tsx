@@ -1,31 +1,41 @@
-import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { fmtTokens } from "@/format";
 import { cn } from "@/lib/utils";
 
 /** 柔光带一次完整扫过行程：裁剪盒 translateX(-50%) → translateX(125%) = 1.75 × 文字宽 */
 const SHIMMER_TRAVEL_MULT = 1.75;
 
+/** CSS 里扫光动画的基准时长（秒）；实际速度由 WAAPI playbackRate 按实时吞吐换算 */
+const SHIMMER_BASE_DURATION_SEC = 2.5;
+
 /**
  * 实时吞吐（tok/s）→ 扫光物理流速（px/s）：
- * - 思考 / 首字等待 / L2 宽限期（≤5 tok/s）：22 px/s 极缓
- * - 标准单路（110 tok/s）：~64 px/s
- * - 3 子智能体并发汇总（352 tok/s）：~112 px/s
+ * 常见流速区间（50–250 tok/s）用幂律近似线性，保证一眼能看出快慢：
+ * - 思考 / 首字等待 / L2 宽限期（≤5 tok/s）：24 px/s 极缓
+ * - 标准单路（100 tok/s）：150 px/s（231px 标题约 2.3s 扫过一遍）
+ * - 3 子智能体并发汇总（300 tok/s）：~361 px/s
+ * - ≥320 tok/s 封顶 380 px/s，避免高速并发时晃眼
  */
 export function shimmerSpeedPxPerSec(tps: number): number {
-  if (!tps || !isFinite(tps) || tps <= 5) return 22;
-  const norm = Math.min(1, Math.asinh(tps / 150) / Math.asinh(450 / 150));
-  return Number((28 + norm * 96).toFixed(1));
+  if (!tps || !isFinite(tps) || tps <= 5) return 24;
+  const speed = 150 * Math.pow(tps / 100, 0.8);
+  return Number(Math.min(380, Math.max(30, speed)).toFixed(1));
 }
 
-/** 按文字实际宽度与实时吞吐换算扫光周期，保证不同长度标题在同一流速下扫光物理速度一致 */
+/** 按文字实际宽度与实时吞吐换算扫光周期，保证不同长度标题在同一流速下扫光物理速度一致；下限 0.6s 防超短标题高速频闪 */
 export function shimmerSweepDurationSec(tps: number, widthPx = 200): number {
   const travel = Math.max(40, widthPx || 200) * SHIMMER_TRAVEL_MULT;
-  return Number((travel / shimmerSpeedPxPerSec(tps)).toFixed(2));
+  return Number(Math.max(0.6, travel / shimmerSpeedPxPerSec(tps)).toFixed(2));
 }
 
+/**
+ * 来源圆点呼吸周期（秒）：沿用原 asinh 映射，与标题扫光调速解耦，
+ * 避免扫光提速后圆点呼吸全部撞到 1.5s 下限而失去层次。
+ */
 export function liveDotDurationSec(tps: number): number {
   if (!tps || !isFinite(tps) || tps <= 5) return 4.2;
-  const pxPerSec = shimmerSpeedPxPerSec(tps);
+  const norm = Math.min(1, Math.asinh(tps / 150) / Math.asinh(450 / 150));
+  const pxPerSec = 28 + norm * 96;
   return Number(Math.max(1.5, Math.min(3.8, 190 / pxPerSec)).toFixed(2));
 }
 
@@ -34,7 +44,9 @@ export function liveDotDurationSec(tps: number): number {
  * - 基底文字走正常渲染，保留 ClearType 亚像素抗锯齿；
  * - 叠加层是一份同文案的高亮文字，套在带渐变遮罩的裁剪盒里；
  *   裁剪盒与高亮文字反向位移（合成后文字始终与基底重合），柔光带连续扫过；
- * - 周期 = 行程（1.75 × 实测文字宽）÷ 实时吞吐换算的 px/s，短标题不会因此变慢。
+ * - 周期 = 行程（1.75 × 实测文字宽）÷ 实时吞吐换算的 px/s，短标题不会因此变慢；
+ * - 速度用 WAAPI playbackRate 注入（CSS 动画固定 2.5s 基准时长）：改 playbackRate 只改变推进速率，
+ *   不像改 animation-duration 那样按已播放时间重算进度，每 2s 实时吞吐刷新时扫光不会跳位。
  */
 export function ShimmerTitle({
   active,
@@ -50,6 +62,8 @@ export function ShimmerTitle({
   children: ReactNode;
 }) {
   const spanRef = useRef<HTMLSpanElement>(null);
+  const sweepRef = useRef<HTMLSpanElement>(null);
+  const highlightRef = useRef<HTMLSpanElement>(null);
   const [widthPx, setWidthPx] = useState(200);
 
   useEffect(() => {
@@ -66,13 +80,21 @@ export function ShimmerTitle({
     return () => ro.disconnect();
   }, [active, children]);
 
-  const style: CSSProperties | undefined = active
-    ? ({ "--shimmer-dur": `${shimmerSweepDurationSec(liveTps, widthPx)}s` } as CSSProperties)
-    : undefined;
+  useLayoutEffect(() => {
+    if (!active) return;
+    const durationSec = shimmerSweepDurationSec(liveTps, widthPx);
+    const rate = SHIMMER_BASE_DURATION_SEC / durationSec;
+    for (const el of [sweepRef.current, highlightRef.current]) {
+      if (!el) continue;
+      for (const anim of el.getAnimations()) {
+        anim.playbackRate = rate;
+      }
+    }
+  }, [active, liveTps, widthPx]);
 
   return (
     <span className="flex min-w-0 flex-1 items-center">
-      <span style={style} className={cn("relative inline-block max-w-full min-w-0 align-top", className)}>
+      <span className={cn("relative inline-block max-w-full min-w-0 align-top", className)}>
         <span
           ref={spanRef}
           data-req-title
@@ -83,10 +105,11 @@ export function ShimmerTitle({
         </span>
         {active && (
           <span
+            ref={sweepRef}
             aria-hidden
             className="title-shimmer-sweep pointer-events-none absolute inset-y-0 left-0 w-full overflow-hidden select-none"
           >
-            <span className="title-shimmer-highlight block w-full overflow-hidden truncate">
+            <span ref={highlightRef} className="title-shimmer-highlight block w-full overflow-hidden truncate">
               {children}
             </span>
           </span>

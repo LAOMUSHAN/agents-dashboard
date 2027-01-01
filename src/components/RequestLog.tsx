@@ -2995,6 +2995,9 @@ export function RequestLog({
               const hasRunningRow = g.requests.some((r) => r.status === "running");
               const isLive = Boolean(liveInfo) || hasRunningRow;
               const liveTps = liveInfo?.liveTps ?? 0;
+              // 扫光速度对齐行内展示的「流速」：liveTps 在思考/工具阶段为 0，若只跟 liveTps 会出现
+              // 「流速 165 但扫光很慢」；取二者较大值，既匹配展示的流速，也能在实时吞吐更高时加速。
+              const shimmerTps = Math.max(liveTps, s.flow ?? 0);
               const activeSubCount = liveInfo?.activeSubagents ?? 0;
               // 并发子智能体胶囊专用跨源联动状态（含跨源 DSH 在跑子智能体），不改变行内统计口径
               const subLiveInfo = subagentLiveByRoot.get(g.sessionId) ?? liveInfo;
@@ -3441,7 +3444,7 @@ export function RequestLog({
                         )}
                         <ShimmerTitle
                           active={isLive}
-                          liveTps={liveTps}
+                          liveTps={shimmerTps}
                           className={cn(TD_TITLE, HOVER_DIM)}
                           title={
                             g.title

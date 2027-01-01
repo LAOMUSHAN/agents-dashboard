@@ -396,8 +396,9 @@ header[data-scrolled="true"] .header-hairline {
 /* 扫光叠加层（仿 Codex thinkingShimmer 的柔光遮罩）：
    - 裁剪盒与高亮文字反向位移（合成后高亮文字始终与基底文字重合），让柔光带扫过文字；
    - 柔光带由裁剪盒上的渐变遮罩形成：0→20% 渐显、20%→30% 实心、30%→50% 渐隐，宽度随文字自适应；
-   - 动画时长由 --shimmer-dur 注入：扫过行程（1.75 × 文字宽）÷ 实时吞吐换算的 px/s，
-     保证同样流速下长短标题的扫光物理速度一致。 */
+   - CSS 动画固定 2.5s 基准时长，实际速度由 ShimmerTitle 按「行程（1.75 × 文字宽）÷ 实时吞吐换算的 px/s」
+     用 WAAPI playbackRate 注入：改 playbackRate 不会像改 animation-duration 那样按已播放时间重算进度，
+     实时吞吐每 2s 刷新时扫光不会跳位；同样流速下长短标题的扫光物理速度一致。 */
 .title-shimmer-sweep {
   position: absolute;
   inset: 0 auto 0 0;
@@ -407,7 +408,7 @@ header[data-scrolled="true"] .header-hairline {
   transform: translateX(-50%);
   -webkit-mask-image: linear-gradient(90deg, transparent 0%, #000 20% 30%, transparent 50% 100%);
   mask-image: linear-gradient(90deg, transparent 0%, #000 20% 30%, transparent 50% 100%);
-  animation: title-shimmer-sweep var(--shimmer-dur, 4s) linear infinite;
+  animation: title-shimmer-sweep 2.5s linear infinite;
 }
 
 .title-shimmer-highlight {
@@ -416,7 +417,7 @@ header[data-scrolled="true"] .header-hairline {
   overflow: hidden;
   color: var(--shimmer-highlight);
   transform: translateX(50%);
-  animation: title-shimmer-highlight var(--shimmer-dur, 4s) linear infinite;
+  animation: title-shimmer-highlight 2.5s linear infinite;
 }
 
 @keyframes title-shimmer-sweep {
