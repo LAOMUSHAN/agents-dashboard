@@ -1,7 +1,7 @@
 # Agents Dashboard
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-0.6.8-blue.svg)](package.json)
+[![Version](https://img.shields.io/badge/version-0.6.9-blue.svg)](package.json)
 [![Tauri](https://img.shields.io/badge/Tauri-2-24C8DB.svg)](https://v2.tauri.app/)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg)](#安装与运行)
 
