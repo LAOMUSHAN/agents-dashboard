@@ -2299,7 +2299,7 @@ mod tests {
             status: Some("running".to_string()),
             ..Default::default()
         };
-        let (total, ids) = engine
+        let (total, ids, _totals) = engine
             .query_request_log_page_ids(
                 &crate::types::Range::default(),
                 crate::sources::SourceFilter::All,

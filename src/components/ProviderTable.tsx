@@ -33,7 +33,7 @@ import { Segmented } from "./ui/segmented";
 import { StatBadge } from "./ui/stat-badge";
 import { SourceDot, SourceDotStack } from "./SourceBadge";
 import { barScale, HitRatePill, MiniBar, StackBar, TtftPill } from "./ui/data-viz";
-import { Hint } from "./ui/hint";
+import { Hint, HintText } from "./ui/hint";
 import { ModelPricingHintCard } from "./ModelPricingHintCard";
 import { BREAKDOWN_CARD_CLASS } from "./request-log/BreakdownCard";
 import {
@@ -1216,7 +1216,17 @@ export function ProviderTable({
               <SortableTh col="cost" activeCol={sortCol} dir={sortDir} onSort={onSort}>
                 费用
               </SortableTh>
-              <SortableTh col="errors" activeCol={sortCol} dir={sortDir} onSort={onSort}>
+              <SortableTh
+                col="errors"
+                activeCol={sortCol}
+                dir={sortDir}
+                onSort={onSort}
+                hint={
+                  <HintText title="错误数">
+                    包含模型请求失败与归属到该项的真实工具调用失败（不含预期非零退出），与请求日志报错数同口径。
+                  </HintText>
+                }
+              >
                 错误
               </SortableTh>
             </tr>

@@ -416,7 +416,16 @@ export interface RequestLogFilters {
 }
 
 /** 请求日志列头排序键：对话 = 最后更新时间、时间 = 开始时间，其余为各指标列 */
-export type RequestLogSortKey = "updated" | "started" | "calls" | "tokens" | "ttft" | "hit" | "speed" | "cost";
+export type RequestLogSortKey =
+  | "updated"
+  | "started"
+  | "calls"
+  | "errors"
+  | "tokens"
+  | "ttft"
+  | "hit"
+  | "speed"
+  | "cost";
 
 /** 单源子视图中跨源被派发会话的派发源信息 */
 export interface DelegationParentInfo {
@@ -511,6 +520,13 @@ export interface WorkerFailureSummary {
   childModelErrors: number;
 }
 
+export interface RequestLogTotals {
+  requests: number;
+  sessions: number;
+  tokens: number;
+  errors: number;
+}
+
 export interface RequestLogResponse {
   /** 本页的会话分组,按活跃运行中优先 + 最近活动倒序 */
   groups: RequestGroup[];
@@ -519,6 +535,8 @@ export interface RequestLogResponse {
   page: number;
   pageSize: number;
   liveSummary?: LiveSessionsSummary | null;
+  /** 当前筛选条件下的全量汇总（跨全部页，供请求日志顶部汇总行展示） */
+  totals?: RequestLogTotals | null;
 }
 
 /** 数据源：zcode / Codex / DSH / Claude Code / Antigravity / Hermes / MiMo / Others；"all" 是查询范围而不是一个源 */
@@ -758,6 +776,10 @@ export interface OthersBurstsPayload {
   pageSize: number;
   totalCalls: number;
   totalErrors: number;
+  /** 当前筛选条件下的外部调用汇总（跨全部页，供请求日志顶部汇总行展示） */
+  filteredCalls: number;
+  filteredTokens: number;
+  filteredErrors: number;
   running: number;
   lastCallAt: number | null;
   lastClient: string | null;

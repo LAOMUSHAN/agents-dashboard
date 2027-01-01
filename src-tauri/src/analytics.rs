@@ -215,6 +215,23 @@ struct ActiveToolRow {
     is_subagent: bool,
 }
 
+/// 真实工具报错轻量索引（仅存 status='error' 行，并在加载分区时预解析归属到的模型/供应商/代理/项目，
+/// 供用量明细与请求日志报错数、按报错排序完全同口径对齐）
+#[derive(Clone, Copy)]
+struct ToolErrorRow {
+    started_at: i64,
+    raw_session_idx: u32,
+    root_session_idx: u32,
+    model_idx: u16,
+    provider_idx: u16,
+    agent_idx: u16,
+    project_idx: u32,
+    flags: u8,
+}
+
+const TOOL_ERR_HAS_ATTR: u8 = 1 << 0;
+const TOOL_ERR_HAS_SESSION: u8 = 1 << 1;
+
 #[derive(Clone)]
 struct ErrorInfo {
     error_type: Option<String>,
@@ -244,6 +261,8 @@ struct PartitionData {
     in_flight: Vec<InFlightRow>,
     /// 正在执行中的工具调用（独立存放，专供请求日志运行态感知，绝不污染 token_rate）
     active_tools: Vec<ActiveToolRow>,
+    /// 真实报错的工具调用（按 started_at 升序，供请求日志按报错数列排序）
+    error_tools: Vec<ToolErrorRow>,
     tools: Vec<CompactToolRow>,
 }
 
@@ -265,6 +284,7 @@ impl PartitionData {
             rows: Vec::new(),
             in_flight: Vec::new(),
             active_tools: Vec::new(),
+            error_tools: Vec::new(),
             tools: Vec::new(),
         }
     }
@@ -306,6 +326,26 @@ impl PartitionData {
             &[]
         } else {
             &self.tools[lo..hi]
+        }
+    }
+
+    #[inline]
+    fn error_tool_slice(&self, range: &Range) -> &[ToolErrorRow] {
+        if self.error_tools.is_empty() {
+            return &[];
+        }
+        let lo = match range.from {
+            Some(f) => self.error_tools.partition_point(|r| r.started_at < f),
+            None => 0,
+        };
+        let hi = match range.to {
+            Some(t) => self.error_tools.partition_point(|r| r.started_at <= t),
+            None => self.error_tools.len(),
+        };
+        if lo >= hi {
+            &[]
+        } else {
+            &self.error_tools[lo..hi]
         }
     }
 }
@@ -1017,7 +1057,10 @@ impl AnalyticsEngine {
             let included = filter.includes(src_id);
 
             let rows = part.model_slice(range);
-            if rows.is_empty() && (!included || part.tool_slice(range).is_empty()) {
+            let error_tools = part.error_tool_slice(range);
+            if rows.is_empty()
+                && (!included || (part.tool_slice(range).is_empty() && error_tools.is_empty()))
+            {
                 continue;
             }
 
@@ -1062,7 +1105,7 @@ impl AnalyticsEngine {
                 }
             }
 
-            if rows.is_empty() {
+            if rows.is_empty() && error_tools.is_empty() {
                 continue;
             }
 
@@ -1134,12 +1177,12 @@ impl AnalyticsEngine {
                     STATUS_COMPLETED => err_completed += calls,
                     STATUS_ERROR => {
                         err_error += calls;
-                        local_model_errs[r.model_idx as usize] += 1;
-                        local_agent_errs[r.agent_idx as usize] += 1;
-                        local_prov_errs[r.provider_idx as usize] += 1;
-                        *local_pm_errs.entry((r.provider_idx, r.model_idx)).or_insert(0) += 1;
+                        local_model_errs[r.model_idx as usize] += calls;
+                        local_agent_errs[r.agent_idx as usize] += calls;
+                        local_prov_errs[r.provider_idx as usize] += calls;
+                        *local_pm_errs.entry((r.provider_idx, r.model_idx)).or_insert(0) += calls;
                         if has_sess {
-                            local_proj_errs[r.project_idx as usize] += 1;
+                            local_proj_errs[r.project_idx as usize] += calls;
                         }
                     }
                     STATUS_CANCELLED => err_cancelled += calls,
@@ -1502,6 +1545,23 @@ impl AnalyticsEngine {
                 if let Some(t) = ttft_opt {
                     pma.ttft_sum += t;
                     pma.ttft_cnt += 1;
+                }
+            }
+
+            // 将范围内真实工具报错（status='error'，不含 expected_nonzero）按同会话最近前置模型调用
+            // 归属到模型 / 代理 / 供应商 / 项目，与请求日志报错口径完全对齐。
+            for &et in error_tools {
+                if (et.flags & TOOL_ERR_HAS_ATTR) == 0 {
+                    continue;
+                }
+                local_model_errs[et.model_idx as usize] += 1;
+                local_agent_errs[et.agent_idx as usize] += 1;
+                local_prov_errs[et.provider_idx as usize] += 1;
+                *local_pm_errs
+                    .entry((et.provider_idx, et.model_idx))
+                    .or_insert(0) += 1;
+                if (et.flags & TOOL_ERR_HAS_SESSION) != 0 {
+                    local_proj_errs[et.project_idx as usize] += 1;
                 }
             }
 
@@ -3082,7 +3142,7 @@ impl AnalyticsEngine {
         page_size: i64,
         now: i64,
         pricing_path: Option<&Path>,
-    ) -> Option<(i64, Vec<String>)> {
+    ) -> Option<(i64, Vec<String>, RequestLogTotals)> {
         if filters
             .search
             .as_deref()
@@ -3171,8 +3231,12 @@ impl AnalyticsEngine {
             HashSet::new()
         };
 
-        // root_session_id -> (is_live, last_active_started_at, 排序用聚合)
-        let mut by_root: HashMap<String, (bool, i64, ReqSortAgg)> = HashMap::new();
+        // root_session_id -> (is_live, last_active_started_at, 排序用聚合, (requests, tokens, errors))
+        let mut by_root: HashMap<String, (bool, i64, ReqSortAgg, (i64, i64, i64))> = HashMap::new();
+        let has_attr_filters = exact_models.is_some()
+            || model_pat.is_some()
+            || exact_providers.is_some()
+            || proj_pat.is_some();
 
         for part in &self.partitions {
             if !filter.includes(part.part_id.source()) {
@@ -3218,6 +3282,7 @@ impl AnalyticsEngine {
 
             let mut local_last = vec![i64::MIN; n_roots];
             let mut local_live = vec![false; n_roots];
+            let mut local_totals: Vec<(i64, i64, i64)> = vec![(0, 0, 0); n_roots];
 
             if status_filter != Some("running") {
                 for r in part.model_slice(range) {
@@ -3253,8 +3318,16 @@ impl AnalyticsEngine {
                         continue;
                     }
                     let ri = r.root_session_idx as usize;
-                    if ri < n_roots && r.started_at > local_last[ri] {
-                        local_last[ri] = r.started_at;
+                    if ri < n_roots {
+                        if r.started_at > local_last[ri] {
+                            local_last[ri] = r.started_at;
+                        }
+                        let calls = (r.call_count as i64).max(1);
+                        local_totals[ri].0 += calls;
+                        local_totals[ri].1 += r.input_tokens + r.output_tokens;
+                        if r.status == STATUS_ERROR {
+                            local_totals[ri].2 += calls;
+                        }
                     }
                 }
             }
@@ -3299,6 +3372,7 @@ impl AnalyticsEngine {
                     let ri = inf.root_session_idx as usize;
                     if ri < n_roots {
                         local_live[ri] = true;
+                        local_totals[ri].0 += 1;
                         if inf.started_at > local_last[ri] {
                             local_last[ri] = inf.started_at;
                         }
@@ -3349,6 +3423,46 @@ impl AnalyticsEngine {
                         if local_last[ri] == i64::MIN {
                             local_last[ri] = now;
                         }
+                    }
+                }
+            }
+
+            // 「运行中」页签：补齐命中的活跃根会话在范围内的已落库请求/Token/模型报错汇总，与展开明细一致
+            if status_filter == Some("running") {
+                for r in part.model_slice(range) {
+                    if !r.has_session() {
+                        continue;
+                    }
+                    if r.status != STATUS_COMPLETED
+                        && r.status != STATUS_ERROR
+                        && r.status != STATUS_CANCELLED
+                    {
+                        continue;
+                    }
+                    let ri = r.root_session_idx as usize;
+                    if ri >= n_roots || local_last[ri] == i64::MIN {
+                        continue;
+                    }
+                    if !model_ok
+                        .get(r.model_idx as usize)
+                        .copied()
+                        .unwrap_or(exact_models.is_none() && model_pat.is_none())
+                        || !prov_ok
+                            .get(r.provider_idx as usize)
+                            .copied()
+                            .unwrap_or(exact_providers.is_none())
+                        || !proj_ok
+                            .get(r.project_idx as usize)
+                            .copied()
+                            .unwrap_or(proj_pat.is_none())
+                    {
+                        continue;
+                    }
+                    let calls = (r.call_count as i64).max(1);
+                    local_totals[ri].0 += calls;
+                    local_totals[ri].1 += r.input_tokens + r.output_tokens;
+                    if r.status == STATUS_ERROR {
+                        local_totals[ri].2 += calls;
                     }
                 }
             }
@@ -3414,6 +3528,31 @@ impl AnalyticsEngine {
                 }
             }
 
+            // 真实工具报错（status='error'，不含 expected_nonzero）：同步计入全量汇总与报错列排序
+            if !part.error_tools.is_empty() {
+                for &et in part.error_tool_slice(range) {
+                    let ri = et.root_session_idx as usize;
+                    if ri >= n_roots || local_last[ri] == i64::MIN {
+                        continue;
+                    }
+                    if has_attr_filters {
+                        if (et.flags & TOOL_ERR_HAS_ATTR) == 0 {
+                            continue;
+                        }
+                        if !model_ok.get(et.model_idx as usize).copied().unwrap_or(false)
+                            || !prov_ok.get(et.provider_idx as usize).copied().unwrap_or(false)
+                            || !proj_ok.get(et.project_idx as usize).copied().unwrap_or(false)
+                        {
+                            continue;
+                        }
+                    }
+                    local_totals[ri].2 += 1;
+                    if sort_key == RequestSortKey::Errors && ri < local_agg.len() {
+                        local_agg[ri].errors += 1;
+                    }
+                }
+            }
+
             for ri in 0..n_roots {
                 let last = local_last[ri];
                 if last == i64::MIN {
@@ -3431,7 +3570,9 @@ impl AnalyticsEngine {
                 let is_live = local_live[ri]
                     || live_roots.contains(rid.as_str())
                     || live_roots.contains(eff_rid.as_str());
-                let entry = by_root.entry(eff_rid).or_insert((false, i64::MIN, ReqSortAgg::new()));
+                let entry = by_root
+                    .entry(eff_rid)
+                    .or_insert((false, i64::MIN, ReqSortAgg::new(), (0, 0, 0)));
                 entry.0 |= is_live;
                 if last > entry.1 {
                     entry.1 = last;
@@ -3439,6 +3580,10 @@ impl AnalyticsEngine {
                 if let Some(a) = local_agg.get(ri) {
                     entry.2.merge(a);
                 }
+                let lt = local_totals[ri];
+                entry.3 .0 += lt.0;
+                entry.3 .1 += lt.1;
+                entry.3 .2 += lt.2;
             }
         }
 
@@ -3448,20 +3593,31 @@ impl AnalyticsEngine {
 
         let total = by_root.len() as i64;
         if total == 0 {
-            return Some((0, Vec::new()));
+            return Some((0, Vec::new(), RequestLogTotals::default()));
         }
-        // 进入运行态时刻：首次观测到运行中时以其最近活动时间入表，之后保持不变；离开运行态 90s 后清除
-        for (id, (live, last, _)) in &by_root {
+        let mut sum_requests: i64 = 0;
+        let mut sum_tokens: i64 = 0;
+        let mut sum_errors: i64 = 0;
+        for (id, (live, last, _, (reqs, toks, errs))) in &by_root {
+            sum_requests += *reqs;
+            sum_tokens += *toks;
+            sum_errors += *errs;
             if *live {
                 let e = self.live_since.entry(id.clone()).or_insert((*last.min(&now), now));
                 e.1 = now;
             }
         }
+        let totals = RequestLogTotals {
+            requests: sum_requests,
+            sessions: total,
+            tokens: sum_tokens,
+            errors: sum_errors,
+        };
         self.live_since.retain(|_, (_, seen)| now - *seen <= 90_000);
 
         let mut sorted: Vec<(String, bool, i64, ReqSortAgg)> = by_root
             .into_iter()
-            .map(|(id, (live, last, agg))| (id, live, last, agg))
+            .map(|(id, (live, last, agg, _))| (id, live, last, agg))
             .collect();
         let since = |id: &str| self.live_since.get(id).map(|v| v.0).unwrap_or(i64::MAX);
         let dir = |o: std::cmp::Ordering| if sort_asc { o } else { o.reverse() };
@@ -3497,7 +3653,7 @@ impl AnalyticsEngine {
             .take(limit)
             .map(|(id, _, _, _)| id)
             .collect();
-        Some((total, page_ids))
+        Some((total, page_ids, totals))
     }
 
     /// 统一实时 Token 速度归集（顶栏 `live_tokens_per_sec` 与请求日志 `live_tps` 的唯一共享数据源）：
@@ -4547,6 +4703,7 @@ enum RequestSortKey {
     Updated,
     Started,
     Calls,
+    Errors,
     Tokens,
     Ttft,
     Hit,
@@ -4560,6 +4717,7 @@ impl RequestSortKey {
             Some("updated") => Self::Updated,
             Some("started") => Self::Started,
             Some("calls") => Self::Calls,
+            Some("errors") => Self::Errors,
             Some("tokens") => Self::Tokens,
             Some("ttft") => Self::Ttft,
             Some("hit") => Self::Hit,
@@ -4578,6 +4736,7 @@ impl RequestSortKey {
 #[derive(Clone, Copy)]
 struct ReqSortAgg {
     calls: i64,
+    errors: i64,
     tokens: i64,
     input: i64,
     read: i64,
@@ -4594,6 +4753,7 @@ impl ReqSortAgg {
     fn new() -> Self {
         ReqSortAgg {
             calls: 0,
+            errors: 0,
             tokens: 0,
             input: 0,
             read: 0,
@@ -4609,7 +4769,11 @@ impl ReqSortAgg {
 
     #[inline]
     fn add_row(&mut self, r: &CompactModelRow, cost: f64) {
-        self.calls += (r.call_count as i64).max(1);
+        let calls = (r.call_count as i64).max(1);
+        self.calls += calls;
+        if r.status == STATUS_ERROR {
+            self.errors += calls;
+        }
         self.tokens += r.input_tokens + r.output_tokens;
         self.input += r.input_tokens;
         self.read += r.cache_read;
@@ -4632,6 +4796,7 @@ impl ReqSortAgg {
 
     fn merge(&mut self, o: &ReqSortAgg) {
         self.calls += o.calls;
+        self.errors += o.errors;
         self.tokens += o.tokens;
         self.input += o.input;
         self.read += o.read;
@@ -4648,6 +4813,7 @@ impl ReqSortAgg {
         match key {
             RequestSortKey::Started => (self.first != i64::MAX).then_some(self.first as f64),
             RequestSortKey::Calls => Some(self.calls as f64),
+            RequestSortKey::Errors => (self.errors > 0).then_some(self.errors as f64),
             RequestSortKey::Tokens => Some(self.tokens as f64),
             RequestSortKey::Ttft => (self.ttft_n > 0).then(|| self.ttft_sum as f64 / self.ttft_n as f64),
             RequestSortKey::Hit => {
@@ -5716,7 +5882,16 @@ fn load_partition(
 
     // 加载 tool_usage（顺手将极少数 status='running'/'pending' 行提取到 active_tools，CompactToolRow 体积零增长）
     let mut tool_intern: HashMap<String, u16> = HashMap::new();
-    let has_tool_session = !matches!(part_id, PartId::ZcodeHistory | PartId::Hermes);
+    let has_tool_session = if matches!(scope, DataScope::Benchmark) && bench_target.is_some() {
+        true
+    } else {
+        conn.prepare(&format!("PRAGMA table_info({tu_table})"))
+            .and_then(|mut st| {
+                let cols = st.query_map([], |r| r.get::<_, String>(1))?;
+                Ok(cols.flatten().any(|c| c == "session_id"))
+            })
+            .unwrap_or(false)
+    };
     let native_tool_select = if has_tool_session {
         format!("SELECT tool_name, status, started_at, duration_ms, COALESCE(session_id, '') FROM {tu_table}")
     } else {
@@ -5781,6 +5956,23 @@ fn load_partition(
                         });
                     }
                 }
+            } else if has_tool_session && status_str == "error" {
+                if let Ok(sid) = r.get::<_, String>(4) {
+                    if !sid.is_empty() {
+                        let (_, raw_session_idx, root_session_idx, _) =
+                            sessions.resolve(prefix, &sid, &mut extra_roots, &mut extra_raws);
+                        part.error_tools.push(ToolErrorRow {
+                            started_at,
+                            raw_session_idx,
+                            root_session_idx,
+                            model_idx: 0,
+                            provider_idx: 0,
+                            agent_idx: 0,
+                            project_idx: 0,
+                            flags: 0,
+                        });
+                    }
+                }
             }
             let status = match status_str.as_str() {
                 "error" => TOOL_STATUS_ERROR,
@@ -5797,6 +5989,63 @@ fn load_partition(
         }
     }
     part.tools.sort_unstable_by_key(|r| r.started_at);
+    part.error_tools.sort_unstable_by_key(|r| r.started_at);
+
+    // 预解析每条真实工具报错归属的模型/供应商/代理/项目（同 raw_session 内最近前置模型调用，
+    // 找不到更早的则兜底最早一条；仅对存在工具报错的会话建立索引，查询热路径 O(1) 零分配）。
+    if !part.error_tools.is_empty() && !part.rows.is_empty() {
+        let mut by_raw: HashMap<u32, Vec<usize>> = HashMap::new();
+        for et in &part.error_tools {
+            by_raw.entry(et.raw_session_idx).or_default();
+        }
+        for (idx, r) in part.rows.iter().enumerate() {
+            if let Some(list) = by_raw.get_mut(&r.raw_session_idx) {
+                list.push(idx);
+            }
+        }
+        for list in by_raw.values_mut() {
+            list.sort_by(|&a, &b| {
+                let ra = &part.rows[a];
+                let rb = &part.rows[b];
+                ra.started_at
+                    .cmp(&rb.started_at)
+                    .then_with(|| {
+                        part.models[ra.model_idx as usize]
+                            .cmp(&part.models[rb.model_idx as usize])
+                    })
+                    .then_with(|| {
+                        part.providers[ra.provider_idx as usize]
+                            .cmp(&part.providers[rb.provider_idx as usize])
+                    })
+                    .then_with(|| {
+                        part.agents[ra.agent_idx as usize]
+                            .as_deref()
+                            .unwrap_or("")
+                            .cmp(part.agents[rb.agent_idx as usize].as_deref().unwrap_or(""))
+                    })
+            });
+        }
+        for et in &mut part.error_tools {
+            let Some(list) = by_raw.get(&et.raw_session_idx) else {
+                continue;
+            };
+            if list.is_empty() {
+                continue;
+            }
+            let pos = list.partition_point(|&ri| part.rows[ri].started_at <= et.started_at);
+            let matched = &part.rows[if pos > 0 { list[pos - 1] } else { list[0] }];
+            et.model_idx = matched.model_idx;
+            et.provider_idx = matched.provider_idx;
+            et.agent_idx = matched.agent_idx;
+            et.project_idx = matched.project_idx;
+            et.flags = TOOL_ERR_HAS_ATTR
+                | if matched.has_session() {
+                    TOOL_ERR_HAS_SESSION
+                } else {
+                    0
+                };
+        }
+    }
 
     // 反向索引 raw/root session idx -> 带前缀字符串（约数千项，供实时运行态秒级查表）
     let total_raws = sessions.raw_ids.len() + extra_raws.len();
@@ -6507,7 +6756,7 @@ mod tests {
                 error_code TEXT, error_message TEXT
              );
              CREATE TABLE tool_usage(
-                tool_name TEXT, status TEXT, started_at INTEGER, duration_ms INTEGER
+                session_id TEXT, tool_name TEXT, status TEXT, started_at INTEGER, duration_ms INTEGER
              );",
         )
         .unwrap();
@@ -6759,15 +7008,16 @@ mod tests {
 
     fn insert_zc_db_tool(
         conn: &Connection,
+        session_id: &str,
         tool_name: &str,
         status: &str,
         started_at: i64,
         duration_ms: i64,
     ) {
         conn.execute(
-            "INSERT INTO tool_usage(tool_name, status, started_at, duration_ms) \
-             VALUES (?1, ?2, ?3, ?4)",
-            params![tool_name, status, started_at, duration_ms],
+            "INSERT INTO tool_usage(session_id, tool_name, status, started_at, duration_ms) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![session_id, tool_name, status, started_at, duration_ms],
         )
         .unwrap();
     }
@@ -7322,7 +7572,7 @@ mod tests {
         ];
         for (tool, status, started_at, duration) in zcode_live_tools {
             insert_zcode_live_tool(&idx, "s-zc-1", tool, status, started_at, duration);
-            insert_zc_db_tool(&zc, tool, status, started_at, duration);
+            insert_zc_db_tool(&zc, "s-zc-1", tool, status, started_at, duration);
         }
         insert_zcode_history_tool(
             &idx,
@@ -8988,11 +9238,13 @@ mod tests {
             models: Some(vec!["GLM-5.3-FLASH".into(), "ox-alpha".into()]),
             ..Default::default()
         };
-        let (tot, ids) = engine
+        let (tot, ids, tot_agg) = engine
             .query_request_log_page_ids(&hour_range, SourceFilter::All, &f_models, &live, 1, 15, now, None)
             .unwrap();
         assert_eq!(tot, 2);
         assert_eq!(ids, vec!["zc:root-3", "zc:root-1"]);
+        assert_eq!(tot_agg.sessions, 2);
+        assert_eq!(tot_agg.requests, 2);
 
         // 2) 精确供应商 ["zc:prov-a"] + 精确模型 ["glm-5.3-flash", "ox-alpha"]：只命中 root-1
         let f_both = RequestLogFilters {
@@ -9000,18 +9252,20 @@ mod tests {
             providers: Some(vec!["zc:prov-a".into()]),
             ..Default::default()
         };
-        let (tot2, ids2) = engine
+        let (tot2, ids2, tot_agg2) = engine
             .query_request_log_page_ids(&hour_range, SourceFilter::All, &f_both, &live, 1, 15, now, None)
             .unwrap();
         assert_eq!(tot2, 1);
         assert_eq!(ids2, vec!["zc:root-1"]);
+        assert_eq!(tot_agg2.sessions, 1);
+        assert_eq!(tot_agg2.requests, 1);
 
         // 3) 下一小时窗口 [13_600_000, 17_199_999] 只命中 root-1
         let next_hour = Range {
             from: Some(13_600_000),
             to: Some(17_199_999),
         };
-        let (tot3, ids3) = engine
+        let (tot3, ids3, tot_agg3) = engine
             .query_request_log_page_ids(
                 &next_hour,
                 SourceFilter::All,
@@ -9025,6 +9279,8 @@ mod tests {
             .unwrap();
         assert_eq!(tot3, 1);
         assert_eq!(ids3, vec!["zc:root-1"]);
+        assert_eq!(tot_agg3.sessions, 1);
+        assert_eq!(tot_agg3.requests, 1);
     }
 
     #[test]
@@ -9731,5 +9987,143 @@ mod tests {
         acc2.flow_segs = merged;
         let tc2 = acc2.into_token_cost();
         assert!(opt_approx_eq(tc2.flow_tokens_per_sec, Some(12_000.0 / 90.0), 1e-9));
+    }
+
+    #[test]
+    fn tool_errors_attribute_to_usage_breakdown_and_request_log_totals() {
+        let dir = temp_parity_dir("tool-err-attr");
+        let index_path = dir.0.join("dsh-index.sqlite");
+        let pricing_path = dir.0.join("pricing.json");
+        write_parity_pricing(&pricing_path);
+        let init_conn = unified::open_index_query(&index_path, SourceFilter::All).unwrap();
+        drop(init_conn);
+
+        let now = 1_760_000_000_000i64;
+        let conn = Connection::open(&index_path).unwrap();
+        // 两个会话：dsh 会话（1 条 completed 模型 + 2 条 tool error + 1 条 expected_nonzero）
+        // 与 hermes 会话（1 条 completed 模型 + 1 条 tool error，验证 hermes 不再被跳过）
+        conn.execute(
+            "INSERT INTO dsh_session(id, parent_id, directory, title, task_type, time_created, time_updated)
+             VALUES(?1, NULL, ?2, ?3, 'main', ?4, ?4)",
+            params!["s-dsh", "C:\\work\\alpha", "DSH task", now - 10_000],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO dsh_model_usage(
+                id, session_id, turn, step, model_id, provider_id, agent, status, started_at,
+                duration_ms, time_to_first_token_ms, input_tokens, output_tokens,
+                reasoning_tokens, cache_read_input_tokens, cache_creation_input_tokens,
+                retry_count, cancelled_by_user, context_exceeded, error_type, error_code, error_message
+             ) VALUES('dm1','s-dsh',1,1,'m-alpha','p-dsh','main','completed',?1,1000,100,500,200,0,0,0,0,0,0,NULL,NULL,NULL)",
+            params![now - 10_000],
+        )
+        .unwrap();
+        insert_step_tool(&conn, "dsh_tool_usage", "dt1", "s-dsh", "bash", "error", now - 9_000, 100);
+        insert_step_tool(&conn, "dsh_tool_usage", "dt2", "s-dsh", "edit", "error", now - 8_000, 120);
+        insert_step_tool(&conn, "dsh_tool_usage", "dt3", "s-dsh", "rg", "expected_nonzero", now - 7_000, 40);
+
+        conn.execute(
+            "INSERT INTO hermes_session(id, parent_id, directory, title, task_type) VALUES(?1, NULL, ?2, ?3, 'main')",
+            params!["s-hm", "C:\\work\\beta", "Hermes task"],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO hermes_model_usage(
+                id, session_id, model_id, provider_id, agent, status, started_at,
+                duration_ms, time_to_first_token_ms, input_tokens, output_tokens,
+                reasoning_tokens, cache_read_input_tokens, cache_creation_input_tokens,
+                retry_count, cancelled_by_user, context_exceeded, error_type, error_code, error_message, call_count
+             ) VALUES('hm1','s-hm','m-beta','p-hm','main','completed',?1,800,90,300,100,0,0,0,0,0,0,NULL,NULL,NULL,2)",
+            params![now - 5_000],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO hermes_tool_usage(id, session_id, tool_name, status, started_at, duration_ms)
+             VALUES('ht1', 's-hm', 'shell', 'error', ?1, 150)",
+            params![now - 4_000],
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut engine = AnalyticsEngine::new();
+        let versions = [1u64; PART_COUNT];
+        engine
+            .sync_partitions(&index_path, versions, DataScope::All)
+            .unwrap();
+        let range = Range {
+            from: Some(now - 60_000),
+            to: Some(now),
+        };
+        let names = HashMap::new();
+        let dash = engine.query_dashboard(
+            versions,
+            &range,
+            SourceFilter::All,
+            DataScope::All,
+            &pricing_path,
+            &names,
+            Some(30),
+            now,
+            vec![],
+            vec![],
+        );
+
+        // 1) 用量明细（模型 / 供应商 / 项目）均包含工具报错且排除 expected_nonzero
+        let m_alpha = dash.models.iter().find(|m| m.model_id == "m-alpha").unwrap();
+        let m_beta = dash.models.iter().find(|m| m.model_id == "m-beta").unwrap();
+        assert_eq!(m_alpha.errors, 2);
+        assert_eq!(m_beta.errors, 1);
+
+        let p_dsh = dash.providers.iter().find(|p| p.provider_id == "dsh:p-dsh").unwrap();
+        let p_hm = dash.providers.iter().find(|p| p.provider_id == "hm:p-hm").unwrap();
+        assert_eq!(p_dsh.errors, 2);
+        assert_eq!(p_dsh.models[0].errors, 2);
+        assert_eq!(p_hm.errors, 1);
+        assert_eq!(p_hm.models[0].errors, 1);
+
+        let proj_a = dash.projects.iter().find(|p| p.directory == "C:\\work\\alpha").unwrap();
+        let proj_b = dash.projects.iter().find(|p| p.directory == "C:\\work\\beta").unwrap();
+        assert_eq!(proj_a.errors, 2);
+        assert_eq!(proj_b.errors, 1);
+
+        // 2) SQL 回退查询层与内存引擎同口径
+        let qconn = unified::open_index_query(&index_path, SourceFilter::All).unwrap();
+        let sql_models = queries::get_model_stats(&qconn, &range, &pricing_path).unwrap();
+        let sql_provs = queries::get_provider_stats(&qconn, &range, &pricing_path, &names).unwrap();
+        let sql_projs = queries::get_project_stats(&qconn, &range, &pricing_path).unwrap();
+        assert_eq!(sql_models.iter().find(|m| m.model_id == "m-alpha").unwrap().errors, 2);
+        assert_eq!(sql_models.iter().find(|m| m.model_id == "m-beta").unwrap().errors, 1);
+        assert_eq!(sql_provs.iter().find(|p| p.provider_id == "dsh:p-dsh").unwrap().errors, 2);
+        assert_eq!(sql_provs.iter().find(|p| p.provider_id == "hm:p-hm").unwrap().errors, 1);
+        assert_eq!(sql_projs.iter().find(|p| p.directory == "C:\\work\\alpha").unwrap().errors, 2);
+        assert_eq!(sql_projs.iter().find(|p| p.directory == "C:\\work\\beta").unwrap().errors, 1);
+
+        // 3) 请求日志即使 page_size=1，totals 仍反映全量汇总（requests=1+2=3, sessions=2, tokens=700+400=1100, errors=2+1=3）
+        let live = LiveSessionsSummary {
+            sampled_at: now,
+            total_active_threads: 0,
+            active_conversations: 0,
+            main_active_count: 0,
+            subagent_active_count: 0,
+            sessions: vec![],
+        };
+        let (total, page_ids, totals) = engine
+            .query_request_log_page_ids(
+                &range,
+                SourceFilter::All,
+                &RequestLogFilters::default(),
+                &live,
+                1,
+                1,
+                now,
+                None,
+            )
+            .unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(page_ids.len(), 1);
+        assert_eq!(totals.requests, 3);
+        assert_eq!(totals.sessions, 2);
+        assert_eq!(totals.tokens, 1100);
+        assert_eq!(totals.errors, 3);
     }
 }

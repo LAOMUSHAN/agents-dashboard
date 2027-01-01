@@ -64,6 +64,7 @@ import {
   EmptyDash,
   FLOW_HINT,
   HIT_RATE_HINT,
+  HOVER_DIM,
   SPEED_HINT,
   SortableTh,
   SplitCost,
@@ -183,7 +184,10 @@ function TimeCell({ startedAt, compact }: { startedAt: number; compact: boolean 
   const full = `${d.getFullYear()}-${md} ${hm}:${pad2(d.getSeconds())}`;
   return (
     <div
-      className="flex min-w-0 items-baseline gap-1 font-mono text-[10.5px] tabular-nums text-muted-foreground"
+      className={cn(
+        "flex min-w-0 items-baseline gap-1 font-mono text-[10.5px] tabular-nums text-muted-foreground",
+        HOVER_DIM,
+      )}
       title={full}
     >
       <span className="shrink-0">{md}</span>
@@ -707,26 +711,65 @@ function flowSparkline(requests: RequestRow[], samples = 56): number[] {
   });
 }
 
+/** 按 Windows WebView2 实测校准 font-mono text-[10px] 字符宽（ASCII 5.88px / CJK 10px） */
+function estimateMono10Width(text: string): number {
+  let w = 0;
+  for (const ch of text) {
+    w += ch.charCodeAt(0) > 0x7f ? 10 : 5.88;
+  }
+  return Math.ceil(w);
+}
+
+/** 估算单个模型胶囊（含可选 +N 或子行元标签）所需单元格总宽（含 px-2 两侧 16px 内边距） */
+function estimateModelCellNeed(modelLabel: string, extraPx = 0): number {
+  const badgeW = estimateMono10Width(shortModelId(modelLabel)) + 12;
+  return badgeW + extraPx + 16;
+}
+
+/** 按当前可见行估算「模型」列宽：4px 步进向上取整，窄窗 [100, 132]px、常规 [104, 148]px */
+function resolveDynamicModelWidth(containerW: number, rawMaxNeed: number): number {
+  const narrow = containerW < 840;
+  const minW = narrow ? 100 : 104;
+  const maxW = narrow ? 132 : 148;
+  if (!(rawMaxNeed > 0)) return narrow ? 120 : 132;
+  const stepped = Math.ceil(rawMaxNeed / 4) * 4;
+  return Math.max(minW, Math.min(maxW, stepped));
+}
+
 /**
  * 紧凑列宽分配：
- * 对话 | [时间] | 模型 | 首字 | 命中率 | Tokens | 速度 | 流速 | 费用
- * 「时间」列由设置开关控制显隐；「首字」为带底色药丸（8.4s），列宽 66px 容纳药丸内边距与圆点。
+ * 对话 | [时间] | 模型 | 首字 | 命中率 | Tokens | 速度 | 流速 | 费用 | 报错
+ * - 「时间」列由设置开关控制显隐；
+ * - 「请求数」以灰色角标形式位于「对话」末尾（悬停仍展示主 / 子智能体请求矩阵）；
+ * - 「模型」列宽按当前可见行模型名长度动态贴合（[104, 148]px，窄窗 [100, 132]px），避免右侧大块空白；
+ * - 「首字」为无圆点带底色药丸（8.4s），60px 贴合内容；
+ * - 最右「报错」列（48px 居中柔红药丸，无错极淡横线）占满整行高热区并支持排序；
+ * - 回收 Tokens / 速度 / 流速 / 费用 四列冗余宽度（合计 38px），在常规窗口留足对话标题与角标空间；
+ * - 宽窗 colGap 封顶 18px，剩余空间继续归还「对话」列。
  */
-function computeRequestColumns(containerW: number, showTime: boolean) {
+function computeRequestColumns(containerW: number, showTime: boolean, modelW: number) {
   const narrow = containerW < 840;
   const ultraNarrow = containerW < 720;
   const timeW = ultraNarrow ? 50 : 80;
-  const modelW = narrow ? 136 : containerW >= 1120 ? 174 : 156;
-  const ttftW = 66;
+  const ttftW = 60;
   const hitW = 68;
-  const tokW = narrow ? 84 : 94;
-  const spdW = 68;
-  const flowW = 68;
-  const costW = 70;
+  const tokW = narrow ? 80 : 86;
+  const spdW = 58;
+  const flowW = 56;
+  const costW = 62;
+  const errW = 48;
 
   const fixedSum =
-    (showTime ? timeW : 0) + modelW + ttftW + hitW + tokW + spdW + flowW + costW;
-  const minTitle = showTime ? 180 : 190;
+    (showTime ? timeW : 0) +
+    modelW +
+    ttftW +
+    hitW +
+    tokW +
+    spdW +
+    flowW +
+    costW +
+    errW;
+  const minTitle = showTime ? 160 : 170;
   const floor = fixedSum + minTitle;
   const middle = [
     ...(showTime ? [timeW] : []),
@@ -737,6 +780,7 @@ function computeRequestColumns(containerW: number, showTime: boolean) {
     spdW,
     flowW,
     costW,
+    errW,
   ];
   const colCount = middle.length + 1;
 
@@ -750,10 +794,12 @@ function computeRequestColumns(containerW: number, showTime: boolean) {
   }
 
   const availTitle = containerW - fixedSum;
-  const titleCap = Math.max(460, Math.round(containerW * 0.48));
-  const titleW = Math.min(availTitle, titleCap);
+  const titleCap = Math.max(500, Math.round(containerW * 0.54));
+  let titleW = Math.min(availTitle, titleCap);
   const extra = availTitle - titleW;
-  const colGap = extra > 4 ? extra / (colCount - 1) : 0;
+  const colGap = extra > 4 ? Math.min(18, extra / (colCount - 1)) : 0;
+  const usedExtra = colGap * (colCount - 1);
+  titleW += Math.max(0, extra - usedExtra);
 
   return {
     widths: [titleW, ...middle.map((w) => w + colGap)],
@@ -1116,9 +1162,10 @@ function collapseSlices(rows: AttributionSliceRow[], maxRows = 5): AttributionSl
 }
 
 /**
- * 报错归属悬停卡：直接复用 BreakdownCard 的原语与排版规范
- * （Legend / Swatch / CompositionBar / StatStrip + border-border/50 发丝线 + 主实色/子斜纹同色透明度梯度，无灰底框）。
- * 主智能体始终展示；子智能体仅在确有模型/工具报错或 Worker 失败时展示，避免无子任务时出现“子智能体 · 无报错”。
+ * 报错归属悬停卡（方案 01 · F1 树形焦点矩阵，348px）：
+ * 与同行七列 F1 焦点列矩阵完全同构：顶部主数字 + 统一构成条 + 树形连线明细表
+ * （归属/报错项 | 类别 | 次数 W2 胶囊焦点框 | 占总）+ 共享 StatStrip（无灰底框、发丝线、主实/子斜纹）。
+ * 子侧无报错时整块隐藏子智能体单元、图例及子侧统计项。
  */
 function ErrorAttributionHintCard({
   mainSource,
@@ -1192,107 +1239,166 @@ function ErrorAttributionHintCard({
   const hasFailedWorkers = Boolean(workerSummary && workerSummary.failedRuns > 0);
   let subRows: AttributionSliceRow[];
   let subTotal: number;
-  let subUnitLabel: string;
   if (hasFailedWorkers && workerSummary) {
     subRows = [
-      { key: "timeout", label: "超时强杀", count: workerSummary.timeoutCount },
-      { key: "crash", label: "进程崩溃", count: workerSummary.crashCount },
-      { key: "no_receipt", label: "外部强杀", count: workerSummary.noReceiptCount },
-      { key: "rule_abort", label: "规则中止", count: workerSummary.ruleAbortCount },
-      { key: "exit_error", label: "异常退出", count: workerSummary.exitErrorCount },
+      { key: "timeout", label: "超时强杀", kindTag: "进程", count: workerSummary.timeoutCount },
+      { key: "crash", label: "进程崩溃", kindTag: "进程", count: workerSummary.crashCount },
+      { key: "no_receipt", label: "外部强杀", kindTag: "进程", count: workerSummary.noReceiptCount },
+      { key: "rule_abort", label: "规则中止", kindTag: "进程", count: workerSummary.ruleAbortCount },
+      { key: "exit_error", label: "异常退出", kindTag: "进程", count: workerSummary.exitErrorCount },
     ].filter((r) => r.count > 0);
     subTotal = workerSummary.failedRuns;
-    subUnitLabel = `/ ${fmtNumber(workerSummary.totalRuns)} 次失败`;
   } else {
     subRows = buildCallErrorRows(breakdown?.childModelSlices, breakdown?.childToolSlices);
     subTotal = subRows.reduce((s, r) => s + r.count, 0) || childModelErr + childToolErr;
-    subUnitLabel = "次报错";
   }
 
   // 子侧完全无报错时不渲染子单元、图例和子侧统计项；无子任务时不再出现“子智能体 · 无报错”
   const showSubUnit = hasFailedWorkers || subTotal > 0;
   const hasExpectedNonzero = expectedTotal > 0;
   const effSubSource = workerSummary && workerSummary.totalRuns > 0 ? "dsh" : subSource ?? mainSource;
-  const mainAllCount = mainRows.reduce((s, r) => s + r.count, 0) || mainTotal || 1;
-  const subAllCount = subRows.reduce((s, r) => s + r.count, 0) || subTotal || 1;
+  const rawGrandTotal = mainTotal + (showSubUnit ? subTotal : 0);
+  const grandTotal = rawGrandTotal > 0 ? rawGrandTotal : ownWorker && !ownWorker.ok ? 1 : 0;
+  const pctOfGrand = (n: number) => (grandTotal > 0 ? `${Math.round((n / grandTotal) * 100)}%` : "—");
+  const heroAux = showSubUnit
+    ? hasFailedWorkers && workerSummary
+      ? `主 ${fmtNumber(mainTotal)} 步 · 子 ${fmtNumber(subTotal)}/${fmtNumber(workerSummary.totalRuns)} Worker`
+      : `主 ${fmtNumber(mainTotal)} · 子 ${fmtNumber(subTotal)}`
+    : `模型 ${fmtNumber(mainModelErr)} · 工具 ${fmtNumber(mainToolErr)}`;
 
-  const renderUnit = (
-    tier: BucketTier,
-    source: string,
-    title: string,
-    total: number,
-    unitLabel: string,
-    rows: AttributionSliceRow[],
-    shareBase: number,
-  ) => (
-    <div>
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex min-w-0 items-center gap-1.5">
-          <Swatch tier={tier} source={source} />
-          <span className="text-[11px] font-medium" style={{ color: "var(--cds-text-primary)" }}>
-            {title}
-          </span>
-          <span className="truncate text-[10px] text-muted-foreground">{sourceLabel(source)}</span>
-        </div>
-        <div className="flex shrink-0 items-baseline gap-1 tabular-nums">
-          <span className="text-[20px] font-semibold leading-none">{fmtNumber(total)}</span>
-          <span className="text-[11px] text-muted-foreground">{unitLabel}</span>
-        </div>
-      </div>
-
-      <CompositionBar
-        groups={[
+  const barGroups = [
+    ...(mainRows.length > 0
+      ? [
           {
-            key: title,
-            parts: rows.map((r, i) => ({
+            key: "main",
+            parts: mainRows.map((r, i) => ({
               key: r.key,
               value: r.count,
-              style: { ...bucketFill(tier, source), opacity: modelOpacity(i, r.other) },
+              style: { ...bucketFill("main", mainSource), opacity: modelOpacity(i, r.other) },
             })),
           },
-        ]}
-      />
+        ]
+      : []),
+    ...(showSubUnit && subRows.length > 0
+      ? [
+          {
+            key: "sub",
+            parts: subRows.map((r, i) => ({
+              key: r.key,
+              value: r.count,
+              style: { ...bucketFill("sub", effSubSource), opacity: modelOpacity(i, r.other) },
+            })),
+          },
+        ]
+      : []),
+  ];
 
-      {rows.length > 0 ? (
-        <table className="mt-1.5 w-full table-fixed border-separate border-spacing-0">
-          <colgroup>
-            <col />
-            <col style={{ width: 34 }} />
-            <col style={{ width: 38 }} />
-          </colgroup>
-          <tbody>
-            {rows.map((r, i) => {
-              const share = shareBase > 0 ? Math.round((r.count / shareBase) * 100) : 0;
-              return (
-                <tr key={r.key} className="transition-colors hover:[&>td]:text-foreground">
-                  <td className="py-[3px] pr-2">
-                    <div className="flex min-w-0 items-center gap-1.5">
-                      <Swatch tier={tier} source={source} opacity={modelOpacity(i, r.other)} />
-                      <span
-                        className={cn("min-w-0 truncate text-[10.5px] text-foreground/80", r.mono && "font-mono text-[10px]")}
-                        title={r.mono ? `${r.label} 工具报错` : r.label}
-                      >
-                        {r.label}
-                      </span>
-                      {r.kindTag && (
-                        <span className={cn("shrink-0 text-[9.5px] text-muted-foreground", r.other && "tabular-nums")}>
-                          {r.kindTag}
-                        </span>
-                      )}
-                    </div>
-                  </td>
-                  <td className="py-[3px] text-right text-[11px] tabular-nums text-foreground">{fmtNumber(r.count)}</td>
-                  <td className="py-[3px] text-right text-[9.5px] tabular-nums text-muted-foreground">{share}%</td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-      ) : (
-        <div className="mt-1.5 text-[10.5px] text-muted-foreground">无报错</div>
-      )}
-    </div>
-  );
+  const renderTreeSection = (
+    tier: BucketTier,
+    source: string,
+    secLabel: string | null,
+    agentTotal: number,
+    agentMeta: string | null,
+    rows: AttributionSliceRow[],
+    nested: boolean,
+    firstSection: boolean,
+  ) => {
+    const meta = sourceMeta(source);
+    const secIsFirst = firstSection && Boolean(secLabel);
+    const agentIsFirst = firstSection && !secLabel;
+    return (
+      <Fragment key={`${tier}:${source}`}>
+        {secLabel && (
+          <tr>
+            <td
+              colSpan={2}
+              className="pb-0.5 pt-2 pr-1 text-[10px] font-medium tracking-[0.04em] text-muted-foreground"
+            >
+              {secLabel}
+            </td>
+            <td className={cn("band-col", secIsFirst && "band-top")} />
+            <td />
+          </tr>
+        )}
+        <tr className="transition-colors hover:[&>td]:text-foreground">
+          <td className="py-1 pr-1 align-middle">
+            <div className={cn("flex min-w-0 items-center gap-1.5", nested && "pl-2")}>
+              <Swatch tier={tier} source={source} />
+              <span
+                className="shrink-0 text-[11px] font-medium"
+                style={tier === "sub" ? { color: meta?.textVar } : { color: "var(--cds-text-primary)" }}
+              >
+                {sourceLabel(source)}
+              </span>
+              {agentMeta && (
+                <span className="min-w-0 truncate text-[9.5px] tabular-nums text-muted-foreground">
+                  {agentMeta}
+                </span>
+              )}
+            </div>
+          </td>
+          <td className="px-1 py-1 text-center text-[10px] text-foreground/55">—</td>
+          <td
+            className={cn(
+              "band-col px-1 py-1 text-center text-[11px] font-semibold tabular-nums text-foreground",
+              agentIsFirst && "band-top",
+            )}
+          >
+            {fmtNumber(agentTotal)}
+          </td>
+          <td className="px-1 py-1 text-center text-[11px] tabular-nums text-foreground/55">
+            {pctOfGrand(agentTotal)}
+          </td>
+        </tr>
+        {rows.map((r, idx) => {
+          const last = idx === rows.length - 1;
+          return (
+            <tr key={r.key} className="transition-colors hover:[&>td]:text-foreground">
+              <td className="relative py-[2.5px] pr-1 align-middle">
+                <span
+                  className={cn(
+                    "absolute top-0 w-px bg-border",
+                    nested ? "left-[11.5px]" : "left-[3.5px]",
+                    last ? "h-1/2" : "bottom-0",
+                  )}
+                  aria-hidden
+                />
+                <span
+                  className={cn(
+                    "absolute top-1/2 h-px w-[6px] bg-border",
+                    nested ? "left-[11.5px]" : "left-[3.5px]",
+                  )}
+                  aria-hidden
+                />
+                <div className={cn("flex min-w-0 items-center gap-1.5", nested ? "pl-[22px]" : "pl-[14px]")}>
+                  <Swatch tier={tier} source={source} opacity={modelOpacity(idx, r.other)} />
+                  <span
+                    className={cn(
+                      "min-w-0 truncate",
+                      r.mono ? "font-mono text-[10px]" : "text-[10.5px]",
+                      r.other ? "text-muted-foreground" : "text-foreground/75",
+                    )}
+                    title={r.mono ? `${r.label} 工具报错` : r.label}
+                  >
+                    {r.label}
+                  </span>
+                </div>
+              </td>
+              <td className="px-1 py-[2.5px] text-center text-[9.5px] tabular-nums text-muted-foreground">
+                {r.kindTag ?? "—"}
+              </td>
+              <td className="band-col px-1 py-[2.5px] text-center text-[10.5px] font-medium tabular-nums text-foreground">
+                {fmtNumber(r.count)}
+              </td>
+              <td className="px-1 py-[2.5px] text-center text-[10px] tabular-nums text-foreground/55">
+                {pctOfGrand(r.count)}
+              </td>
+            </tr>
+          );
+        })}
+      </Fragment>
+    );
+  };
 
   const statItems: { label: string; value: string }[] = [
     { label: "主模型报错", value: String(mainModelErr) },
@@ -1312,49 +1418,101 @@ function ErrorAttributionHintCard({
   return (
     <div className="w-full">
       <div className="flex items-center justify-between gap-2">
-        <span className="truncate text-[10px] font-medium tracking-[0.04em] text-muted-foreground">报错归属</span>
+        <span className="truncate text-[10px] font-medium tracking-[0.04em] text-muted-foreground">
+          报错归属{showSubUnit ? " · 按执行单元拆分" : ""}
+        </span>
         {showSubUnit && <Legend />}
       </div>
 
-      <div className="mt-1">
-        {renderUnit("main", mainSource, "主智能体", mainTotal, "次报错", mainRows, mainAllCount)}
+      <div className="mt-1.5 flex items-baseline gap-1.5">
+        <span className="text-[22px] font-semibold leading-none tabular-nums">
+          {fmtNumber(grandTotal)}
+        </span>
+        <span className="text-[11px] text-muted-foreground">次报错</span>
+        <span className="ml-auto truncate text-[11px] tabular-nums text-foreground/75">{heroAux}</span>
       </div>
 
-      {showSubUnit && (
-        <div className="mt-3 border-t border-border/50 pt-3">
-          {renderUnit("sub", effSubSource, "子智能体", subTotal, subUnitLabel, subRows, subAllCount)}
-        </div>
+      {barGroups.length > 0 && <CompositionBar groups={barGroups} />}
+
+      {(mainRows.length > 0 || showSubUnit) && (
+        <table className="mt-2.5 w-full table-fixed border-separate border-spacing-0">
+          <colgroup>
+            <col />
+            <col style={{ width: 48 }} />
+            <col style={{ width: 58 }} />
+            <col style={{ width: 52 }} />
+          </colgroup>
+          <thead>
+            <tr>
+              <th className="py-1.5 pl-0 text-left text-[10px] font-medium tracking-[0.04em] text-muted-foreground">
+                归属 / 报错项
+              </th>
+              <th className="px-1 py-1.5 text-center text-[10px] font-medium tracking-[0.04em] text-muted-foreground">
+                类别
+              </th>
+              <th className="px-0.5 py-1.5 text-center text-[10px] font-medium tracking-[0.04em] text-foreground">
+                <span className="inline-block rounded-full bg-foreground px-2 py-px font-semibold text-popover">
+                  次数
+                </span>
+              </th>
+              <th className="px-1 py-1.5 text-center text-[10px] font-medium tracking-[0.04em] text-muted-foreground">
+                占总
+              </th>
+            </tr>
+          </thead>
+          <tbody>
+            {renderTreeSection(
+              "main",
+              mainSource,
+              showSubUnit ? "主智能体" : null,
+              mainTotal,
+              null,
+              mainRows,
+              false,
+              true,
+            )}
+            {showSubUnit &&
+              renderTreeSection(
+                "sub",
+                effSubSource,
+                "子智能体",
+                subTotal,
+                hasFailedWorkers && workerSummary
+                  ? `/ ${fmtNumber(workerSummary.totalRuns)} Worker`
+                  : null,
+                subRows,
+                true,
+                false,
+              )}
+            <tr>
+              <td className="border-t border-border/50 pt-1.5 text-[11px] font-medium text-foreground/70">
+                合计
+              </td>
+              <td className="border-t border-border/50 pt-1.5" />
+              <td className="band-col band-bottom border-t border-border/50 px-1 py-1.5 text-center text-[11px] font-bold tabular-nums text-foreground">
+                {fmtNumber(grandTotal)}
+              </td>
+              <td className="border-t border-border/50 px-1 py-1.5 text-center text-[11px] font-medium tabular-nums text-foreground/70">
+                {grandTotal > 0 ? "100%" : "—"}
+              </td>
+            </tr>
+          </tbody>
+        </table>
       )}
 
       {hasExpectedNonzero && (
-        <div className="mt-3 border-t border-border/50 pt-3">
+        <div className="mt-2.5 border-t border-border/50 pt-2">
           <div className="flex items-center justify-between gap-2">
             <div className="flex min-w-0 items-center gap-1.5">
               <span className="size-1.5 shrink-0 rounded-full bg-muted-foreground/45" aria-hidden />
-              <span className="truncate text-[11px] font-medium" style={{ color: "var(--cds-text-primary)" }}>
+              <span className="truncate text-[10.5px] font-medium" style={{ color: "var(--cds-text-primary)" }}>
                 非零退出（不计入报错）
               </span>
             </div>
-            <div className="flex shrink-0 items-baseline gap-1 tabular-nums">
-              <span className="text-[20px] font-semibold leading-none">{fmtNumber(expectedTotal)}</span>
-              <span className="text-[11px] text-muted-foreground">次</span>
-            </div>
-          </div>
-          <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-muted-foreground">
-            {mainExpectedNonzero > 0 && (
-              <span className="inline-flex items-center gap-1">
-                <Swatch tier="main" source={mainSource} />
-                主智能体{" "}
-                <span className="font-medium text-foreground tabular-nums">{fmtNumber(mainExpectedNonzero)}</span>
-              </span>
-            )}
-            {childExpectedNonzero > 0 && (
-              <span className="inline-flex items-center gap-1">
-                <Swatch tier="sub" source={effSubSource} />
-                子智能体{" "}
-                <span className="font-medium text-foreground tabular-nums">{fmtNumber(childExpectedNonzero)}</span>
-              </span>
-            )}
+            <span className="shrink-0 text-[11px] font-semibold tabular-nums">
+              {fmtNumber(expectedTotal)}{" "}
+              <span className="text-[10px] font-normal text-muted-foreground">次</span>
+            </span>
           </div>
           {expectedChips.length > 0 && (
             <div className="mt-1.5 flex flex-wrap gap-1.5">
@@ -1370,9 +1528,6 @@ function ErrorAttributionHintCard({
               ))}
             </div>
           )}
-          <div className="mt-1.5 text-[9.5px] leading-snug text-muted-foreground/75">
-            仅将高置信语义的正常非零退出单列（如 diff 有差异、grep / rg 无匹配）；调用记录保留，不计入报错数与红点。
-          </div>
         </div>
       )}
 
@@ -1386,9 +1541,9 @@ function ErrorAttributionHintCard({
           </div>
         )}
         {okReceipts != null && `正常回执 ${fmtNumber(okReceipts)} 次 · `}
-        模型 / 工具报错按调用状态计{showSubUnit ? "（含全部子任务，重试另计）" : "（重试另计）"}；预期非零退出单列，不计入报错数与红点；Worker 失败按进程退出计，未返回结果的工具中断不计工具报错
+        模型 / 工具报错按调用状态计{showSubUnit ? "（含全部子任务，重试另计）" : "（重试另计）"}；预期非零退出单列，不计入报错数；Worker 失败按进程退出计
         {hiddenInSingleScope && (
-          <div className="mt-0.5">当前单源视图子智能体仅作外部归属提示，未计入行内红点与调用卡的非零退出说明。</div>
+          <div className="mt-0.5">当前单源视图子智能体仅作外部归属提示，未计入报错列与非零退出说明。</div>
         )}
       </div>
     </div>
@@ -1506,6 +1661,15 @@ function buildGroupTimeline(
 
   items.sort((a, b) => a.sortTime - b.sortTime);
   return items;
+}
+
+function SummaryStat({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="flex min-w-0 items-baseline gap-1.5">
+      <span className="text-[10px] tracking-[0.06em] text-muted-foreground">{label}</span>
+      <span className="truncate text-[15px] font-semibold tabular-nums">{value}</span>
+    </div>
+  );
 }
 
 export function RequestLog({
@@ -2305,7 +2469,64 @@ export function RequestLog({
     [othersBursts],
   );
 
-  const layout = useMemo(() => computeRequestColumns(containerW, showTime), [containerW, showTime]);
+  // 按当前已加载可见行动态估算「模型」列实际需求宽度，避免固定 174px 导致右侧大块空白
+  const modelNeedPx = useMemo(() => {
+    let maxNeed = 0;
+    if (isOthersView) {
+      for (const b of othersBursts) {
+        const distinct = new Map<string, { members: Array<{ modelId: string; tokens: number }> }>();
+        for (const m of b.models) {
+          const key = normalizeModelKey(m.modelId);
+          const cur = distinct.get(key) ?? { members: [] };
+          cur.members.push({ modelId: m.modelId, tokens: m.inputTokens + m.outputTokens });
+          distinct.set(key, cur);
+        }
+        let primaryLabel = normalizeModelKey(b.primaryModel);
+        let bestTok = -1;
+        for (const [key, entry] of distinct) {
+          const tot = entry.members.reduce((s, x) => s + x.tokens, 0);
+          if (tot > bestTok) {
+            bestTok = tot;
+            primaryLabel = pickCanonicalModelLabel(key, entry.members);
+          }
+        }
+        const otherCnt = Math.max(0, distinct.size - 1);
+        const extra = otherCnt > 0 ? 12 + estimateMono10Width(`+${otherCnt}`) : 0;
+        maxNeed = Math.max(maxNeed, estimateModelCellNeed(primaryLabel, extra));
+      }
+      return maxNeed;
+    }
+
+    for (const g of groups) {
+      const primary = groupPrimaryModel(g);
+      if (primary) {
+        const distinct = new Set(g.requests.map((r) => normalizeModelKey(r.modelId)));
+        const otherCnt = Math.max(0, distinct.size - 1);
+        const extra = otherCnt > 0 ? 12 + estimateMono10Width(`+${otherCnt}`) : 0;
+        maxNeed = Math.max(maxNeed, estimateModelCellNeed(primary.modelId, extra));
+      }
+      if (expanded.has(g.sessionId)) {
+        for (const r of g.requests) {
+          let metaExtra = 0;
+          if (r.status === "running") metaExtra = 36;
+          else if (r.status === "error" || r.status === "cancelled" || r.contextExceeded) metaExtra = 28;
+          else if ((r.retryCount ?? 0) > 0) metaExtra = 38;
+          else if ((r.reasoningTokens ?? 0) > 0 && r.outputTokens > 0) metaExtra = 32;
+          maxNeed = Math.max(maxNeed, estimateModelCellNeed(r.modelId, metaExtra));
+        }
+      }
+    }
+    return maxNeed;
+  }, [isOthersView, othersBursts, groups, expanded]);
+
+  const modelW = useMemo(
+    () => resolveDynamicModelWidth(containerW, modelNeedPx),
+    [containerW, modelNeedPx],
+  );
+  const layout = useMemo(
+    () => computeRequestColumns(containerW, showTime, modelW),
+    [containerW, showTime, modelW],
+  );
   const showSourceDot = effectiveSource === "all";
   const nowMs = liveSummary?.sampledAt ?? Date.now();
   const rangeExcludesNow = Boolean(
@@ -2423,7 +2644,7 @@ export function RequestLog({
 
   const emptyState = (text: string, icon = false) => (
     <tr>
-      <td colSpan={showTime ? 9 : 8} className="px-2 py-14">
+      <td colSpan={showTime ? 10 : 9} className="px-2 py-14">
         <div className="flex flex-col items-center gap-2 text-[13px] text-muted-foreground">
           {icon && <ScrollText size={18} className="opacity-50" />}
           {text}
@@ -2431,6 +2652,61 @@ export function RequestLog({
       </td>
     </tr>
   );
+
+  const firstPageTotals = query.data?.pages[0]?.totals;
+  const summaryStats = useMemo(() => {
+    if (isOthersView) {
+      return {
+        requests:
+          othersFirstPage?.filteredCalls ??
+          othersBursts.reduce((sum, b) => sum + b.calls, 0),
+        sessionsLabel: "波次",
+        sessions: othersFirstPage?.total ?? othersBursts.length,
+        tokens:
+          othersFirstPage?.filteredTokens ??
+          othersBursts.reduce((sum, b) => sum + b.inputTokens + b.outputTokens, 0),
+        errors:
+          othersFirstPage?.filteredErrors ??
+          othersBursts.reduce((sum, b) => sum + b.errors, 0),
+        hintSubtitle: "点击波次行展开调用明细 · 悬停数字或角标查看分布 · 点击列头排序",
+      };
+    }
+    if (firstPageTotals) {
+      return {
+        requests: firstPageTotals.requests,
+        sessionsLabel: "会话",
+        sessions: firstPageTotals.sessions,
+        tokens: firstPageTotals.tokens,
+        errors: firstPageTotals.errors,
+        hintSubtitle: "点击对话行展开步骤明细 · 悬停角标或数字查看明细 · 点击列头排序",
+      };
+    }
+    let requests = 0;
+    let tokens = 0;
+    let errors = 0;
+    for (const g of groups) {
+      for (const r of g.requests) {
+        requests += Math.max(1, r.callCount ?? 1);
+        tokens += r.inputTokens + r.outputTokens;
+      }
+      errors += g.rowErrorCount ?? 0;
+    }
+    return {
+      requests,
+      sessionsLabel: "会话",
+      sessions: query.data?.pages[0]?.total ?? groups.length,
+      tokens,
+      errors,
+      hintSubtitle: "点击对话行展开步骤明细 · 悬停角标或数字查看明细 · 点击列头排序",
+    };
+  }, [
+    isOthersView,
+    othersFirstPage,
+    othersBursts,
+    firstPageTotals,
+    groups,
+    query.data?.pages,
+  ]);
 
   const titleNode = (
     <span className="inline-flex min-w-0 items-center gap-2 whitespace-nowrap">
@@ -2581,6 +2857,15 @@ export function RequestLog({
 
   return (
     <Panel title={titleNode} actions={headerActions}>
+      <div className="flex flex-wrap items-baseline gap-x-6 gap-y-2 px-1 pb-3">
+        <SummaryStat label="请求" value={fmtNumber(summaryStats.requests)} />
+        <SummaryStat label={summaryStats.sessionsLabel} value={fmtNumber(summaryStats.sessions)} />
+        <SummaryStat label="Tokens" value={fmtTokens(summaryStats.tokens)} />
+        <SummaryStat label="错误" value={fmtNumber(summaryStats.errors)} />
+        <span className="ml-auto hidden text-[11px] text-muted-foreground md:inline">
+          {summaryStats.hintSubtitle}
+        </span>
+      </div>
       {isOthersView && (
         <OthersFilterStrip
           clients={othersClients}
@@ -2669,6 +2954,20 @@ export function RequestLog({
               </th>
               <SortableTh col="cost" activeCol={sort.key ?? ("" as RequestLogSortKey)} dir={sort.dir} onSort={toggleSort}>
                 费用
+              </SortableTh>
+              <SortableTh
+                col="errors"
+                activeCol={sort.key ?? ("" as RequestLogSortKey)}
+                dir={sort.dir}
+                onSort={toggleSort}
+                align="center"
+                hint={
+                  <HintText title="报错归属">
+                    该会话（或波次）内模型请求与工具调用的真实报错总数（不含预期非零退出）；悬停红色药丸查看主 / 子智能体报错归属矩阵，点击列头可按报错数排序。
+                  </HintText>
+                }
+              >
+                报错
               </SortableTh>
             </tr>
           </thead>
@@ -2776,6 +3075,9 @@ export function RequestLog({
                 const rDeltas = flyingDeltas[rKey];
                 const elapsedRunningMs = rowRunning ? Math.max(0, nowMs - r.startedAt) : null;
                 const stepTier: BucketTier = child || nestedInSubtask ? "sub" : "main";
+                const stepCalls = Math.max(1, r.callCount ?? 1);
+                const stepToolErrors = (r.tools ?? []).reduce((sum, t) => sum + t.errors, 0);
+                const stepErrCount = (r.status === "error" ? stepCalls : 0) + stepToolErrors;
 
                 return (
                   <tr
@@ -2823,14 +3125,6 @@ export function RequestLog({
                         >
                           #{String(r.seq && r.seq > 0 ? r.seq : idx + 1).padStart(2, "0")}
                         </span>
-                        {(r.callCount ?? 1) > 1 && (
-                          <span
-                            className="shrink-0 rounded-full bg-src-hermes-soft px-1.5 py-px font-mono text-[9.5px] text-src-hermes-text tabular-nums"
-                            title={`该小时桶包含 ${fmtNumber(r.callCount ?? 1)} 次会话汇总调用`}
-                          >
-                            ×{fmtNumber(r.callCount ?? 1)}
-                          </span>
-                        )}
                         {!nestedInSubtask && child && r.source !== g.source && (
                           <SourceDot
                             source={r.source}
@@ -2863,7 +3157,7 @@ export function RequestLog({
                           <ShimmerTitle
                             active
                             liveTps={childLiveTps}
-                            className="text-[11.5px] font-medium"
+                            className={cn("text-[11.5px] font-medium", HOVER_DIM)}
                             title={action.primary}
                           >
                             {action.primary}
@@ -2908,6 +3202,7 @@ export function RequestLog({
                             <span
                               className={cn(
                                 "min-w-0 flex-1 truncate text-[11px] text-foreground/75",
+                                HOVER_DIM,
                                 action.isMono && "font-mono",
                               )}
                             >
@@ -2918,6 +3213,7 @@ export function RequestLog({
                           <span
                             className={cn(
                               "min-w-0 flex-1 truncate text-[11.5px]",
+                              HOVER_DIM,
                               r.status === "error"
                                 ? "text-danger"
                                 : r.status === "cancelled"
@@ -2929,6 +3225,17 @@ export function RequestLog({
                             {action.primary}
                           </span>
                         )}
+                        {stepCalls > 1 && (
+                          <span
+                            className={cn(
+                              "shrink-0 rounded-full bg-src-hermes-soft px-1.5 py-0.5 font-mono text-[10px] leading-none text-src-hermes-text tabular-nums",
+                              HOVER_DIM,
+                            )}
+                            title={`该小时桶包含 ${fmtNumber(stepCalls)} 次会话汇总调用`}
+                          >
+                            ×{fmtNumber(stepCalls)}
+                          </span>
+                        )}
                       </div>
                     </td>
                     {showTime && (
@@ -2937,7 +3244,7 @@ export function RequestLog({
                       </td>
                     )}
                     <td className={cn(TD_BASE, "max-w-0")}>
-                      <div className="flex min-w-0 items-center gap-1.5">
+                      <div className={cn("flex min-w-0 items-center gap-1.5", HOVER_DIM)}>
                         <span
                           className="inline-block max-w-full truncate rounded bg-accent/70 px-1.5 py-0.5 font-mono text-[10px] text-foreground/90"
                           title={r.modelId}
@@ -2979,7 +3286,7 @@ export function RequestLog({
                         align="end"
                         openDelay={180}
                       >
-                        <span className="flex w-full justify-center">
+                        <span className={cn("flex w-full justify-center", HOVER_DIM)}>
                           <TtftPill ms={r.timeToFirstTokenMs} />
                         </span>
                       </Hint>
@@ -2996,7 +3303,7 @@ export function RequestLog({
                           align="end"
                           openDelay={180}
                         >
-                          <span className="flex w-full justify-center">
+                          <span className={cn("flex w-full justify-center", HOVER_DIM)}>
                             <HitRatePill
                               read={r.cacheReadTokens}
                               input={r.inputTokens}
@@ -3018,7 +3325,7 @@ export function RequestLog({
                           align="end"
                           openDelay={180}
                         >
-                          <span className="inline-flex justify-end">
+                          <span className={cn("inline-flex justify-end", HOVER_DIM)}>
                             <OdometerTokens
                               key={`${rKey}:${scopeKey}`}
                               value={tokenTotal}
@@ -3049,7 +3356,7 @@ export function RequestLog({
                         openDelay={160}
                       >
                         {rowRunning ? (
-                          <div className="flex flex-col items-end leading-tight">
+                          <div className={cn("flex flex-col items-end leading-tight", HOVER_DIM)}>
                             <span className="text-[11px] text-foreground/80">
                               {elapsedRunningMs != null
                                 ? fmtElapsedCompact(elapsedRunningMs)
@@ -3058,7 +3365,7 @@ export function RequestLog({
                             <span className="text-[9.5px] text-muted-foreground">在途</span>
                           </div>
                         ) : (
-                          <div className="flex flex-col items-end leading-tight">
+                          <div className={cn("flex flex-col items-end leading-tight", HOVER_DIM)}>
                             <span>{fmtSpeed(r.tokensPerSec)}</span>
                             <span className="text-[10px] text-muted-foreground">
                               解 {fmtSpeed(r.decodeTokensPerSec)}
@@ -3091,7 +3398,30 @@ export function RequestLog({
                       {rowRunning ? (
                         <EmptyDash />
                       ) : (
-                        <SplitCost singleCost={r.cost} singleCurrency={r.currency} />
+                        <span className={cn("inline-flex justify-end", HOVER_DIM)}>
+                          <SplitCost singleCost={r.cost} singleCurrency={r.currency} />
+                        </span>
+                      )}
+                    </td>
+                    <td className={cn(TD_BASE, "text-center")}>
+                      {stepErrCount > 0 ? (
+                        <span
+                          className={cn(
+                            "inline-flex items-center justify-center rounded-full bg-danger/10 px-2 py-px text-[11px] font-medium tabular-nums text-danger",
+                            HOVER_DIM,
+                          )}
+                          title={
+                            r.status === "error" && stepToolErrors > 0
+                              ? `模型失败 ${fmtNumber(stepCalls)} 次、工具报错 ${fmtNumber(stepToolErrors)} 次`
+                              : r.status === "error"
+                                ? r.errorMessage ?? "模型请求失败"
+                                : `本步工具报错 ${fmtNumber(stepToolErrors)} 次`
+                          }
+                        >
+                          {fmtNumber(stepErrCount)}
+                        </span>
+                      ) : (
+                        <EmptyDash className="opacity-65" />
                       )}
                     </td>
                   </tr>
@@ -3129,7 +3459,7 @@ export function RequestLog({
                         <ShimmerTitle
                           active={isLive}
                           liveTps={liveTps}
-                          className="text-[12.5px] font-semibold"
+                          className={cn("text-[12.5px] font-semibold", HOVER_DIM)}
                           title={
                             g.title
                               ? `${g.title}${g.project ? `\n项目：${g.project}` : ""}${
@@ -3209,38 +3539,9 @@ export function RequestLog({
                             </span>
                           </Hint>
                         )}
-                        {rowErrorCount > 0 && (
-                          <Hint
-                            className={cn(BREAKDOWN_CARD_CLASS, "w-[360px]")}
-                            openDelay={120}
-                            content={
-                              <ErrorAttributionHintCard
-                                mainSource={g.source}
-                                subSource={
-                                  workerSummary && workerSummary.totalRuns > 0
-                                    ? "dsh"
-                                    : g.requests.find((rr) => isGroupChildRow(g, rr))?.source ?? null
-                                }
-                                breakdown={g.errorBreakdown ?? null}
-                                workerSummary={workerSummary}
-                                ownWorker={
-                                  ownWorkerOutcome && !ownWorkerOutcome.ok ? ownWorkerOutcome : null
-                                }
-                                hiddenInSingleScope={hiddenWorkerChildren}
-                              />
-                            }
-                          >
-                            <span
-                              className="inline-flex shrink-0 cursor-default items-center gap-1 text-[10px] text-danger tabular-nums"
-                              onClick={(e) => e.stopPropagation()}
-                            >
-                              <StatusDot kind="error" />
-                              {rowErrorCount}
-                            </span>
-                          </Hint>
-                        )}
                         <Hint
                           className={BREAKDOWN_CARD_CLASS}
+                          align="end"
                           openDelay={160}
                           content={
                             <GroupBreakdown
@@ -3254,9 +3555,12 @@ export function RequestLog({
                             aria-label={
                               rowExpectedNonzeroCount > 0
                                 ? `${fmtNumber(s.calls)} 次调用，另有 ${fmtNumber(rowExpectedNonzeroCount)} 次非零退出（不计入报错）`
-                                : undefined
+                                : `${fmtNumber(s.calls)} 次调用`
                             }
-                            className="shrink-0 rounded-full bg-accent px-1.5 py-0.5 text-[10px] text-muted-foreground tabular-nums transition-colors hover:text-foreground"
+                            className={cn(
+                              "shrink-0 rounded-full bg-accent px-1.5 py-0.5 text-[10px] leading-none text-muted-foreground tabular-nums",
+                              HOVER_DIM,
+                            )}
                           >
                             {fmtNumber(s.calls)}
                           </span>
@@ -3280,7 +3584,7 @@ export function RequestLog({
                             openDelay={200}
                             content={<GroupBreakdown g={g} metric="model" />}
                           >
-                            <span className="flex min-w-0 items-center gap-1">
+                            <span className={cn("flex min-w-0 items-center gap-1", HOVER_DIM)}>
                               <span className="inline-block max-w-full truncate rounded bg-accent/70 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
                                 {shortModelId(primaryModel.modelId)}
                               </span>
@@ -3288,7 +3592,7 @@ export function RequestLog({
                                 <button
                                   type="button"
                                   onClick={(e) => e.stopPropagation()}
-                                  className="shrink-0 rounded px-1 py-0.5 text-[10px] font-medium text-muted-foreground tabular-nums transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-clay/40"
+                                  className="shrink-0 rounded px-1 py-0.5 text-[10px] font-medium text-muted-foreground tabular-nums focus-visible:ring-2 focus-visible:ring-clay/40"
                                   aria-label={`查看本次对话的全部 ${s.modelUsage.otherCount + 1} 个模型用量`}
                                 >
                                   +{s.modelUsage.otherCount}
@@ -3308,7 +3612,7 @@ export function RequestLog({
                         align="end"
                         openDelay={180}
                       >
-                        <span className="flex w-full justify-center">
+                        <span className={cn("flex w-full justify-center", HOVER_DIM)}>
                           <TtftPill ms={s.ttft} thresholds={convTtftThresholds} />
                         </span>
                       </Hint>
@@ -3320,7 +3624,7 @@ export function RequestLog({
                         openDelay={180}
                         content={<GroupBreakdown g={g} metric="hit" />}
                       >
-                        <span className="flex w-full justify-center">
+                        <span className={cn("flex w-full justify-center", HOVER_DIM)}>
                           <HitRatePill read={s.cacheRead} input={s.input} write={s.cacheCreate} />
                         </span>
                       </Hint>
@@ -3332,7 +3636,7 @@ export function RequestLog({
                         openDelay={160}
                         content={<GroupBreakdown g={g} metric="tokens" />}
                       >
-                        <div className="flex w-full flex-col items-end gap-1">
+                        <div className={cn("flex w-full flex-col items-end gap-1", HOVER_DIM)}>
                           <OdometerTokens
                             key={`${gKey}:${scopeKey}`}
                             value={gTokens}
@@ -3371,7 +3675,7 @@ export function RequestLog({
                         align="end"
                         openDelay={160}
                       >
-                        <div className="flex flex-col items-end leading-tight">
+                        <div className={cn("flex flex-col items-end leading-tight", HOVER_DIM)}>
                           <span>{fmtSpeed(s.speed)}</span>
                           <span className="text-[10px] text-muted-foreground">
                             解 {fmtSpeed(s.decode)}
@@ -3404,7 +3708,7 @@ export function RequestLog({
                           align="end"
                           openDelay={160}
                         >
-                          <div className="flex flex-col items-end leading-tight tabular-nums">
+                          <div className={cn("flex flex-col items-end leading-tight tabular-nums", HOVER_DIM)}>
                             <span>{fmtSpeed(s.flow)}</span>
                             {hasConcurrency(s.concurrency) && (
                               <span className="text-[10px] text-muted-foreground">
@@ -3424,10 +3728,46 @@ export function RequestLog({
                         openDelay={180}
                         content={<GroupBreakdown g={g} metric="cost" />}
                       >
-                        <span className="inline-flex justify-end">
+                        <span className={cn("inline-flex justify-end", HOVER_DIM)}>
                           <SplitCost usd={s.costUsd} cny={s.costCny} primary={groupPrimaryCurrency(g)} />
                         </span>
                       </Hint>
+                    </td>
+                    <td className={cn(TD_BASE, "py-0 text-center")}>
+                      {rowErrorCount > 0 ? (
+                        <Hint
+                          className={cn(BREAKDOWN_CARD_CLASS, "w-[348px]")}
+                          align="end"
+                          openDelay={120}
+                          content={
+                            <ErrorAttributionHintCard
+                              mainSource={g.source}
+                              subSource={
+                                workerSummary && workerSummary.totalRuns > 0
+                                  ? "dsh"
+                                  : g.requests.find((rr) => isGroupChildRow(g, rr))?.source ?? null
+                              }
+                              breakdown={g.errorBreakdown ?? null}
+                              workerSummary={workerSummary}
+                              ownWorker={
+                                ownWorkerOutcome && !ownWorkerOutcome.ok ? ownWorkerOutcome : null
+                              }
+                              hiddenInSingleScope={hiddenWorkerChildren}
+                            />
+                          }
+                        >
+                          <div
+                            className={cn("flex min-h-[38px] w-full cursor-default items-center justify-center", HOVER_DIM)}
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <span className="inline-flex items-center justify-center rounded-full bg-danger/10 px-2 py-px text-[11px] font-medium tabular-nums text-danger">
+                              {fmtNumber(rowErrorCount)}
+                            </span>
+                          </div>
+                        </Hint>
+                      ) : (
+                        <EmptyDash className="opacity-65" />
+                      )}
                     </td>
                   </tr>
 
@@ -3559,46 +3899,44 @@ export function RequestLog({
                                   <ShimmerTitle
                                     active
                                     liveTps={subLiveTps}
-                                    className="text-[11.5px] font-medium"
+                                    className={cn("text-[11.5px] font-medium", HOVER_DIM)}
                                     title={item.title}
                                   >
                                     {item.title}
                                   </ShimmerTitle>
                                 ) : (
                                   <span
-                                    className="min-w-0 flex-1 truncate text-[11.5px] text-foreground/85"
+                                    className={cn("min-w-0 flex-1 truncate text-[11.5px] text-foreground/85", HOVER_DIM)}
                                     title={item.title}
                                   >
                                     {item.title}
                                   </span>
                                 )}
                                 {item.stats.calls > 0 && (
-                                  <span
-                                    className={cn(
-                                      "shrink-0 rounded-full px-1.5 py-px font-mono text-[10px] tabular-nums",
-                                      !item.isCrossSource && "bg-accent text-muted-foreground",
-                                    )}
-                                    style={
-                                      item.isCrossSource
-                                        ? {
-                                            background: subMeta?.softVar ?? "var(--cds-alpha-2)",
-                                            color: subMeta?.textVar ?? "var(--cds-text-secondary)",
-                                          }
-                                        : undefined
-                                    }
-                                    title={`点击${subOpen ? "收起" : "展开"}该子智能体内部 ${fmtNumber(item.stats.calls)} 步调用`}
+                                  <Hint
+                                    content={<SubtaskBreakdown rows={item.rows} source={item.source} metric="calls" />}
+                                    className={BREAKDOWN_CARD_CLASS}
+                                    align="end"
+                                    openDelay={180}
                                   >
-                                    {fmtNumber(item.stats.calls)} 步
-                                  </span>
-                                )}
-                                {item.stats.errors + item.toolErrors > 0 && (
-                                  <span
-                                    className="inline-flex shrink-0 items-center gap-1 text-[10px] text-danger tabular-nums"
-                                    title={`该子智能体内部失败模型请求 ${item.stats.errors} 条、失败工具调用 ${item.toolErrors} 次`}
-                                  >
-                                    <StatusDot kind="error" />
-                                    {item.stats.errors + item.toolErrors}
-                                  </span>
+                                    <span
+                                      style={
+                                        item.isCrossSource
+                                          ? {
+                                              background: subMeta?.softVar ?? "var(--cds-alpha-2)",
+                                              color: subMeta?.textVar ?? "var(--cds-text-secondary)",
+                                            }
+                                          : undefined
+                                      }
+                                      className={cn(
+                                        "shrink-0 rounded-full px-1.5 py-0.5 text-[10px] leading-none tabular-nums",
+                                        !item.isCrossSource && "bg-accent text-muted-foreground",
+                                        HOVER_DIM,
+                                      )}
+                                    >
+                                      {fmtNumber(item.stats.calls)} 步
+                                    </span>
+                                  </Hint>
                                 )}
                               </div>
                             </td>
@@ -3618,7 +3956,7 @@ export function RequestLog({
                                   className={BREAKDOWN_CARD_CLASS}
                                   openDelay={200}
                                 >
-                                  <div className="flex min-w-0 items-center gap-1">
+                                  <div className={cn("flex min-w-0 items-center gap-1", HOVER_DIM)}>
                                     <span className="inline-block max-w-full truncate rounded bg-accent/70 px-1.5 py-0.5 font-mono text-[10px] text-foreground/85">
                                       {shortModelId(item.stats.modelUsage.primary.modelId)}
                                     </span>
@@ -3631,7 +3969,7 @@ export function RequestLog({
                                 </Hint>
                               ) : subLivePhaseText ? (
                                 <span
-                                  className="font-mono text-[10px]"
+                                  className={cn("font-mono text-[10px]", HOVER_DIM)}
                                   style={{ color: subMeta?.textVar ?? "var(--cds-clay)" }}
                                 >
                                   {subLivePhaseText}
@@ -3655,7 +3993,7 @@ export function RequestLog({
                                   align="end"
                                   openDelay={180}
                                 >
-                                  <span className="flex w-full justify-center">
+                                  <span className={cn("flex w-full justify-center", HOVER_DIM)}>
                                     <TtftPill ms={item.stats.ttft} />
                                   </span>
                                 </Hint>
@@ -3671,7 +4009,7 @@ export function RequestLog({
                                   align="end"
                                   openDelay={180}
                                 >
-                                  <span className="flex w-full justify-center">
+                                  <span className={cn("flex w-full justify-center", HOVER_DIM)}>
                                     <HitRatePill
                                       read={item.stats.cacheRead}
                                       input={item.stats.input}
@@ -3691,7 +4029,7 @@ export function RequestLog({
                                   align="end"
                                   openDelay={180}
                                 >
-                                  <span className="inline-flex justify-end">
+                                  <span className={cn("inline-flex justify-end", HOVER_DIM)}>
                                     <OdometerTokens
                                       key={`${subCellKey}:${scopeKey}`}
                                       value={subTokens}
@@ -3722,7 +4060,7 @@ export function RequestLog({
                                   align="end"
                                   openDelay={160}
                                 >
-                                  <div className="flex flex-col items-end leading-tight">
+                                  <div className={cn("flex flex-col items-end leading-tight", HOVER_DIM)}>
                                     <span>
                                       {subIsLive && subLiveTps >= 1
                                         ? fmtSpeed(subLiveTps)
@@ -3736,7 +4074,7 @@ export function RequestLog({
                                   </div>
                                 </Hint>
                               ) : (
-                                <div className="flex flex-col items-end leading-tight">
+                                <div className={cn("flex flex-col items-end leading-tight", HOVER_DIM)}>
                                   <span className="text-[11px] text-foreground/80 tabular-nums">
                                     {item.liveSub && item.liveSub.elapsedMs >= 1000
                                       ? fmtElapsedCompact(item.liveSub.elapsedMs)
@@ -3776,7 +4114,7 @@ export function RequestLog({
                                   align="end"
                                   openDelay={180}
                                 >
-                                  <span className="inline-flex justify-end">
+                                  <span className={cn("inline-flex justify-end", HOVER_DIM)}>
                                     <SplitCost
                                       usd={item.stats.costUsd}
                                       cny={item.stats.costCny}
@@ -3786,6 +4124,31 @@ export function RequestLog({
                                 </Hint>
                               ) : (
                                 <EmptyDash />
+                              )}
+                            </td>
+                            <td className={cn(TD_BASE, "text-center")}>
+                              {item.stats.errors + item.toolErrors > 0 ? (
+                                <span
+                                  className={cn(
+                                    "inline-flex items-center justify-center rounded-full bg-danger/10 px-2 py-px text-[11px] font-medium tabular-nums text-danger",
+                                    HOVER_DIM,
+                                  )}
+                                  title={`该子智能体内部失败模型请求 ${item.stats.errors} 条、失败工具调用 ${item.toolErrors} 次`}
+                                >
+                                  {fmtNumber(item.stats.errors + item.toolErrors)}
+                                </span>
+                              ) : subWorkerFailed && subOutcome ? (
+                                <span
+                                  className={cn(
+                                    "inline-flex items-center justify-center rounded-full bg-danger/10 px-2 py-px text-[10.5px] font-medium text-danger",
+                                    HOVER_DIM,
+                                  )}
+                                  title={`Worker 失败：${workerFailureLabel(subOutcome)}`}
+                                >
+                                  失败
+                                </span>
+                              ) : (
+                                <EmptyDash className="opacity-65" />
                               )}
                             </td>
                           </tr>
@@ -3838,7 +4201,7 @@ export function RequestLog({
                                     {subLivePhaseText ?? "运行中"}
                                   </span>
                                 </td>
-                                <td className={TD_NUM}><EmptyDash /></td>
+                                <td className={cn(TD_BASE, "text-center")}><EmptyDash /></td>
                                 <td className={cn(TD_BASE, "text-center")}><EmptyDash className="text-[11px]" /></td>
                                 <td className={TD_NUM}><EmptyDash /></td>
                                 <td className={TD_NUM}>
@@ -3855,6 +4218,7 @@ export function RequestLog({
                                 </td>
                                 <td className={TD_NUM}><EmptyDash /></td>
                                 <td className={TD_NUM}><EmptyDash /></td>
+                                <td className={cn(TD_BASE, "text-center")}><EmptyDash className="opacity-65" /></td>
                               </tr>
                             )}
                         </Fragment>
@@ -3911,7 +4275,7 @@ export function RequestLog({
                             {liveInfo.mainPhase === "tool" ? "执行工具" : "思考等待"}
                           </span>
                         </td>
-                        <td className={TD_NUM}>
+                        <td className={cn(TD_BASE, "text-center")}>
                           <EmptyDash />
                         </td>
                         <td className={cn(TD_BASE, "text-center")}>
@@ -3938,6 +4302,9 @@ export function RequestLog({
                         <td className={TD_NUM}>
                           <EmptyDash />
                         </td>
+                        <td className={cn(TD_BASE, "text-center")}>
+                          <EmptyDash className="opacity-65" />
+                        </td>
                       </tr>
                     )}
                 </Fragment>
@@ -3947,7 +4314,7 @@ export function RequestLog({
               loadedCount === 0 &&
               Array.from({ length: 5 }).map((_, i) => (
                 <tr key={`sk-${i}`}>
-                  <td colSpan={showTime ? 9 : 8} className="px-2 py-2">
+                  <td colSpan={showTime ? 10 : 9} className="px-2 py-2">
                     <div className="h-4 w-full animate-pulse rounded bg-accent/60" />
                   </td>
                 </tr>

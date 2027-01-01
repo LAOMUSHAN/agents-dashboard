@@ -925,6 +925,9 @@ pub struct OthersBurstsPayload {
     pub page_size: i64,
     pub total_calls: i64,
     pub total_errors: i64,
+    pub filtered_calls: i64,
+    pub filtered_tokens: i64,
+    pub filtered_errors: i64,
     pub running: i64,
     pub last_call_at: Option<i64>,
     pub last_client: Option<String>,
@@ -1919,6 +1922,12 @@ pub fn query_others_bursts(
     }
 
     let total_running: i64 = built.iter().map(|x| x.burst.running).sum();
+    let filtered_calls: i64 = built.iter().map(|x| x.burst.calls).sum();
+    let filtered_tokens: i64 = built
+        .iter()
+        .map(|x| x.burst.input_tokens + x.burst.output_tokens)
+        .sum();
+    let filtered_errors: i64 = built.iter().map(|x| x.burst.errors).sum();
 
     // 列头排序（缺省按 ended_at 倒序；可空指标空值永远置底；默认运行中置顶）
     let sort_key = f.sort.as_deref().unwrap_or("updated");
@@ -1957,6 +1966,10 @@ pub fn query_others_bursts(
         let primary = match sort_key {
             "started" => cmp_i64(a.started_at, b.started_at),
             "calls" => cmp_i64(a.calls, b.calls),
+            "errors" => cmp_opt_f64(
+                (a.errors > 0).then_some(a.errors as f64),
+                (b.errors > 0).then_some(b.errors as f64),
+            ),
             "tokens" => cmp_i64(
                 a.input_tokens + a.output_tokens,
                 b.input_tokens + b.output_tokens,
@@ -1994,6 +2007,9 @@ pub fn query_others_bursts(
         page_size: ps,
         total_calls,
         total_errors,
+        filtered_calls,
+        filtered_tokens,
+        filtered_errors,
         running: total_running,
         last_call_at,
         last_client,

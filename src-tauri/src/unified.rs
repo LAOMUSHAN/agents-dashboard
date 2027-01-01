@@ -201,7 +201,7 @@ const EMPTY_ZCODE_SCHEMA: &str = "
     error_type TEXT, error_code TEXT, error_message TEXT
   );
   CREATE TABLE zc.session(id TEXT, parent_id TEXT, directory TEXT, title TEXT, task_type TEXT);
-  CREATE TABLE zc.tool_usage(tool_name TEXT, status TEXT, started_at INTEGER, duration_ms INTEGER);
+  CREATE TABLE zc.tool_usage(session_id TEXT, tool_name TEXT, status TEXT, started_at INTEGER, duration_ms INTEGER);
 ";
 
 pub fn open_query(
@@ -257,33 +257,52 @@ pub fn open_query(
     .map_err(|e| AppError::Unavailable(format!("填充会话查询面失败: {e}")))?;
 
     // 历史行属于 zcode 源：All 与 Zcode 都把它们并入，前端不需要新增来源选项。
+    let zc_tool_has_session = conn
+        .prepare("PRAGMA zc.table_info(tool_usage)")
+        .and_then(|mut st| {
+            let cols = st.query_map([], |r| r.get::<_, String>(1))?;
+            Ok(cols.flatten().any(|c| c == "session_id"))
+        })
+        .unwrap_or(false);
+    let zc_tool_sess_expr = if zc_tool_has_session {
+        "SELECT 'zcode', CASE WHEN COALESCE(session_id, '') <> '' THEN 'zc:' || session_id ELSE '' END, tool_name, status, started_at, duration_ms FROM zc.tool_usage"
+    } else {
+        "SELECT 'zcode', '', tool_name, status, started_at, duration_ms FROM zc.tool_usage"
+    };
     let zc_model = format!("{ZC_MODEL} UNION ALL {ZH_MODEL} UNION ALL {BENCH_ZC_MODEL}");
     let zc_tool = format!("{ZC_TOOL} UNION ALL {ZH_TOOL} UNION ALL {BENCH_ZC_TOOL}");
+    let zc_tool_s = format!("{zc_tool_sess_expr} UNION ALL {ZH_TOOL_SESS} UNION ALL {BENCH_ZC_TOOL_SESS}");
     let cx_model = format!("{CX_MODEL} UNION ALL {BENCH_CX_MODEL}");
     let cx_tool = format!("{CX_TOOL} UNION ALL {BENCH_CX_TOOL}");
+    let cx_tool_s = format!("{CX_TOOL_SESS} UNION ALL {BENCH_CX_TOOL_SESS}");
     let dsh_model = format!("{DSH_MODEL} UNION ALL {BENCH_DSH_MODEL}");
     let dsh_tool = format!("{DSH_TOOL} UNION ALL {BENCH_DSH_TOOL}");
+    let dsh_tool_s = format!("{DSH_TOOL_SESS} UNION ALL {BENCH_DSH_TOOL_SESS}");
     let cc_model = format!("{CLAUDE_MODEL} UNION ALL {BENCH_CLAUDE_MODEL}");
     let cc_tool = format!("{CLAUDE_TOOL} UNION ALL {BENCH_CLAUDE_TOOL}");
+    let cc_tool_s = format!("{CLAUDE_TOOL_SESS} UNION ALL {BENCH_CLAUDE_TOOL_SESS}");
     let ag_model = format!("{AG_MODEL} UNION ALL {BENCH_AG_MODEL}");
     let ag_tool = format!("{AG_TOOL} UNION ALL {BENCH_AG_TOOL}");
-    let (model, tool) = match filter {
+    let ag_tool_s = format!("{AG_TOOL_SESS} UNION ALL {BENCH_AG_TOOL_SESS}");
+    let (model, tool, tool_s) = match filter {
         SourceFilter::All => (
             format!("{zc_model} UNION ALL {cx_model} UNION ALL {dsh_model} UNION ALL {cc_model} UNION ALL {ag_model} UNION ALL {HM_MODEL} UNION ALL {MM_MODEL} UNION ALL {OTHERS_MODEL}"),
             format!("{zc_tool} UNION ALL {cx_tool} UNION ALL {dsh_tool} UNION ALL {cc_tool} UNION ALL {ag_tool} UNION ALL {HM_TOOL} UNION ALL {MM_TOOL} UNION ALL {OTHERS_TOOL}"),
+            format!("{zc_tool_s} UNION ALL {cx_tool_s} UNION ALL {dsh_tool_s} UNION ALL {cc_tool_s} UNION ALL {ag_tool_s} UNION ALL {HM_TOOL_SESS} UNION ALL {MM_TOOL_SESS} UNION ALL {OTHERS_TOOL_SESS}"),
         ),
-        SourceFilter::Zcode => (zc_model, zc_tool),
-        SourceFilter::Codex => (cx_model, cx_tool),
-        SourceFilter::Dsh => (dsh_model, dsh_tool),
-        SourceFilter::Claude => (cc_model, cc_tool),
-        SourceFilter::Antigravity => (ag_model, ag_tool),
-        SourceFilter::Hermes => (HM_MODEL.to_string(), HM_TOOL.to_string()),
-        SourceFilter::Mimo => (MM_MODEL.to_string(), MM_TOOL.to_string()),
-        SourceFilter::Others => (OTHERS_MODEL.to_string(), OTHERS_TOOL.to_string()),
+        SourceFilter::Zcode => (zc_model, zc_tool, zc_tool_s),
+        SourceFilter::Codex => (cx_model, cx_tool, cx_tool_s),
+        SourceFilter::Dsh => (dsh_model, dsh_tool, dsh_tool_s),
+        SourceFilter::Claude => (cc_model, cc_tool, cc_tool_s),
+        SourceFilter::Antigravity => (ag_model, ag_tool, ag_tool_s),
+        SourceFilter::Hermes => (HM_MODEL.to_string(), HM_TOOL.to_string(), HM_TOOL_SESS.to_string()),
+        SourceFilter::Mimo => (MM_MODEL.to_string(), MM_TOOL.to_string(), MM_TOOL_SESS.to_string()),
+        SourceFilter::Others => (OTHERS_MODEL.to_string(), OTHERS_TOOL.to_string(), OTHERS_TOOL_SESS.to_string()),
     };
     conn.execute_batch(&format!(
         "CREATE TEMP VIEW model_usage({MODEL_COLUMNS}) AS {model};
-         CREATE TEMP VIEW tool_usage({TOOL_COLUMNS}) AS {tool};"
+         CREATE TEMP VIEW tool_usage({TOOL_COLUMNS}) AS {tool};
+         CREATE TEMP VIEW tool_usage_with_session({TOOL_SESS_COLUMNS}) AS {tool_s};"
     ))
     .map_err(|e| AppError::Unavailable(format!("创建统一查询视图失败: {e}")))?;
     // 查询连接不允许写任何库（包括 attach 的 zcode）

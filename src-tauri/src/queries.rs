@@ -1204,6 +1204,161 @@ pub fn get_trend_by_provider(
     }
 }
 
+/// 将范围内真实工具报错（`tool_usage_with_session.status = 'error'`，不含 `expected_nonzero`）
+/// 按同 `(source, session_id)` 最近前置非运行态 `model_usage` 行归属到模型/代理/供应商/项目，
+/// 与内存分析引擎 `analytics.rs` 及请求日志保持严格同口径。
+#[derive(Default)]
+struct ToolErrorAttribution {
+    by_model: HashMap<String, i64>,
+    by_agent: HashMap<String, i64>,
+    by_provider: HashMap<String, i64>,
+    by_provider_model: HashMap<String, i64>,
+    by_project: HashMap<String, i64>,
+}
+
+fn attribute_tool_errors(
+    conn: &Connection,
+    range: &Range,
+) -> rusqlite::Result<ToolErrorAttribution> {
+    use rusqlite::types::Value as SqlVal;
+
+    let has_tool_view: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_temp_master WHERE type='view' AND name='tool_usage_with_session')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if !has_tool_view {
+        return Ok(ToolErrorAttribution::default());
+    }
+
+    let mut conds = vec![
+        "status = 'error'".to_string(),
+        "COALESCE(session_id, '') <> ''".to_string(),
+    ];
+    let mut vals: Vec<SqlVal> = Vec::new();
+    if let Some(f) = range.from {
+        conds.push("started_at >= ?".into());
+        vals.push(SqlVal::Integer(f));
+    }
+    if let Some(t) = range.to {
+        conds.push("started_at <= ?".into());
+        vals.push(SqlVal::Integer(t));
+    }
+    let tool_sql = format!(
+        "SELECT source, session_id, started_at FROM tool_usage_with_session WHERE {}",
+        conds.join(" AND ")
+    );
+    let mut st = conn.prepare(&tool_sql)?;
+    let error_rows: Vec<(String, String, i64)> = st
+        .query_map(params_from_iter(vals.iter()), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    if error_rows.is_empty() {
+        return Ok(ToolErrorAttribution::default());
+    }
+
+    let distinct_sids: Vec<String> = {
+        let set: HashSet<String> = error_rows.iter().map(|(_, sid, _)| sid.clone()).collect();
+        set.into_iter().collect()
+    };
+
+    struct CandidateRow {
+        started_at: i64,
+        model_id: String,
+        provider_id: String,
+        agent: String,
+        has_sess: bool,
+        project_dir: String,
+    }
+
+    let mut by_sess: HashMap<(String, String), Vec<CandidateRow>> = HashMap::new();
+    for chunk in distinct_sids.chunks(400) {
+        let ph = vec!["?"; chunk.len()].join(",");
+        let bind: Vec<SqlVal> = chunk.iter().map(|s| SqlVal::Text(s.clone())).collect();
+        let sql = format!(
+            "SELECT mu.source, mu.session_id, mu.started_at, mu.model_id, mu.provider_id,
+                    COALESCE(mu.agent, ''),
+                    CASE WHEN s.id IS NOT NULL THEN 1 ELSE 0 END,
+                    COALESCE(p.directory, s.directory, '')
+             FROM model_usage mu
+             LEFT JOIN session s ON s.id = mu.session_id
+             LEFT JOIN session p ON p.id = s.parent_id
+             WHERE mu.status <> 'running' AND mu.session_id IN ({ph})"
+        );
+        let mut mst = conn.prepare(&sql)?;
+        let rows = mst.query_map(params_from_iter(bind.iter()), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                CandidateRow {
+                    started_at: r.get(2)?,
+                    model_id: r.get(3)?,
+                    provider_id: r.get(4)?,
+                    agent: r.get(5)?,
+                    has_sess: r.get::<_, i64>(6)? != 0,
+                    project_dir: r.get(7)?,
+                },
+            ))
+        })?;
+        for row in rows {
+            let (src, sid, cand) = row?;
+            by_sess.entry((src, sid)).or_default().push(cand);
+        }
+    }
+
+    for list in by_sess.values_mut() {
+        list.sort_by(|a, b| {
+            a.started_at
+                .cmp(&b.started_at)
+                .then_with(|| a.model_id.cmp(&b.model_id))
+                .then_with(|| a.provider_id.cmp(&b.provider_id))
+                .then_with(|| a.agent.cmp(&b.agent))
+        });
+    }
+
+    let mut out = ToolErrorAttribution::default();
+    for (src, sid, ts) in error_rows {
+        let Some(list) = by_sess.get(&(src.clone(), sid)) else {
+            continue;
+        };
+        if list.is_empty() {
+            continue;
+        }
+        let pos = list.partition_point(|c| c.started_at <= ts);
+        let matched = &list[if pos > 0 { pos - 1 } else { 0 }];
+        *out.by_model
+            .entry(format!("{src}{KEY_SEP}{}", matched.model_id))
+            .or_insert(0) += 1;
+        *out.by_agent
+            .entry(format!("{src}{KEY_SEP}{}", matched.agent))
+            .or_insert(0) += 1;
+        *out.by_provider
+            .entry(format!("{src}{KEY_SEP}{}", matched.provider_id))
+            .or_insert(0) += 1;
+        *out.by_provider_model
+            .entry(format!(
+                "{src}{KEY_SEP}{}{KEY_SEP}{}",
+                matched.provider_id, matched.model_id
+            ))
+            .or_insert(0) += 1;
+        if matched.has_sess {
+            *out.by_project
+                .entry(matched.project_dir.clone())
+                .or_insert(0) += 1;
+        }
+    }
+    Ok(out)
+}
+
+/// 按来源 × 模型汇总:合并模型、供应商、项目的统计口径与请求日志完全对齐
 pub fn get_model_stats(conn: &Connection, range: &Range, pricing_path: &std::path::Path) -> rusqlite::Result<Vec<ModelStat>> {
     let (where_sql, params) = build_where(range);
     let rows = query_rows(
@@ -1269,7 +1424,7 @@ pub fn get_model_stats(conn: &Connection, range: &Range, pricing_path: &std::pat
     let cost_by_key = agg.cost;
     let unpriced_set = agg.unpriced;
 
-    // 错误数不过滤状态单独统计(与错误分析面板口径一致)
+    // 错误数 = 模型请求报错（call_count 口径）+ 归属到该模型的真实工具报错（不含 expected_nonzero）
     let (conds, err_params) = range_conds("mu.started_at", range);
     let err_where = if conds.is_empty() {
         String::new()
@@ -1280,14 +1435,18 @@ pub fn get_model_stats(conn: &Connection, range: &Range, pricing_path: &std::pat
         conn,
         &format!(
             "SELECT mu.source || char(31) || mu.model_id AS k,
-                    SUM(mu.status = 'error') AS errors
+                    COALESCE(SUM(CASE WHEN mu.status = 'error' THEN mu.call_count ELSE 0 END), 0) AS errors
              FROM model_usage mu {err_where}
              GROUP BY mu.source, mu.model_id"
         ),
         &err_params,
         |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0))),
     )?;
-    let errors_by_key: HashMap<String, i64> = err_rows.into_iter().collect();
+    let mut errors_by_key: HashMap<String, i64> = err_rows.into_iter().collect();
+    let tool_errs = attribute_tool_errors(conn, range)?;
+    for (k, n) in tool_errs.by_model {
+        *errors_by_key.entry(k).or_insert(0) += n;
+    }
 
     Ok(rows
         .into_iter()
@@ -1375,7 +1534,7 @@ pub fn get_agent_stats(conn: &Connection, range: &Range) -> rusqlite::Result<Vec
         },
     )?;
 
-    // 错误数不过滤状态单独统计(与模型/错误面板口径一致)
+    // 错误数 = 模型请求报错 + 归属到该代理的真实工具报错
     let (conds, err_params) = range_conds("mu.started_at", range);
     let err_where = if conds.is_empty() {
         String::new()
@@ -1386,14 +1545,18 @@ pub fn get_agent_stats(conn: &Connection, range: &Range) -> rusqlite::Result<Vec
         conn,
         &format!(
             "SELECT mu.source || char(31) || COALESCE(mu.agent, '') AS k,
-                    SUM(mu.status = 'error') AS errors
+                    COALESCE(SUM(CASE WHEN mu.status = 'error' THEN mu.call_count ELSE 0 END), 0) AS errors
              FROM model_usage mu {err_where}
              GROUP BY mu.source, mu.agent"
         ),
         &err_params,
         |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0))),
     )?;
-    let errors_by_key: HashMap<String, i64> = err_rows.into_iter().collect();
+    let mut errors_by_key: HashMap<String, i64> = err_rows.into_iter().collect();
+    let tool_errs = attribute_tool_errors(conn, range)?;
+    for (k, n) in tool_errs.by_agent {
+        *errors_by_key.entry(k).or_insert(0) += n;
+    }
 
     Ok(rows
         .into_iter()
@@ -1460,7 +1623,7 @@ pub fn get_project_stats(conn: &Connection, range: &Range, pricing_path: &std::p
     let agg = cost_rows(conn, range, &cfg, PROJECT_DIR, true)?;
     let rate = cfg.usd_cny_rate;
 
-    // 错误数不过滤状态单独统计(与错误分析面板口径一致)
+    // 错误数 = 模型请求报错 + 归属到该项目的真实工具报错
     let (conds, err_params) = range_conds("mu.started_at", range);
     let err_where = if conds.is_empty() {
         String::new()
@@ -1471,14 +1634,18 @@ pub fn get_project_stats(conn: &Connection, range: &Range, pricing_path: &std::p
         conn,
         &format!(
             "SELECT {PROJECT_DIR} AS directory,
-                    SUM(mu.status = 'error') AS errors
+                    COALESCE(SUM(CASE WHEN mu.status = 'error' THEN mu.call_count ELSE 0 END), 0) AS errors
              {FROM_CLAUSE} {err_where}
              GROUP BY {PROJECT_DIR}"
         ),
         &err_params,
         |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0))),
     )?;
-    let errors_by_dir: HashMap<String, i64> = err_rows.into_iter().collect();
+    let mut errors_by_dir: HashMap<String, i64> = err_rows.into_iter().collect();
+    let tool_errs = attribute_tool_errors(conn, range)?;
+    for (dir, n) in tool_errs.by_project {
+        *errors_by_dir.entry(dir).or_insert(0) += n;
+    }
 
     let src_rows = query_rows(
         conn,
@@ -1689,7 +1856,7 @@ pub fn get_provider_stats(
         },
     )?;
 
-    // 错误数不过滤状态单独统计(与错误分析面板口径一致)：同时按「来源 × 供应商」与「来源 × 供应商 × 模型」统计
+    // 错误数 = 模型请求报错 + 真实工具报错：同时按「来源 × 供应商」与「来源 × 供应商 × 模型」统计
     let (conds, err_params) = range_conds("mu.started_at", range);
     let err_where = if conds.is_empty() {
         String::new()
@@ -1700,14 +1867,18 @@ pub fn get_provider_stats(
         conn,
         &format!(
             "SELECT mu.source || char(31) || mu.provider_id || char(31) || mu.model_id AS k,
-                    SUM(mu.status = 'error') AS errors
+                    COALESCE(SUM(CASE WHEN mu.status = 'error' THEN mu.call_count ELSE 0 END), 0) AS errors
              FROM model_usage mu {err_where}
              GROUP BY mu.source, mu.provider_id, mu.model_id"
         ),
         &err_params,
         |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0))),
     )?;
-    let errors_by_pm: HashMap<String, i64> = pm_err_rows.into_iter().collect();
+    let mut errors_by_pm: HashMap<String, i64> = pm_err_rows.into_iter().collect();
+    let tool_errs = attribute_tool_errors(conn, range)?;
+    for (k, n) in tool_errs.by_provider_model {
+        *errors_by_pm.entry(k).or_insert(0) += n;
+    }
 
     // 逐请求计价后按「来源 × 供应商 × 模型」聚合(供应商总额 = 其下模型之和);
     // 同时留一份按供应商的人民币金额,供应商可能同时挂两种币种定价的模型
@@ -1770,14 +1941,17 @@ pub fn get_provider_stats(
         conn,
         &format!(
             "SELECT mu.source || char(31) || mu.provider_id AS k,
-                    SUM(mu.status = 'error') AS errors
+                    COALESCE(SUM(CASE WHEN mu.status = 'error' THEN mu.call_count ELSE 0 END), 0) AS errors
              FROM model_usage mu {err_where}
              GROUP BY mu.source, mu.provider_id"
         ),
         &err_params,
         |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0))),
     )?;
-    let errors_by_provider: HashMap<String, i64> = err_rows.into_iter().collect();
+    let mut errors_by_provider: HashMap<String, i64> = err_rows.into_iter().collect();
+    for (k, n) in tool_errs.by_provider {
+        *errors_by_provider.entry(k).or_insert(0) += n;
+    }
 
     let mut result: Vec<ProviderStat> = rows
         .into_iter()
@@ -1864,7 +2038,7 @@ pub fn get_request_log_filtered(
     data_scope: DataScope,
     filters: &RequestLogFilters,
     live_summary: Option<LiveSessionsSummary>,
-    precomputed_page: Option<(i64, Vec<String>)>,
+    precomputed_page: Option<(i64, Vec<String>, RequestLogTotals)>,
 ) -> rusqlite::Result<RequestLogResponse> {
     use rusqlite::types::Value as SqlVal;
 
@@ -1908,7 +2082,7 @@ pub fn get_request_log_filtered(
         base_vals.push(SqlVal::Integer(to));
     }
 
-    let (total, root_ids): (i64, Vec<String>) = if let Some(pre) = precomputed_page {
+    let (total, root_ids, totals): (i64, Vec<String>, RequestLogTotals) = if let Some(pre) = precomputed_page {
         pre
     } else {
         // 根会话发现条件（含 status / search / model / project / sessionId）
@@ -2054,6 +2228,61 @@ pub fn get_request_log_filtered(
             |r| r.get(0),
         )?;
 
+        let (tot_requests, tot_tokens, tot_model_errors): (i64, i64, i64) = if total > 0 {
+            conn.query_row(
+                &format!(
+                    "SELECT COALESCE(SUM(mu.call_count), 0),
+                            COALESCE(SUM(mu.input_tokens + mu.output_tokens), 0),
+                            COALESCE(SUM(CASE WHEN mu.status = 'error' THEN mu.call_count ELSE 0 END), 0)
+                     {FROM_CLAUSE} {root_where}"
+                ),
+                params_from_iter(root_vals.iter()),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?
+        } else {
+            (0, 0, 0)
+        };
+        let has_tool_view: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_temp_master WHERE type='view' AND name='tool_usage_with_session')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        let tot_tool_errors: i64 = if has_tool_view && total > 0 {
+            let mut tool_vals = root_vals.clone();
+            let mut tc = String::new();
+            if let Some(f) = range.from {
+                tc.push_str(" AND tu.started_at >= ?");
+                tool_vals.push(SqlVal::Integer(f));
+            }
+            if let Some(t) = range.to {
+                tc.push_str(" AND tu.started_at <= ?");
+                tool_vals.push(SqlVal::Integer(t));
+            }
+            conn.query_row(
+                &format!(
+                    "SELECT COUNT(*)
+                     FROM tool_usage_with_session tu
+                     WHERE tu.status = 'error'
+                       AND tu.session_id IN (
+                           SELECT DISTINCT mu.session_id {FROM_CLAUSE} {root_where}
+                       ){tc}"
+                ),
+                params_from_iter(tool_vals.iter()),
+                |r| r.get(0),
+            )
+            .unwrap_or(0)
+        } else {
+            0
+        };
+        let totals = RequestLogTotals {
+            requests: tot_requests,
+            sessions: total,
+            tokens: tot_tokens,
+            errors: tot_model_errors + tot_tool_errors,
+        };
+
         // 本页的根会话：活跃运行中会话置顶，再按最近活动倒序
         let (live_order_expr, mut order_vals): (String, Vec<SqlVal>) = if live_root_ids.is_empty() {
             (
@@ -2085,6 +2314,10 @@ pub fn get_request_log_filtered(
             Some("updated") => format!("lastActive {dir}"),
             Some("started") => format!("MIN(mu.started_at) {dir}, lastActive DESC"),
             Some("calls") => format!("COUNT(*) {dir}, lastActive DESC"),
+            Some("errors") => format!(
+                "SUM(CASE WHEN mu.status = 'error' THEN 1 ELSE 0 END) = 0, \
+                 SUM(CASE WHEN mu.status = 'error' THEN 1 ELSE 0 END) {dir}, lastActive DESC"
+            ),
             Some("tokens") => format!("SUM(mu.input_tokens + mu.output_tokens) {dir}, lastActive DESC"),
             Some("ttft") => format!(
                 "AVG(CASE WHEN mu.status = 'completed' THEN mu.time_to_first_token_ms END) IS NULL, \
@@ -2114,7 +2347,7 @@ pub fn get_request_log_filtered(
         let root_ids: Vec<String> = page_stmt
             .query_map(params_from_iter(order_vals.iter()), |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        (total, root_ids)
+        (total, root_ids, totals)
     };
 
     if root_ids.is_empty() {
@@ -2124,6 +2357,7 @@ pub fn get_request_log_filtered(
             page,
             page_size,
             live_summary,
+            totals: Some(totals),
         });
     }
 
@@ -2430,6 +2664,7 @@ pub fn get_request_log_filtered(
         page,
         page_size,
         live_summary,
+        totals: Some(totals),
     })
 }
 
@@ -4648,7 +4883,11 @@ mod tests {
         assert!(!native_only.groups[0].benchmark);
 
         // 预计算分页只给根会话 id 时，fallback 明细也必须遵守 scope 并保留分组。
-        let pre = Some((1, vec!["dsh:bench:r1:slot1".to_string()]));
+        let pre = Some((
+            1,
+            vec!["dsh:bench:r1:slot1".to_string()],
+            RequestLogTotals::default(),
+        ));
         let bench_pre = get_request_log_filtered(
             &conn, &range, 1, 10, &path, DataScope::Benchmark, &filters, None, pre,
         )
@@ -4662,6 +4901,7 @@ mod tests {
         let mixed_pre = Some((
             2,
             vec!["zc:native-1".to_string(), "dsh:bench:r1:slot1".to_string()],
+            RequestLogTotals::default(),
         ));
         let mixed = get_request_log_filtered(
             &conn,
@@ -4694,7 +4934,11 @@ mod tests {
         let conn = request_log_scope_conn(true);
         let range = Range::default();
         let filters = RequestLogFilters::default();
-        let pre = Some((1, vec!["dsh:bench:r1:slot1".to_string()]));
+        let pre = Some((
+            1,
+            vec!["dsh:bench:r1:slot1".to_string()],
+            RequestLogTotals::default(),
+        ));
         let resp = get_request_log_filtered(
             &conn,
             &range,

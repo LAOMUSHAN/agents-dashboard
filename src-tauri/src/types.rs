@@ -766,6 +766,15 @@ pub struct WorkerFailureSummary {
     pub child_model_errors: i64,
 }
 
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestLogTotals {
+    pub requests: i64,
+    pub sessions: i64,
+    pub tokens: i64,
+    pub errors: i64,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RequestLogResponse {
@@ -776,6 +785,8 @@ pub struct RequestLogResponse {
     pub page_size: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub live_summary: Option<LiveSessionsSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub totals: Option<RequestLogTotals>,
 }
 
 /// 单个工具的调用统计(tool_usage 表)
