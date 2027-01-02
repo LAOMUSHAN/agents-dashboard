@@ -1,5 +1,6 @@
 mod analytics;
 mod antigravity;
+mod autostart;
 mod bench;
 mod claude;
 mod codex;
@@ -1511,6 +1512,37 @@ fn load_taskbar_metric_export_pref(config_dir: &std::path::Path) -> bool {
     taskbar_export_pref_from_value(&prefs, true)
 }
 
+/// 读取 ui-prefs.json 的「自启动时静默收进系统托盘」偏好；缺省按默认开启处理。
+fn load_autostart_silent_pref(config_dir: &std::path::Path) -> bool {
+    std::fs::read_to_string(config_dir.join("ui-prefs.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|v| v.get("autostartSilent").and_then(|b| b.as_bool()))
+        .unwrap_or(true)
+}
+
+#[tauri::command]
+fn is_window_visible(state: tauri::State<'_, AppState>) -> bool {
+    state.visible.load(Ordering::Relaxed)
+}
+
+#[tauri::command]
+fn get_autostart_status(
+    state: tauri::State<'_, AppState>,
+) -> Result<autostart::AutostartStatus, String> {
+    let default_silent = state
+        .pricing_path
+        .parent()
+        .map(load_autostart_silent_pref)
+        .unwrap_or(true);
+    autostart::get_status(default_silent)
+}
+
+#[tauri::command]
+fn set_autostart(enabled: bool, silent: bool) -> Result<autostart::AutostartStatus, String> {
+    autostart::set_enabled(enabled, silent)
+}
+
 /// 是否属于「前台正常显示」：窗口可见、未最小化、未被系统遮蔽（如其他虚拟桌面）。
 /// 注意不以「是否获得焦点」为界：副屏常驻但未聚焦时仍属正常显示，由界面心跳继续刷新。
 fn foreground_display_state(is_visible: bool, is_minimized: bool, cloaked: bool) -> bool {
@@ -1873,19 +1905,18 @@ fn get_meta(state: tauri::State<AppState>) -> Meta {
 }
 
 /// 唤醒并聚焦主窗口。
-/// show() 在 Windows 上只是 ShowWindow(SW_SHOW),对最小化的窗口不生效(会保持最小化状态,
-/// 停在最小化时的小尺寸位置),必须先 unminimize
+/// 首次从 `--autostart` 静默托盘唤出时走 `ensure_restored_and_show` 恢复副屏/记忆几何；
+/// 须在窗口显示完成后再把 `visible` 置 true 并发 `window-shown`，避免恢复尺寸期间的 `Resized` 事件误判为隐藏。
 fn open_main(app: &tauri::AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
-        app.state::<AppState>().visible.store(true, Ordering::Relaxed);
-        let _ = w.unminimize();
-        let _ = w.show();
-        let _ = w.set_focus();
+        let state = app.state::<AppState>();
+        state
+            .window_state
+            .ensure_restored_and_show(&w.as_ref().window());
+        state.visible.store(true, Ordering::Relaxed);
         // 前端据此恢复刷新计时器并立即补一次查询（隐藏期间不做索引/刷新）
         let _ = app.emit("window-shown", ());
-        if let Some(state) = app.try_state::<AppState>() {
-            state.taskbar_metric.notify();
-        }
+        state.taskbar_metric.notify();
     }
 }
 
@@ -2106,8 +2137,11 @@ pub fn run() {
             // 单实例:第二个进程由插件直接结束,并把已有窗口唤回前台。
             // 不加这层会有多进程并存——各自持一份内存配置,谁保存就把自己的那份写回文件,
             // 于是"已删除的设置"会被旧实例按旧内存复活
-            tauri_plugin_single_instance::init(|app, _argv, _cwd| {
-                open_main(app);
+            tauri_plugin_single_instance::init(|app, argv, _cwd| {
+                // 若被重复以 `--autostart` 静默参数触发，保持原状不抢焦点弹出窗口
+                if !argv.iter().any(|a| a == autostart::AUTOSTART_ARG) {
+                    open_main(app);
+                }
             }),
         )
         .on_window_event(|window, event| match event {
@@ -2196,6 +2230,9 @@ pub fn run() {
             let window_state = Arc::new(window_state::WindowStateManager::new(&config_dir));
             let taskbar_metric_export = load_taskbar_metric_export_pref(&config_dir);
             let taskbar_metric_path = config_dir.join(taskbar_metric::FILE_NAME);
+            let start_hidden = autostart::launched_with_autostart_arg();
+            // 正式版启动时若已开启自启动且 exe 路径发生搬迁，自动同步为当前路径
+            autostart::sync_registered_path_on_startup();
             app.manage(AppState {
                 inner: Arc::new(Inner {
                     zcode_path,
@@ -2213,7 +2250,7 @@ pub fn run() {
                     zcode_live: Mutex::new(zcode_live),
                     delegations: Mutex::new(delegations),
                     analytics: Mutex::new(analytics::AnalyticsEngine::new()),
-                    visible: AtomicBool::new(true),
+                    visible: AtomicBool::new(!start_hidden),
                     taskbar_metric: taskbar_metric::TaskbarMetricWriter::new(
                         taskbar_metric_path,
                         taskbar_metric_export,
@@ -2224,9 +2261,12 @@ pub fn run() {
                 }),
             });
 
-            // 恢复上次放置/关闭时的位置与尺寸后再显示窗口，避免默认位置首帧闪跳
+            // 普通启动：恢复上次位置与尺寸后再显示窗口，避免默认位置首帧闪跳；
+            // `--autostart` 静默开机启动：保持隐藏驻留托盘（首次点击托盘时再恢复记忆几何）
             if let Some(main_win) = app.get_webview_window("main") {
-                window_state.restore_and_show(&main_win.as_ref().window());
+                if !start_hidden {
+                    window_state.restore_and_show(&main_win.as_ref().window());
+                }
                 reconcile_main_window_visibility(app.handle(), &app.state::<AppState>().inner);
             }
             // 非前台（托盘/最小化/隐藏）时由后端轻量循环独立驱动任务栏快照；关闭开关时线程挂起
@@ -2289,6 +2329,9 @@ pub fn run() {
             get_live_state,
             get_ui_prefs,
             save_ui_prefs,
+            is_window_visible,
+            get_autostart_status,
+            set_autostart,
             get_tools,
             get_errors,
             get_latency,

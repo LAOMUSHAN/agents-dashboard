@@ -166,6 +166,19 @@ impl WindowStateManager {
         self.restored.store(true, Ordering::Release);
     }
 
+    /// 托盘或单实例唤出窗口时调用：
+    /// 若进程以 `--autostart` 静默启动尚未做过首帧定位，则先按记忆坐标恢复再显示；
+    /// 已恢复过的正常场景只做解除最小化、显示与聚焦。
+    pub fn ensure_restored_and_show(&self, window: &Window) {
+        if !self.restored.load(Ordering::Acquire) {
+            self.restore_and_show(window);
+        } else {
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+    }
+
     /// 响应窗口移动或缩放事件：更新内存态并触发 400ms 单次防抖写盘。
     pub fn on_moved_or_resized(self: &Arc<Self>, window: &Window) {
         if !self.restored.load(Ordering::Acquire) {

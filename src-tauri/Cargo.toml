@@ -26,6 +26,9 @@ zstd = "0.13"
 # wb-proxy usage 轮转归档段是 .jsonl.gz，Others 索引器需要流式解压
 flate2 = "1"
 
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 tauri = { version = "2", features = ["macos-private-api"] }
 objc2 = "0.6.4"

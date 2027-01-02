@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AgentStat,
+  AutostartStatus,
   DashboardPayload,
   DataScope,
   ErrorStats,
@@ -182,6 +183,10 @@ export const api = {
   // 界面偏好：与 pricing.json 同目录的 ui-prefs.json，跨 dev/release 与数据清理都稳定
   getUiPrefs: () => invoke<Record<string, unknown>>("get_ui_prefs"),
   saveUiPrefs: (prefs: Record<string, unknown>) => invoke<void>("save_ui_prefs", { prefs }),
+  isWindowVisible: () => invoke<boolean>("is_window_visible"),
+  getAutostartStatus: () => invoke<AutostartStatus>("get_autostart_status"),
+  setAutostart: (enabled: boolean, silent: boolean) =>
+    invoke<AutostartStatus>("set_autostart", { enabled, silent }),
   tools: (range: Range, dataScope: DataScope = "all") =>
     invoke<ToolStat[]>("get_tools", { range: resolveRange(range), dataScope }),
   agents: (range: Range, dataScope: DataScope = "all") =>

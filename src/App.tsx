@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type UIEvent } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import type { DataScope, HeatCell, RateWindowMode, SourceFilter, SourceId } from "../shared/types";
+import type { AutostartStatus, DataScope, HeatCell, RateWindowMode, SourceFilter, SourceId } from "../shared/types";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { api } from "./api";
 import { fmtDuration, fmtNumber, fmtTokensCompact, setUsdCnyRate } from "./format";
@@ -23,6 +23,7 @@ import {
 import { ProviderTrendChart } from "./components/ProviderTrendChart";
 import { RequestLog, type RequestLogDrillFilter } from "./components/RequestLog";
 import { RequestLogSettingsPanel } from "./components/RequestLogSettingsPanel";
+import { StartupSettingsPanel } from "./components/StartupSettingsPanel";
 import { TaskbarMetricSettingsPanel } from "./components/TaskbarMetricSettingsPanel";
 import { CommandPalette } from "./components/CommandPalette";
 import { Sidebar, type SidebarGroup } from "./components/Sidebar";
@@ -75,6 +76,7 @@ const REFRESH_DROPDOWN_OPTIONS: DropdownOption<number>[] = REFRESH_OPTIONS.map((
 const RATE_WINDOW_KEY = "rateWindowMode";
 const SHOW_LOG_TIME_KEY = "showRequestLogTime";
 const TASKBAR_METRIC_EXPORT_KEY = "taskbarMetricExport";
+const AUTOSTART_SILENT_KEY = "autostartSilent";
 
 function getInitialShowRequestLogTime(): boolean {
   return localStorage.getItem(SHOW_LOG_TIME_KEY) === "1";
@@ -83,6 +85,11 @@ function getInitialShowRequestLogTime(): boolean {
 // 任务栏实时速度快照：默认开启；偏好落盘 ui-prefs.json，localStorage 只作即时缓存
 function getInitialTaskbarMetricExport(): boolean {
   return localStorage.getItem(TASKBAR_METRIC_EXPORT_KEY) !== "0";
+}
+
+// 自启动时静默收进系统托盘：默认开启；偏好落盘 ui-prefs.json，localStorage 只作即时缓存
+function getInitialAutostartSilent(): boolean {
+  return localStorage.getItem(AUTOSTART_SILENT_KEY) !== "0";
 }
 
 function parseRateWindowMode(v: unknown): RateWindowMode | null {
@@ -178,10 +185,16 @@ export default function App() {
   const [taskbarMetricExport, setTaskbarMetricExportState] = useState<boolean>(
     getInitialTaskbarMetricExport,
   );
+  const [autostartSilent, setAutostartSilentState] = useState<boolean>(getInitialAutostartSilent);
+  const [autostartStatus, setAutostartStatus] = useState<AutostartStatus | null>(null);
+  const [autostartLoading, setAutostartLoading] = useState<boolean>(false);
+  const [autostartBusy, setAutostartBusy] = useState<boolean>(false);
+  const [autostartError, setAutostartError] = useState<string | null>(null);
   const [source, setSource] = useState<SourceFilter>(getInitialSource);
   const [dataScope, setDataScopeState] = useState<DataScope>(getInitialDataScope);
-  // 隐藏到托盘时暂停刷新与索引；唤回时补一次
+  // 隐藏到托盘时暂停刷新与索引；唤回时补一次（启动时向后端核对真实可见态以支持 `--autostart` 静默驻留）
   const [visible, setVisible] = useState(true);
+  const visibilityEventSeenRef = useRef(false);
   // 等待 ui-prefs.json 首帧回填完成再发首次查询（读本地小文件 <1ms），避免与 localStorage 不一致时触发双次全量查询
   const [prefsReady, setPrefsReady] = useState(false);
   const [themeMode, setThemeModeState] = useState<ThemeMode>(getThemeMode);
@@ -376,6 +389,64 @@ export default function App() {
     savePrefs({ taskbarMetricExport: next });
   };
 
+  const refreshAutostartStatus = useCallback(() => {
+    setAutostartLoading(true);
+    api
+      .getAutostartStatus()
+      .then((status) => {
+        setAutostartStatus(status);
+        setAutostartError(null);
+        if (status.enabled) {
+          localStorage.setItem(AUTOSTART_SILENT_KEY, status.silent ? "1" : "0");
+          setAutostartSilentState(status.silent);
+        }
+      })
+      .catch((err) => {
+        setAutostartError(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => setAutostartLoading(false));
+  }, []);
+
+  const effectiveAutostartSilent = autostartStatus?.enabled
+    ? autostartStatus.silent
+    : autostartSilent;
+
+  const toggleAutostartEnabled = (nextEnabled: boolean) => {
+    if (autostartBusy) return;
+    setAutostartBusy(true);
+    setAutostartError(null);
+    const silentArg = effectiveAutostartSilent;
+    api
+      .setAutostart(nextEnabled, silentArg)
+      .then((nextStatus) => {
+        setAutostartStatus(nextStatus);
+        localStorage.setItem(AUTOSTART_SILENT_KEY, silentArg ? "1" : "0");
+        setAutostartSilentState(silentArg);
+        savePrefs({ autostartSilent: silentArg });
+      })
+      .catch((err) => {
+        setAutostartError(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => setAutostartBusy(false));
+  };
+
+  const toggleAutostartSilent = (nextSilent: boolean) => {
+    localStorage.setItem(AUTOSTART_SILENT_KEY, nextSilent ? "1" : "0");
+    setAutostartSilentState(nextSilent);
+    savePrefs({ autostartSilent: nextSilent });
+    // 自启动当前处于生效状态时，立即刷新注册表中的 `--autostart` 参数
+    if (!autostartStatus?.enabled || autostartStatus.devMode || autostartBusy) return;
+    setAutostartBusy(true);
+    setAutostartError(null);
+    api
+      .setAutostart(true, nextSilent)
+      .then((nextStatus) => setAutostartStatus(nextStatus))
+      .catch((err) => {
+        setAutostartError(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => setAutostartBusy(false));
+  };
+
   const setSourceScope = (v: SourceFilter) => {
     setSource(v);
     localStorage.setItem(SOURCE_KEY, v);
@@ -412,11 +483,16 @@ export default function App() {
   };
 
   // 全部界面偏好统一以 ui-prefs.json 为准（localStorage 只作首屏即时缓存），
-  // 防止 WebView 存储被清理或 dev/release 换源后重启丢失主题、范围、侧栏与标签页
+  // 并同步查询主窗口初始可见态（支持 `--autostart` 静默托盘启动保持前端零查询）
   useEffect(() => {
-    api
-      .getUiPrefs()
-      .then((prefs) => {
+    Promise.all([
+      api.getUiPrefs().catch(() => ({}) as Record<string, unknown>),
+      api.isWindowVisible().catch(() => true),
+    ])
+      .then(([prefs, initialVisible]) => {
+        if (!visibilityEventSeenRef.current) {
+          setVisible(initialVisible);
+        }
         prefsRef.current = prefs;
         const v = Number(prefs.refreshSec);
         if (REFRESH_OPTIONS.includes(v)) {
@@ -435,6 +511,10 @@ export default function App() {
         if (typeof prefs.taskbarMetricExport === "boolean") {
           localStorage.setItem(TASKBAR_METRIC_EXPORT_KEY, prefs.taskbarMetricExport ? "1" : "0");
           setTaskbarMetricExportState(prefs.taskbarMetricExport);
+        }
+        if (typeof prefs.autostartSilent === "boolean") {
+          localStorage.setItem(AUTOSTART_SILENT_KEY, prefs.autostartSilent ? "1" : "0");
+          setAutostartSilentState(prefs.autostartSilent);
         }
         const s = prefs.sourceScope;
         if (isSourceFilter(s)) {
@@ -492,10 +572,14 @@ export default function App() {
   useEffect(() => {
     let unHide: UnlistenFn | undefined;
     let unShow: UnlistenFn | undefined;
-    listen("window-hidden", () => setVisible(false))
+    listen("window-hidden", () => {
+      visibilityEventSeenRef.current = true;
+      setVisible(false);
+    })
       .then((u) => (unHide = u))
       .catch(() => undefined);
     listen("window-shown", () => {
+      visibilityEventSeenRef.current = true;
       setVisible(true);
       // WebView 在托盘里可能被挂起，零点定时器不保证按时触发；
       // 唤回时先校时，再让查询按新的日界重取。
@@ -509,6 +593,16 @@ export default function App() {
       unShow?.();
     };
   }, [queryClient]);
+
+  // 进入设置页或窗口重新获得焦点时，从系统注册表刷新开机自启动状态，
+  // 确保用户在 Windows 任务管理器里禁用/启用后界面即时同步。
+  useEffect(() => {
+    if (tab !== "settings" || !visible) return;
+    refreshAutostartStatus();
+    const onFocus = () => refreshAutostartStatus();
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [tab, visible, refreshAutostartStatus]);
 
   // 汇率：金额统一以美元存储，各费用单元格再按该行价格表的币种换算。
   // 保存价格时 PricingPanel 会直接刷新模块级汇率；这里只负责启动时取一次。
@@ -901,6 +995,15 @@ export default function App() {
                   <TaskbarMetricSettingsPanel
                     enabled={taskbarMetricExport}
                     onChange={setTaskbarMetricExport}
+                  />
+                  <StartupSettingsPanel
+                    status={autostartStatus}
+                    silent={effectiveAutostartSilent}
+                    loading={autostartLoading && autostartStatus === null}
+                    busy={autostartBusy}
+                    error={autostartError}
+                    onToggleEnabled={toggleAutostartEnabled}
+                    onToggleSilent={toggleAutostartSilent}
                   />
                   <OverviewModulesPanel layout={overviewLayout} onChange={updateOverviewLayout} />
                   <PricingPanel

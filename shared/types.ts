@@ -969,3 +969,13 @@ export interface MonthPoint {
   sources?: Record<string, TrendSeriesValue>;
 }
 
+/** Windows 开机自启动实时状态（直接源自系统注册表 Run + StartupApproved\Run） */
+export interface AutostartStatus {
+  supported: boolean;
+  devMode: boolean;
+  enabled: boolean;
+  disabledBySystem: boolean;
+  silent: boolean;
+  registeredPath: string | null;
+}
+
