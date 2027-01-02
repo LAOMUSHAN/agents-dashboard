@@ -623,6 +623,39 @@ impl DshIndexer {
                 )?;
                 tx.commit()?;
             }
+            // 补齐 explore / shell-verify 通用预设识别：无损幂等回填历史笼统的 dsh-worker 标记
+            let wpv: Option<String> = conn
+                .query_row("SELECT value FROM meta WHERE key='worker_presets_v2'", [], |r| r.get(0))
+                .optional()?;
+            if wpv.as_deref() != Some("1") {
+                let tx = conn.transaction()?;
+                for preset in ["explore", "shell-verify"] {
+                    let target_agent = format!("dsh-worker:{preset}");
+                    let like_dot = format!("[worker:{preset}·%");
+                    let like_dash = format!("[worker:{preset}-%");
+                    let exact = format!("[worker:{preset}]");
+                    tx.execute(
+                        "UPDATE dsh_session SET agent = ?1
+                         WHERE agent = 'dsh-worker'
+                           AND (title LIKE ?2 OR title LIKE ?3 OR title = ?4
+                                OR id IN (SELECT session_id FROM dsh_worker_runs WHERE preset = ?5))",
+                        params![target_agent, like_dot, like_dash, exact, preset],
+                    )?;
+                    tx.execute(
+                        "UPDATE dsh_model_usage SET agent = ?1
+                         WHERE agent = 'dsh-worker'
+                           AND session_id IN (SELECT id FROM dsh_session WHERE agent = ?1)",
+                        params![target_agent],
+                    )?;
+                }
+                tx.execute(
+                    "INSERT INTO meta(key, value) VALUES('worker_presets_v2', '1')
+                     ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    [],
+                )?;
+                tx.commit()?;
+                self.data_version += 1;
+            }
             self.schema_ready = true;
             return Ok(());
         }
@@ -642,6 +675,11 @@ impl DshIndexer {
         )?;
         conn.execute(
             "INSERT INTO meta(key, value) VALUES('tool_status_version', '1')
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES('worker_presets_v2', '1')
              ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             [],
         )?;
@@ -1968,11 +2006,13 @@ const KNOWN_WORKER_PRESETS: &[&str] = &[
     "canvas-deliver",
     "canvas-assets",
     "media-previs",
+    "shell-verify",
     "card-expand",
     "audit-bill",
     "voice-act",
     "precheck",
     "research",
+    "explore",
     "skills",
     "diag",
 ];
@@ -3052,6 +3092,81 @@ mod tool_status_tests {
             let ledger_left: i64 = conn.query_row("SELECT COUNT(*) FROM dsh_tool_usage", [], |r| r.get(0)).unwrap();
             assert_eq!(files_left, 0, "迁移只清文件指纹表");
             assert_eq!(ledger_left, 1, "已消失会话的历史工具总账必须保留");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recognizes_explore_and_shell_verify_presets_and_backfills_legacy_rows() {
+        assert_eq!(
+            extract_headless_worker_meta(
+                Some("[worker:explore·dsh-worker] 执行只读代码扫描"),
+                true
+            ),
+            (
+                Some("dsh-worker:explore".to_string()),
+                Some("[worker:explore·dsh-worker]".to_string()),
+            )
+        );
+        assert_eq!(
+            extract_headless_worker_meta(
+                Some("[worker:shell-verify·agents-dashboard] 跑单测"),
+                true
+            ),
+            (
+                Some("dsh-worker:shell-verify".to_string()),
+                Some("[worker:shell-verify·agents-dashboard]".to_string()),
+            )
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "dsh-worker-presets-v2-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("index.sqlite");
+        {
+            let mut conn = Connection::open(&db_path).unwrap();
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION).unwrap();
+            ensure_tables(&conn).unwrap();
+            conn.execute(
+                "INSERT INTO meta(key, value) VALUES('tool_status_version', '1')",
+                [],
+            )
+            .unwrap();
+            conn.execute_batch(
+                "INSERT INTO dsh_session(id,raw_id,parent_id,directory,title,task_type,origin,agent,time_created,time_updated)
+                    VALUES('s-exp','s-exp',NULL,'C:\\\\proj','[worker:explore·dsh-worker]','interactive',NULL,'dsh-worker',100,200),
+                          ('s-ver','s-ver',NULL,'C:\\\\proj','[worker:custom-tag·proj]','interactive',NULL,'dsh-worker',100,200);
+                 INSERT INTO dsh_model_usage(id,session_id,turn,step,model_id,provider_id,agent,status,started_at,completed_at,duration_ms,input_tokens,output_tokens)
+                    VALUES('u-exp','s-exp',1,1,'deepseek-v4.1-flash','workbuddy','dsh-worker','completed',110,120,10,10,5),
+                          ('u-ver','s-ver',1,1,'deepseek-v4.1-flash','workbuddy','dsh-worker','completed',110,120,10,10,5);
+                 INSERT INTO dsh_worker_runs(session_id,has_receipt,ok,preset)
+                    VALUES('s-ver',1,1,'shell-verify');",
+            )
+            .unwrap();
+
+            let mut idx = DshIndexer::new(dir.join("sessions"), db_path.clone());
+            idx.init_schema(&mut conn).unwrap();
+
+            let a_exp: String = conn
+                .query_row("SELECT agent FROM dsh_session WHERE id='s-exp'", [], |r| r.get(0))
+                .unwrap();
+            let u_exp: String = conn
+                .query_row("SELECT agent FROM dsh_model_usage WHERE id='u-exp'", [], |r| r.get(0))
+                .unwrap();
+            let a_ver: String = conn
+                .query_row("SELECT agent FROM dsh_session WHERE id='s-ver'", [], |r| r.get(0))
+                .unwrap();
+            let u_ver: String = conn
+                .query_row("SELECT agent FROM dsh_model_usage WHERE id='u-ver'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(a_exp, "dsh-worker:explore");
+            assert_eq!(u_exp, "dsh-worker:explore");
+            assert_eq!(a_ver, "dsh-worker:shell-verify");
+            assert_eq!(u_ver, "dsh-worker:shell-verify");
         }
         let _ = fs::remove_dir_all(&dir);
     }

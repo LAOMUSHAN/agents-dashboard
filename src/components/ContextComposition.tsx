@@ -3,83 +3,9 @@ import { Cell, Pie, PieChart, ResponsiveContainer, Tooltip } from "recharts";
 import type { Summary, ToolStat } from "../../shared/types";
 import { fmtNumber, fmtPercent, fmtTokens } from "../format";
 import { useChartPalette } from "../hooks/useChartPalette";
+import { classifyTool } from "../lib/toolClassify";
 import { HintCard } from "./ui/hint";
 import { Panel } from "./ui/panel";
-
-/** 工具调用按前缀归类;未匹配的归"其他" */
-function classifyTool(toolName: string): string {
-  if (toolName.startsWith("mcp__") || toolName === "call_mcp_tool" || toolName === "list_resources" || toolName === "read_resource") {
-    return "MCP";
-  }
-  const n = toolName.toLowerCase();
-  if (
-    n === "bash" ||
-    n === "shell" ||
-    n.startsWith("terminal") ||
-    n === "run_command" ||
-    n === "command_status" ||
-    n === "send_command_input" ||
-    n === "read_terminal"
-  ) {
-    return "Shell";
-  }
-  if (
-    [
-      "read",
-      "edit",
-      "write",
-      "glob",
-      "grep",
-      "notebookedit",
-      "multiedit",
-      "read_file",
-      "write_file",
-      "edit_file",
-      "view_file",
-      "write_to_file",
-      "replace_file_content",
-      "multi_replace_file_content",
-      "grep_search",
-      "find_by_name",
-      "list_dir",
-      "view_file_outline",
-      "view_code_item",
-      "view_content_chunk",
-    ].includes(n)
-  ) {
-    return "文件";
-  }
-  if (n === "skill" || n === "skills" || n.startsWith("skill__")) return "Skill";
-  if (
-    n === "webfetch" ||
-    n === "websearch" ||
-    n.startsWith("web_") ||
-    n === "search_web" ||
-    n === "read_url_content"
-  ) {
-    return "Web";
-  }
-  if (
-    [
-      "agent",
-      "task",
-      "taskoutput",
-      "sendmessage",
-      "todocheck",
-      "invoke_subagent",
-      "manage_subagents",
-      "send_message",
-      "ask_question",
-      "browser_subagent",
-    ].includes(n)
-  ) {
-    return "代理协作";
-  }
-  if (n === "todowrite" || n === "todoread" || n === "manage_task" || n === "schedule") {
-    return "任务清单";
-  }
-  return "其他";
-}
 
 type Slice = { name: string; value: number };
 

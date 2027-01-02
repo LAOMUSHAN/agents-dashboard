@@ -340,8 +340,8 @@ impl Inner {
         indexer.poll_live_states()
     }
 
-    /// 轻量同步跨源委托拓扑（`delegations.jsonl` 指纹未变时纯 stat，零写库、零分区重载；隐藏托盘时不读盘）。
-    fn ensure_delegations(&self) -> Arc<delegations::DelegationSnapshot> {
+    /// 轻量同步跨源委托拓扑（`delegations.jsonl` 指纹与源会话版本均未变时纯内存命中，零写库、零分区重载；隐藏托盘时不读盘）。
+    fn ensure_delegations(&self, source_versions: &[u64]) -> Arc<delegations::DelegationSnapshot> {
         let mut store = self
             .delegations
             .lock()
@@ -349,7 +349,9 @@ impl Inner {
         if !self.visible.load(Ordering::Relaxed) {
             return store.snapshot();
         }
-        store.ensure_fresh().unwrap_or_else(|_| store.snapshot())
+        store
+            .ensure_fresh_with_versions(source_versions)
+            .unwrap_or_else(|_| store.snapshot())
     }
 
     /// 极轻量读取 Hermes 租约运行态（state.db + WAL 指纹不变时纯 stat，零 SQLite 打开、零写盘、零分区重载；隐藏托盘时不读盘）。
@@ -764,7 +766,7 @@ impl Inner {
     ) -> Result<types::DashboardPayload, AppError> {
         let (versions, sources) = self.sync_all_sources(false, data_scope);
         let bench_live = self.current_bench_live(data_scope);
-        let delegations = self.ensure_delegations();
+        let delegations = self.ensure_delegations(&versions);
         let native_live = data_scope.includes_native();
         let ag_live = if native_live {
             self.poll_antigravity_live()
@@ -867,7 +869,7 @@ impl Inner {
     ) -> Result<types::LiveStatePayload, AppError> {
         let (versions, ag_live, hm_live, zc_live, bench_live) =
             self.sync_live_sources(filter, false, data_scope);
-        let delegations = self.ensure_delegations();
+        let delegations = self.ensure_delegations(&versions);
         let dsh_stream = self.dsh_stream_snapshot(data_scope);
         let mut engine = self
             .analytics
@@ -1334,7 +1336,7 @@ async fn get_requests(
     tauri::async_runtime::spawn_blocking(move || {
         let (versions, _) = inner.sync_all_sources(false, data_scope);
         let bench_live = inner.current_bench_live(data_scope);
-        let delegations = inner.ensure_delegations();
+        let delegations = inner.ensure_delegations(&versions);
         let native_live = data_scope.includes_native();
         let ag_live = if native_live {
             inner.poll_antigravity_live()
@@ -1410,7 +1412,7 @@ async fn get_live_sessions(
     tauri::async_runtime::spawn_blocking(move || {
         let (versions, ag_live, hm_live, zc_live, bench_live) =
             inner.sync_live_sources(filter, true, data_scope);
-        let delegations = inner.ensure_delegations();
+        let delegations = inner.ensure_delegations(&versions);
         let dsh_stream = inner.dsh_stream_snapshot(data_scope);
         let mut engine = inner
             .analytics

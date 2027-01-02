@@ -8,9 +8,9 @@
 //!    指纹判定是否需要重载；文件无变化时零磁盘读取、零 SQLite 写入。
 
 use crate::error::AppError;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::Deserialize;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -67,7 +67,7 @@ pub fn source_sort_rank(source: &str) -> u8 {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CrossAgentLink {
     /// 带命名空间前缀的子会话键（如 `dsh:<uuid>`）
     pub child_key: String,
@@ -288,11 +288,145 @@ fn build_snapshot(version: u64, links: Vec<CrossAgentLink>) -> DelegationSnapsho
     }
 }
 
-/// 轻量只读消费器：按 `(mtime, len)` 指纹懒刷新，无后台线程。
+/// 按规范数据源名映射到索引库中对应的原生会话表名（用于沿 `parent_id` 链归并嵌套子智能体到顶层根会话）。
+fn source_session_table(source: &str) -> Option<&'static str> {
+    match source {
+        "zcode" => Some("zcode_live_session"),
+        "codex" => Some("codex_session"),
+        "dsh" => Some("dsh_session"),
+        "claude" => Some("claude_session"),
+        "antigravity" => Some("antigravity_session"),
+        "hermes" => Some("hermes_session"),
+        "mimo" => Some("mimo_session"),
+        _ => None,
+    }
+}
+
+fn table_exists(conn: &Connection, table: &str) -> bool {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+        [table],
+        |r| r.get::<_, i64>(0),
+    )
+    .unwrap_or(0)
+        != 0
+}
+
+/// 利用索引库各源 `*_session`（及 `bench_session`）中的 `parent_id` 链，将 `parent_root_key`
+/// 从子智能体会话 ID 规范化为真正的顶层根会话 ID（同时保留原始 `parent_key` 以便追溯直连调用者）。
+/// 典型场景：Antigravity Hook 仅提供当前子智能体 `conversationId` 而不含 `rootConversationId`，
+/// 或多层嵌套子智能体派发外部 worker 时，`delegations.jsonl` 写入的 `parent.rootSessionId` 实为子会话 ID。
+pub fn resolve_parent_roots_in_db(
+    conn: &Connection,
+    raw_links: &[CrossAgentLink],
+) -> Vec<CrossAgentLink> {
+    if raw_links.is_empty() {
+        return Vec::new();
+    }
+
+    let has_bench = table_exists(conn, "bench_session");
+    let mut table_cache: HashMap<&'static str, bool> = HashMap::new();
+    // (source, raw_sid) -> Option<direct_parent_raw_sid>
+    let mut direct_parent_cache: HashMap<(String, String), Option<String>> = HashMap::new();
+    // (source, start_raw_sid) -> top_root_raw_sid
+    let mut top_root_cache: HashMap<(String, String), String> = HashMap::new();
+
+    let mut out = Vec::with_capacity(raw_links.len());
+    for link in raw_links {
+        let mut resolved = link.clone();
+        let Some((_, p_pfx)) = canonical_source_and_prefix(&link.parent_source) else {
+            out.push(resolved);
+            continue;
+        };
+        let Some(tbl) = source_session_table(&link.parent_source) else {
+            out.push(resolved);
+            continue;
+        };
+        let has_native = *table_cache
+            .entry(tbl)
+            .or_insert_with(|| table_exists(conn, tbl));
+        if !has_native && !has_bench {
+            out.push(resolved);
+            continue;
+        }
+
+        let start_sid = link.parent_root_session_id.clone();
+        let cache_key = (link.parent_source.clone(), start_sid.clone());
+        let top_sid = if let Some(cached) = top_root_cache.get(&cache_key) {
+            cached.clone()
+        } else {
+            let mut cur = start_sid.clone();
+            let mut visited: HashSet<String> = HashSet::new();
+            visited.insert(cur.clone());
+            for _ in 0..16 {
+                let dk = (link.parent_source.clone(), cur.clone());
+                let next_parent = if let Some(p) = direct_parent_cache.get(&dk) {
+                    p.clone()
+                } else {
+                    let mut found: Option<String> = None;
+                    if has_native {
+                        let sql = format!("SELECT parent_id FROM {tbl} WHERE id = ?1 LIMIT 1");
+                        if let Ok(Some(Some(p))) = conn
+                            .query_row(&sql, [&cur], |r| r.get::<_, Option<String>>(0))
+                            .optional()
+                        {
+                            let p_norm = p.trim().strip_prefix(p_pfx).unwrap_or(p.trim());
+                            if !p_norm.is_empty() && p_norm != cur {
+                                found = Some(p_norm.to_string());
+                            }
+                        }
+                    }
+                    if found.is_none() && has_bench {
+                        if let Ok(Some(Some(p))) = conn
+                            .query_row(
+                                "SELECT parent_id FROM bench_session WHERE target_source = ?1 AND id = ?2 LIMIT 1",
+                                params![&link.parent_source, &cur],
+                                |r| r.get::<_, Option<String>>(0),
+                            )
+                            .optional()
+                        {
+                            let p_norm = p.trim().strip_prefix(p_pfx).unwrap_or(p.trim());
+                            if !p_norm.is_empty() && p_norm != cur {
+                                found = Some(p_norm.to_string());
+                            }
+                        }
+                    }
+                    direct_parent_cache.insert(dk, found.clone());
+                    found
+                };
+
+                let Some(parent_sid) = next_parent else {
+                    break;
+                };
+                if !visited.insert(parent_sid.clone()) {
+                    break;
+                }
+                cur = parent_sid;
+            }
+            top_root_cache.insert(cache_key, cur.clone());
+            cur
+        };
+
+        if top_sid != resolved.parent_root_session_id {
+            let new_root_key = format!("{p_pfx}{top_sid}");
+            if new_root_key != resolved.child_key {
+                resolved.parent_root_session_id = top_sid;
+                resolved.parent_root_key = new_root_key;
+            }
+        }
+        out.push(resolved);
+    }
+    out
+}
+
+/// 轻量只读消费器：按 `(mtime, len)` 指纹与源会话版本懒刷新，无后台线程。
 pub struct DelegationStore {
     jsonl_path: PathBuf,
     index_path: PathBuf,
     last_stamp: Option<(Option<SystemTime>, u64)>,
+    last_source_versions: Vec<u64>,
+    raw_links: Vec<CrossAgentLink>,
+    resolved_links: Vec<CrossAgentLink>,
     initialized: bool,
     version: u64,
     snapshot: Arc<DelegationSnapshot>,
@@ -304,6 +438,9 @@ impl DelegationStore {
             jsonl_path,
             index_path,
             last_stamp: None,
+            last_source_versions: Vec::new(),
+            raw_links: Vec::new(),
+            resolved_links: Vec::new(),
             initialized: false,
             version: 1,
             snapshot: Arc::new(DelegationSnapshot {
@@ -318,26 +455,95 @@ impl DelegationStore {
     }
 
     /// 检查 `delegations.jsonl` 是否变动；仅在变动或首次调用时解析并同步 `cross_agent_links` 表。
+    #[allow(dead_code)]
     pub fn ensure_fresh(&mut self) -> Result<Arc<DelegationSnapshot>, AppError> {
+        self.ensure_fresh_with_versions(&[])
+    }
+
+    /// 结合各源索引版本号同步跨源委托拓扑：
+    /// - `delegations.jsonl` 指纹未变且源会话版本未变（或无任何委托记录）时，纯内存命中，零 SQLite 打开与写入；
+    /// - 当上游源会话表因增量索引更新（`source_versions` 变化）时，以只读连接复核一次父根链；
+    ///   仅当确实有子智能体父根被上溯归一化为新顶层根时才写库并递增版本号。
+    pub fn ensure_fresh_with_versions(
+        &mut self,
+        source_versions: &[u64],
+    ) -> Result<Arc<DelegationSnapshot>, AppError> {
         let cur_stamp: Option<(Option<SystemTime>, u64)> = fs::metadata(&self.jsonl_path)
             .ok()
             .map(|m| (m.modified().ok(), m.len()));
 
-        if self.initialized && self.last_stamp == cur_stamp {
+        let file_changed = !self.initialized || self.last_stamp != cur_stamp;
+        let versions_changed =
+            !source_versions.is_empty() && self.last_source_versions.as_slice() != source_versions;
+
+        if !file_changed && (self.raw_links.is_empty() || !versions_changed) {
+            if versions_changed {
+                self.last_source_versions = source_versions.to_vec();
+            }
             return Ok(Arc::clone(&self.snapshot));
         }
 
-        let links = match fs::read_to_string(&self.jsonl_path) {
-            Ok(text) => parse_delegations_jsonl(&text),
-            Err(_) => Vec::new(),
-        };
+        if file_changed {
+            let raw_links = match fs::read_to_string(&self.jsonl_path) {
+                Ok(text) => parse_delegations_jsonl(&text),
+                Err(_) => Vec::new(),
+            };
+            let resolved_links = self.resolve_and_sync_sqlite(&raw_links)?;
+            self.version = self.version.saturating_add(1);
+            self.snapshot = Arc::new(build_snapshot(self.version, resolved_links.clone()));
+            self.raw_links = raw_links;
+            self.resolved_links = resolved_links;
+            self.last_stamp = cur_stamp;
+            self.last_source_versions = source_versions.to_vec();
+            self.initialized = true;
+            return Ok(Arc::clone(&self.snapshot));
+        }
 
-        self.sync_sqlite(&links)?;
+        // 文件未变但源会话表版本已递增：只读复核父根解析，无变化时零写盘、零版本递增
+        self.last_source_versions = source_versions.to_vec();
+        let Ok(ro_conn) = Connection::open_with_flags(
+            &self.index_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) else {
+            return Ok(Arc::clone(&self.snapshot));
+        };
+        let _ = ro_conn.execute_batch("PRAGMA query_only=ON; PRAGMA busy_timeout=3000;");
+        let new_resolved = resolve_parent_roots_in_db(&ro_conn, &self.raw_links);
+        drop(ro_conn);
+
+        if new_resolved == self.resolved_links {
+            return Ok(Arc::clone(&self.snapshot));
+        }
+
+        self.sync_sqlite(&new_resolved)?;
         self.version = self.version.saturating_add(1);
-        self.snapshot = Arc::new(build_snapshot(self.version, links));
-        self.last_stamp = cur_stamp;
-        self.initialized = true;
+        self.snapshot = Arc::new(build_snapshot(self.version, new_resolved.clone()));
+        self.resolved_links = new_resolved;
         Ok(Arc::clone(&self.snapshot))
+    }
+
+    fn resolve_and_sync_sqlite(
+        &self,
+        raw_links: &[CrossAgentLink],
+    ) -> Result<Vec<CrossAgentLink>, AppError> {
+        if let Some(dir) = self.index_path.parent() {
+            fs::create_dir_all(dir).map_err(|e| {
+                AppError::Unavailable(format!("无法创建索引目录 {}: {e}", dir.display()))
+            })?;
+        }
+        let mut conn = Connection::open(&self.index_path).map_err(|e| {
+            AppError::Unavailable(format!(
+                "无法打开索引库同步跨源关联 {}: {e}",
+                self.index_path.display()
+            ))
+        })?;
+        let _ = conn.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=3000;",
+        );
+        ensure_tables(&conn)?;
+        let resolved = resolve_parent_roots_in_db(&conn, raw_links);
+        Self::write_links_tx(&mut conn, &resolved)?;
+        Ok(resolved)
     }
 
     fn sync_sqlite(&self, links: &[CrossAgentLink]) -> Result<(), AppError> {
@@ -356,6 +562,11 @@ impl DelegationStore {
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=3000;",
         );
         ensure_tables(&conn)?;
+        Self::write_links_tx(&mut conn, links)?;
+        Ok(())
+    }
+
+    fn write_links_tx(conn: &mut Connection, links: &[CrossAgentLink]) -> Result<(), AppError> {
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM cross_agent_links", [])?;
         if !links.is_empty() {
@@ -445,6 +656,76 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM cross_agent_links", [], |r| r.get(0))
             .unwrap();
         assert_eq!(cnt, 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolves_nested_subagent_parent_roots_and_re_syncs_on_version_bump() {
+        let dir = temp_dir("nested-root");
+        let jsonl = dir.join("delegations.jsonl");
+        let db = dir.join("index.sqlite");
+        fs::write(
+            &jsonl,
+            concat!(
+                r#"{"v":1,"createdAt":1000,"framework":"dsh-worker","role":"dsh-worker:explore","taskLabel":"[worker:explore·demo]","parent":{"source":"antigravity","sessionId":"sub-2","rootSessionId":"sub-2"},"child":{"source":"dsh","sessionId":"w1"}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+
+        // 1) 初始同步时尚无 antigravity_session 表，保留原值 ag:sub-2
+        let mut store = DelegationStore::new(jsonl.clone(), db.clone());
+        let snap1 = store.ensure_fresh_with_versions(&[1, 1]).unwrap();
+        let l1 = snap1.get_by_child("dsh:w1").unwrap();
+        assert_eq!(l1.parent_key, "ag:sub-2");
+        assert_eq!(l1.parent_root_key, "ag:sub-2");
+
+        // 2) 随后 Antigravity 增量索引写入 2 层嵌套会话链：root-1 <- sub-1 <- sub-2
+        {
+            let conn = Connection::open(&db).unwrap();
+            crate::antigravity::ensure_tables(&conn).unwrap();
+            conn.execute_batch(
+                "INSERT INTO antigravity_session(id,parent_id,directory,title,task_type,time_created,time_updated)
+                 VALUES('root-1', NULL, 'C:\\\\proj', '顶层主对话', 'interactive', 100, 200),
+                       ('sub-1', 'root-1', 'C:\\\\proj', '一级子智能体', 'subagent', 110, 190),
+                       ('sub-2', 'sub-1', 'C:\\\\proj', '二级子智能体', 'subagent', 120, 180);",
+            )
+            .unwrap();
+        }
+
+        // 3) 源版本未变：零读盘缓存命中，版本不递增
+        let snap2 = store.ensure_fresh_with_versions(&[1, 1]).unwrap();
+        assert_eq!(snap2.version, snap1.version);
+
+        // 4) 源版本递增（delegations.jsonl 未动）：自动沿 parent_id 上溯并回写 cross_agent_links
+        let snap3 = store.ensure_fresh_with_versions(&[1, 2]).unwrap();
+        assert!(snap3.version > snap2.version);
+        let l3 = snap3.get_by_child("dsh:w1").unwrap();
+        assert_eq!(l3.parent_key, "ag:sub-2");
+        assert_eq!(l3.parent_session_id, "sub-2");
+        assert_eq!(l3.parent_root_key, "ag:root-1");
+        assert_eq!(l3.parent_root_session_id, "root-1");
+        assert!(snap3.has_collab_for_session("ag:root-1"));
+        assert_eq!(
+            snap3.collab_sources_for_parent("ag:root-1"),
+            vec!["antigravity".to_string(), "dsh".to_string()]
+        );
+
+        let conn = Connection::open(&db).unwrap();
+        let (pk, prk): (String, String) = conn
+            .query_row(
+                "SELECT parent_key, parent_root_key FROM cross_agent_links WHERE child_key = 'dsh:w1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(pk, "ag:sub-2");
+        assert_eq!(prk, "ag:root-1");
+
+        // 5) 再次递增源版本但父根无新变化：零写盘、版本不递增
+        let snap4 = store.ensure_fresh_with_versions(&[1, 3]).unwrap();
+        assert_eq!(snap4.version, snap3.version);
 
         let _ = fs::remove_dir_all(&dir);
     }

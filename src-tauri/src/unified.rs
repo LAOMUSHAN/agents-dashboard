@@ -904,6 +904,126 @@ mod tests {
     }
 
     #[test]
+    fn nested_subagent_delegation_end_to_end_across_all_three_views() {
+        let dir = temp_dir("nested-cross-agent");
+        let index = dir.join("dsh-index.sqlite");
+        let jsonl = dir.join("delegations.jsonl");
+        let pricing = dir.join("pricing.json");
+        let now = crate::queries::now_ms();
+
+        {
+            let conn = Connection::open(&index).unwrap();
+            crate::dsh::ensure_tables(&conn).unwrap();
+            crate::antigravity::ensure_tables(&conn).unwrap();
+            crate::delegations::ensure_tables(&conn).unwrap();
+            conn.execute_batch(&format!(
+                "INSERT INTO antigravity_session(id,parent_id,directory,title,task_type,time_created,time_updated)
+                    VALUES('ag-root', NULL, 'C:\\\\proj', '根主对话标题', 'interactive', {t0}, {t5}),
+                          ('ag-sub', 'ag-root', 'C:\\\\proj', '子智能体标题', 'subagent', {t1}, {t4});
+                 INSERT INTO antigravity_model_usage(id,session_id,turn,step,model_id,provider_id,agent,status,started_at,completed_at,duration_ms,time_to_first_token_ms,input_tokens,output_tokens,reasoning_tokens,cache_read_input_tokens,cache_creation_input_tokens,retry_count,cancelled_by_user,context_exceeded)
+                    VALUES('ag-u1','ag-root',1,1,'gemini-4-neon','google-gemini','main','completed',{t1},{t2},4000,1000,1000,200,50,800,0,0,0,0),
+                          ('ag-u2','ag-sub',1,1,'gemini-4-neon','google-gemini','research','completed',{t2},{t3},2000,600,500,100,20,400,0,0,0,0);
+
+                 INSERT INTO dsh_session(id,raw_id,parent_id,directory,title,task_type,origin,agent,time_created,time_updated)
+                    VALUES('dsh-w1','session-dsh-w1',NULL,'C:\\\\proj','[worker:explore·demo]','interactive',NULL,'dsh-worker:explore',{t3},{t4});
+                 INSERT INTO dsh_model_usage(id,session_id,turn,step,model_id,provider_id,agent,status,started_at,completed_at,duration_ms,time_to_first_token_ms,input_tokens,output_tokens,cache_read_input_tokens,cache_creation_input_tokens)
+                    VALUES('dsh-u1','dsh-w1',1,1,'deepseek-v4.1-flash','workbuddy','dsh-worker:explore','completed',{t3},{t4},2000,500,500,100,400,0);
+                 INSERT INTO dsh_worker_runs(session_id,has_receipt,ok,exit_code,failure_kind,error_message,started_at,ended_at,elapsed_ms,preset)
+                    VALUES('dsh-w1',1,0,1,'exit_error','lint failed',{t3},{t4},2000,'explore');",
+                t0 = now - 60_000,
+                t1 = now - 55_000,
+                t2 = now - 50_000,
+                t3 = now - 40_000,
+                t4 = now - 30_000,
+                t5 = now - 10_000,
+            ))
+            .unwrap();
+        }
+
+        // Hook 仅提供子会话 ag-sub（不含 rootConversationId）
+        fs::write(
+            &jsonl,
+            format!(
+                r#"{{"v":1,"createdAt":{},"framework":"dsh-worker","role":"dsh-worker:explore","taskLabel":"[worker:explore·demo]","parent":{{"source":"antigravity","sessionId":"ag-sub","rootSessionId":"ag-sub"}},"child":{{"source":"dsh","sessionId":"dsh-w1"}}}}"#,
+                now - 40_000
+            ),
+        )
+        .unwrap();
+        let mut store = crate::delegations::DelegationStore::new(jsonl, index.clone());
+        let snap = store.ensure_fresh_with_versions(&[1]).unwrap();
+        assert_eq!(snap.get_by_child("dsh:dsh-w1").unwrap().parent_root_key, "ag:ag-root");
+
+        let range = crate::types::Range::default();
+        let collab_filters = crate::types::RequestLogFilters {
+            collab_only: Some(true),
+            ..Default::default()
+        };
+
+        // 1) 「全部」视图 + collab_only：ag:ag-root 完整含主+子+DSH 3 条请求、多源圆点与 worker 失败汇总
+        let conn_all = open_index_query(&index, SourceFilter::All).unwrap();
+        let all_res = crate::queries::get_request_log_filtered(
+            &conn_all,
+            &range,
+            1,
+            15,
+            &pricing,
+            crate::types::DataScope::All,
+            &collab_filters,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(all_res.total, 1);
+        let root_grp = &all_res.groups[0];
+        assert_eq!(root_grp.session_id, "ag:ag-root");
+        assert_eq!(root_grp.requests.len(), 3);
+        assert_eq!(root_grp.collab_sources, vec!["antigravity", "dsh"]);
+        assert_eq!(root_grp.worker_summary.as_ref().unwrap().failed_runs, 1);
+
+        // 2) 「仅 Antigravity」单源视图：仍带多源圆点、delegatedChildren 与子 worker 失败汇总
+        let conn_ag = open_index_query(&index, SourceFilter::Antigravity).unwrap();
+        let ag_res = crate::queries::get_request_log_filtered(
+            &conn_ag,
+            &range,
+            1,
+            15,
+            &pricing,
+            crate::types::DataScope::All,
+            &collab_filters,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(ag_res.total, 1);
+        let ag_grp = &ag_res.groups[0];
+        assert_eq!(ag_grp.session_id, "ag:ag-root");
+        assert_eq!(ag_grp.collab_sources, vec!["antigravity", "dsh"]);
+        assert_eq!(ag_grp.delegated_children.len(), 1);
+        assert_eq!(ag_grp.worker_summary.as_ref().unwrap().failed_runs, 1);
+
+        // 3) 「仅 DSH」单源视图：delegated_from 指向顶层主对话 ag:ag-root 与其标题（而非子会话 ag:ag-sub）
+        let conn_dsh = open_index_query(&index, SourceFilter::Dsh).unwrap();
+        let dsh_res = crate::queries::get_request_log_filtered(
+            &conn_dsh,
+            &range,
+            1,
+            15,
+            &pricing,
+            crate::types::DataScope::All,
+            &collab_filters,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(dsh_res.total, 1);
+        let from = dsh_res.groups[0].delegated_from.as_ref().unwrap();
+        assert_eq!(from.session_id, "ag:ag-root");
+        assert_eq!(from.title.as_deref(), Some("根主对话标题"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn worker_failure_summary_and_outcomes_stay_separate_across_three_views() {
         let dir = temp_dir("worker-outcomes");
         let index = dir.join("dsh-index.sqlite");
