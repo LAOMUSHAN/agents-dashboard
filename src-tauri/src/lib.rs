@@ -71,8 +71,6 @@ pub struct Inner {
     visible: AtomicBool,
     /// 任务栏快照输出器（开关、节流、原子写盘与后台唤醒统一内置；ui-prefs.json 的 taskbarMetricExport）
     taskbar_metric: taskbar_metric::TaskbarMetricWriter,
-    /// 最近一次实时查询的数据源筛选：非前台快照沿用同一筛选口径，与顶栏展示一致
-    live_source_filter: Mutex<SourceFilter>,
     /// 最近一次前端实时速度实际生效的采样窗口（秒）；后台快照直接沿用固定值，不重扫 15 分钟历史做自适应推荐
     metric_window_sec: AtomicI64,
     pricing_path: PathBuf,
@@ -897,23 +895,22 @@ impl Inner {
         })
     }
 
-    /// 记录最近一次实时查询的数据源筛选与实际生效的采样窗口，供非前台后台快照沿用。
-    fn record_live_query_params(&self, filter: SourceFilter, effective_window_sec: Option<i64>) {
-        if let Ok(mut f) = self.live_source_filter.lock() {
-            *f = filter;
-        }
+    /// 记录最近一次前端实时速度实际生效的采样窗口，供任务栏快照速率沿用（任务栏不沿用界面来源筛选）。
+    fn record_live_window(&self, effective_window_sec: Option<i64>) {
         if let Some(w) = effective_window_sec {
             self.metric_window_sec.store(w.clamp(10, 600), Ordering::Relaxed);
         }
     }
 
-    /// 前台顺带导出：直接复用 `query_live_state` 刚同步进内存引擎的分区与实时快照算指标，
-    /// 不重复触发任何索引器扫描或分区重载；写盘按 2 秒节流。
-    fn export_taskbar_from_engine(&self, filter: SourceFilter, window_sec: i64) {
-        let (rate, concurrency) = {
-            let engine = self.analytics.lock().expect("analytics engine mutex poisoned");
-            engine.compute_taskbar_metrics(filter, window_sec, queries::now_ms())
-        };
+    /// 前台顺带导出：与后台采样共用同一全源原生对话口径（不受界面顶栏来源筛选影响），
+    /// 先在 2 秒节流窗口内直接返回避免高频 IPC 空转索引器；索引器内部仍有增量节流控制开销。
+    fn export_taskbar_from_engine(&self) {
+        if let Some(last) = self.taskbar_metric.last_write_instant() {
+            if last.elapsed() < taskbar_metric::SNAPSHOT_INTERVAL {
+                return;
+            }
+        }
+        let (rate, concurrency) = self.compute_background_taskbar_sample();
         self.taskbar_metric.export(
             rate,
             concurrency,
@@ -929,11 +926,9 @@ impl Inner {
     /// - 近 15 分钟自适应窗口推荐扫描（直接沿用最近一次生效窗口）；
     /// - `TokenRate` 全量构造与 `LiveSessionsSummary` 会话明细/单线程流速构造。
     fn compute_background_taskbar_sample(&self) -> (f64, i64) {
-        let filter = self
-            .live_source_filter
-            .lock()
-            .map(|f| *f)
-            .unwrap_or_default();
+        // 任务栏始终统计全源原生对话（主智能体 + 子智能体，不含 Bench/外部调用），
+        // 不随 AD 界面顶栏来源筛选切换而改变。
+        let filter = SourceFilter::All;
         let window_sec = self.metric_window_sec.load(Ordering::Relaxed).clamp(10, 600);
 
         let inc_zc = filter.includes(sources::SourceId::Zcode);
@@ -1449,11 +1444,11 @@ async fn get_live_state(
     tauri::async_runtime::spawn_blocking(move || {
         let payload = inner.query_live_state(filter, rate_window_sec, auto, data_scope)?;
         let eff_window = payload.token_rate.as_ref().map(|t| t.window_sec);
-        inner.record_live_query_params(filter, eff_window);
+        inner.record_live_window(eff_window);
         // 前台正常显示：顺带导出（内部 2s 节流 + 开关检查），不增加任何额外同步；
         // 非前台（托盘/最小化/隐藏）：由后端快照循环独立驱动，这里不写以避免双写双算。
         if inner.visible.load(Ordering::Relaxed) && inner.taskbar_metric.is_enabled() {
-            inner.export_taskbar_from_engine(filter, eff_window.unwrap_or(30));
+            inner.export_taskbar_from_engine();
         }
         Ok(payload)
     })
@@ -2223,7 +2218,6 @@ pub fn run() {
                         taskbar_metric_path,
                         taskbar_metric_export,
                     ),
-                    live_source_filter: Mutex::new(SourceFilter::All),
                     metric_window_sec: AtomicI64::new(30),
                     pricing_path,
                     window_state: Arc::clone(&window_state),

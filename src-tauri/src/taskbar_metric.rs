@@ -5,7 +5,7 @@
 //! - `version`：固定数字 `1`；
 //! - `sampledAt`：Unix epoch 毫秒（UTC，样本写出时刻）；
 //! - `rate`：实时 Token 速度（tok/s，非有限/负值归 0）；
-//! - `concurrency`：当前并发活动的对话线程数（主对话 + 运行中子智能体，JSON 非负数字），
+//! - `concurrency`：实时正在跑的对话数（运行中主智能体 + 子智能体，全源原生对话去重计数，JSON 非负数字），
 //!   不是窗口平均并行倍率（`TokenRate::live_concurrency`）。本模块刻意不提供从
 //!   `TokenRate` 直接构造的方法，`from_metrics` 的并发参数只接受整数计数 `i64`。
 //!
